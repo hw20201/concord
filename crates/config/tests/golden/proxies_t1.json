@@ -23,7 +23,6 @@
   "routing-mark": 0,
   "geo-auto-update": false,
   "geo-update-interval": 24,
-  "geodata-loader": "memconservative",
   "tcp-concurrent": false,
   "find-process-mode": "strict",
   "global-ua": "clash.meta/1.10.0",
@@ -89,6 +88,21 @@
       "username": "u",
       "password": "p",
       "sni": "example.test"
+    },
+    {
+      "name": "naive",
+      "type": "naive",
+      "server": "192.0.2.26",
+      "port": 443,
+      "username": "u",
+      "password": "p",
+      "sni": "example.test",
+      "insecure-concurrency": 2,
+      "headers": {
+        "X-Foo": "bar"
+      },
+      "udp": true,
+      "udp-over-tcp": true
     }
   ],
   "proxy-groups": [],
@@ -144,7 +158,6 @@
   "tun": {
     "enable": false,
     "device": "",
-    "stack": "Mips",
     "dns-mode": "",
     "dns-hijack": [
       "0.0.0.0:53"
@@ -183,9 +196,6 @@
     "store-fake-ip": false
   },
   "experimental": {
-    "fingerprints": null,
-    "quic-go-disable-gso": false,
-    "quic-go-disable-ecn": true,
     "dialer-ip4p-convert": false
   },
   "tls": {

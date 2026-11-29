@@ -1,54 +1,26 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use concord_common::{InboundKind, Network};
 use concord_config::filter::{Matcher, compile_pattern};
-use concord_config::mitm::regex_source;
+use concord_config::mitm::{delegatable_within_nfa_limit, regex_source};
 use concord_config::rule::{Cond, NetworkKind, RuleDef, RuleLines, parse_rule};
 use indexmap::IndexMap;
 
+use crate::Behavior;
 use crate::eval::{GeoIpSource, Node, PortKind, ProcessMode, inbound_bit};
 use crate::geo::{GeoError, GeoFile};
-use crate::kind::RuleKind;
-use crate::payload::rule_payload;
-use crate::prog::{Op, Prog, host_match};
 use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
 use crate::ruleset::RuleSetHandle;
-use crate::runs::{DomainItem, DomainRun, IpRun};
-use crate::table::TableBuilder;
+use crate::runs::{CompiledUrl, UrlNode, UrlSet, UrlSlots};
 use crate::text::go_lower;
 
 mod classical;
+mod list;
 
 pub(crate) use classical::compile_classical;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
-    Domain(bool),
-    Ip { src: bool, resolves: bool },
-    Other,
-}
-
-fn class_of(def: &RuleDef) -> Class {
-    match &def.cond {
-        Cond::Domain(_)
-        | Cond::DomainSuffix(_)
-        | Cond::DomainKeyword(_)
-        | Cond::DomainWildcard(_)
-        | Cond::DomainRegex(_) => Class::Domain(def.extended),
-        Cond::IpCidr(_) | Cond::IpCidr6(_) => Class::Ip {
-            src: def.src,
-            resolves: !def.no_resolve && !def.src,
-        },
-        Cond::SrcIpCidr(_) => Class::Ip {
-            src: true,
-            resolves: false,
-        },
-        _ => Class::Other,
-    }
-}
+use list::compile_list;
 
 struct Loc<'a> {
     section: &'a str,
@@ -87,10 +59,19 @@ struct Cx<'e> {
     check_targets: bool,
     deferred_geo: Vec<GeoFile>,
     scripts: Vec<Box<str>>,
+    url_slots: Option<UrlSlots>,
 }
 
 impl<'e> Cx<'e> {
-    fn new(env: &'e CompileEnv, check_targets: bool) -> Self {
+    fn for_program(env: &'e CompileEnv) -> Self {
+        Self::with_mode(env, true, Some(UrlSlots::default()))
+    }
+
+    fn for_classical(env: &'e CompileEnv) -> Self {
+        Self::with_mode(env, false, None)
+    }
+
+    fn with_mode(env: &'e CompileEnv, check_targets: bool, url_slots: Option<UrlSlots>) -> Self {
         Cx {
             env,
             targets: Vec::new(),
@@ -102,6 +83,19 @@ impl<'e> Cx<'e> {
             check_targets,
             deferred_geo: Vec::new(),
             scripts: Vec::new(),
+            url_slots,
+        }
+    }
+
+    fn add_url_leaf(&mut self, url: CompiledUrl, loc: &Loc<'_>) -> Result<UrlNode, CompileError> {
+        match &mut self.url_slots {
+            Some(slots) => Ok(slots.alloc(url, loc.section, loc.index, loc.line)),
+            None => match url {
+                CompiledUrl::Fancy(regex) => Ok(UrlNode::Fancy(Box::new(regex))),
+                CompiledUrl::Delegated { source, .. } => fancy_regex::Regex::new(&source)
+                    .map(|regex| UrlNode::Fancy(Box::new(regex)))
+                    .map_err(|err| loc.invalid(err.to_string())),
+            },
         }
     }
 
@@ -149,7 +143,7 @@ fn compile_from<D: Borrow<RuleDef>>(
         return Err(CompileError::EmptySubRuleName);
     }
     verify_sub_rules(sub_rules)?;
-    let mut cx = Cx::new(env, true);
+    let mut cx = Cx::for_program(env);
     for (id, name) in sub_rules.keys().enumerate() {
         cx.sub_ids.insert(name, id as u32);
     }
@@ -161,14 +155,33 @@ fn compile_from<D: Borrow<RuleDef>>(
         progs.push(compile_list(&mut cx, list.iter().map(Ok), &section)?);
     }
     progs.push(Default::default());
+    let mut classical: Vec<Arc<RuleSetHandle>> = Vec::new();
+    for (handle, _, _) in &cx.rule_sets {
+        if handle.behavior() == Behavior::Classical
+            && !classical.iter().any(|known| Arc::ptr_eq(known, handle))
+        {
+            classical.push(handle.clone());
+        }
+    }
+    let url_set = match cx.url_slots {
+        Some(slots) => slots.build().map_err(|err| CompileError::Invalid {
+            section: err.section,
+            index: err.index,
+            line: err.line,
+            message: err.message,
+        })?,
+        None => UrlSet::empty(),
+    };
     Ok(RouteProgram {
         progs: progs.into_boxed_slice(),
         sub_rule_names: sub_rules.keys().map(|name| name.as_str().into()).collect(),
         targets: cx.targets.into_boxed_slice(),
         rule_sets: cx.rule_sets.into_boxed_slice(),
+        classical: classical.into_boxed_slice(),
         demands: cx.demands,
         deferred_geo: cx.deferred_geo.into_boxed_slice(),
         scripts: cx.scripts.into_boxed_slice(),
+        url_set,
     })
 }
 
@@ -198,180 +211,6 @@ fn verify_from<'a>(
     }
     path.pop();
     Ok(())
-}
-
-/// Same-class rules as they are read. They stay definitions until the run is long
-/// enough to merge, so at most `merge_min` are held however long the list is.
-struct OpenRun<D> {
-    class: Class,
-    start: usize,
-    count: usize,
-    held: Vec<D>,
-    domains: Vec<(u32, DomainItem)>,
-    nets: Vec<(u32, IpAddr, u8)>,
-}
-
-impl<D: Borrow<RuleDef>> OpenRun<D> {
-    fn new(class: Class, start: usize) -> Self {
-        OpenRun {
-            class,
-            start,
-            count: 0,
-            held: Vec::new(),
-            domains: Vec::new(),
-            nets: Vec::new(),
-        }
-    }
-
-    fn add(&mut self, def: D, merge_min: usize, section: &str) -> Result<(), CompileError> {
-        let index = self.start + self.count;
-        self.count += 1;
-        if self.count > merge_min {
-            return self.add_item(def.borrow(), index, section);
-        }
-        self.held.push(def);
-        if self.count == merge_min {
-            for (i, def) in std::mem::take(&mut self.held).iter().enumerate() {
-                self.add_item(def.borrow(), self.start + i, section)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn add_item(&mut self, def: &RuleDef, index: usize, section: &str) -> Result<(), CompileError> {
-        match &def.cond {
-            Cond::IpCidr(net) | Cond::IpCidr6(net) | Cond::SrcIpCidr(net) => {
-                self.nets.push((index as u32, net.addr, net.prefix));
-            }
-            _ => {
-                if let Some(item) = domain_item(def, index, section)? {
-                    self.domains.push((index as u32, item));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct ListBuilder {
-    table: TableBuilder,
-    ops: Vec<Op>,
-    nodes: Vec<Node>,
-    domain_runs: Vec<DomainRun>,
-    ip_runs: Vec<IpRun>,
-}
-
-impl ListBuilder {
-    fn leaf(
-        &mut self,
-        cx: &mut Cx<'_>,
-        def: &RuleDef,
-        index: usize,
-        section: &str,
-    ) -> Result<(), CompileError> {
-        let idx = index as u32;
-        if let Some(how) = host_match(def, self.table.payload(idx)) {
-            cx.demands.domain = true;
-            self.ops.push(Op::host(idx, how, def.extended));
-            return Ok(());
-        }
-        let loc = Loc {
-            section,
-            index,
-            line: &def.text,
-        };
-        self.nodes
-            .push(Node::extended(node_for_def(cx, def, &loc)?, def.extended));
-        self.ops.push(Op::Leaf {
-            idx,
-            node: self.nodes.len() as u32 - 1,
-        });
-        Ok(())
-    }
-
-    fn close<D: Borrow<RuleDef>>(
-        &mut self,
-        cx: &mut Cx<'_>,
-        run: OpenRun<D>,
-        merge_min: usize,
-        section: &str,
-    ) -> Result<(), CompileError> {
-        let (start, end) = (run.start as u32, (run.start + run.count) as u32);
-        if run.count < merge_min {
-            for (i, def) in run.held.iter().enumerate() {
-                self.leaf(cx, def.borrow(), run.start + i, section)?;
-            }
-            return Ok(());
-        }
-        match run.class {
-            Class::Domain(extended) => {
-                cx.demands.domain = true;
-                let built = DomainRun::build(start, end, extended, run.domains, &self.table);
-                self.domain_runs.push(built);
-                self.ops.push(Op::Domain(self.domain_runs.len() as u32 - 1));
-            }
-            Class::Ip { src, resolves } => {
-                if !src {
-                    cx.demands.ip = true;
-                    cx.demands.resolve_ip |= resolves;
-                }
-                self.ip_runs
-                    .push(IpRun::build(start, end, src, resolves, &run.nets));
-                self.ops.push(Op::Ip(self.ip_runs.len() as u32 - 1));
-            }
-            Class::Other => {}
-        }
-        Ok(())
-    }
-}
-
-fn compile_list<D: Borrow<RuleDef>>(
-    cx: &mut Cx<'_>,
-    defs: impl Iterator<Item = Result<D, CompileError>>,
-    section: &str,
-) -> Result<Prog, CompileError> {
-    let merge_min = cx.env.merge_min.max(1);
-    let mut list = ListBuilder::default();
-    let mut open: Option<OpenRun<D>> = None;
-    for (index, def) in defs.enumerate() {
-        let def = def?;
-        let rule = def.borrow();
-        let loc = Loc {
-            section,
-            index,
-            line: &rule.text,
-        };
-        let target = cx.intern(&rule.target)?;
-        if cx.check_targets {
-            check_target(cx, rule, &loc)?;
-        }
-        list.table.push(
-            RuleKind::of(&rule.cond, rule.src),
-            target,
-            &rule_payload(rule),
-        );
-        let class = class_of(rule);
-        if let Some(run) = open.take_if(|run| run.class != class) {
-            list.close(cx, run, merge_min, section)?;
-        }
-        if class == Class::Other {
-            list.leaf(cx, rule, index, section)?;
-        } else {
-            open.get_or_insert_with(|| OpenRun::new(class, index))
-                .add(def, merge_min, section)?;
-        }
-    }
-    if let Some(run) = open {
-        list.close(cx, run, merge_min, section)?;
-    }
-    Ok(Prog {
-        table: list.table.finish(),
-        ops: list.ops.into_boxed_slice(),
-        nodes: list.nodes.into_boxed_slice(),
-        domain_runs: list.domain_runs.into_boxed_slice(),
-        ip_runs: list.ip_runs.into_boxed_slice(),
-    })
 }
 
 /// mihomo runs a top-level `SUB-RULE` aimed at a proxy as a rule that never matches.
@@ -408,26 +247,17 @@ fn check_target(cx: &Cx<'_>, def: &RuleDef, loc: &Loc<'_>) -> Result<(), Compile
     }
 }
 
-fn domain_item(
-    def: &RuleDef,
-    index: usize,
-    section: &str,
-) -> Result<Option<DomainItem>, CompileError> {
-    Ok(Some(match &def.cond {
-        Cond::Domain(_) => DomainItem::Exact,
-        Cond::DomainSuffix(_) => DomainItem::Suffix,
-        Cond::DomainKeyword(_) => DomainItem::Keyword,
-        Cond::DomainWildcard(_) => DomainItem::Wildcard,
-        Cond::DomainRegex(pattern) => {
-            let loc = Loc {
-                section,
-                index,
-                line: &def.text,
-            };
-            DomainItem::Regex(regex(pattern, &loc)?)
-        }
-        _ => return Ok(None),
-    }))
+fn url_regex(pattern: &str, loc: &Loc<'_>) -> Result<CompiledUrl, CompileError> {
+    let source = regex_source(pattern);
+    if let Some(cooked) = delegatable_within_nfa_limit(&source) {
+        return Ok(CompiledUrl::Delegated {
+            cooked,
+            source: source.into_owned(),
+        });
+    }
+    fancy_regex::Regex::new(&source)
+        .map(CompiledUrl::Fancy)
+        .map_err(|err| loc.invalid(err.to_string()))
 }
 
 fn regex(pattern: &str, loc: &Loc<'_>) -> Result<Matcher, CompileError> {
@@ -619,9 +449,7 @@ fn node_for_cond(
         }
         Cond::UrlRegex(pattern) => {
             cx.demands.http = true;
-            let regex = fancy_regex::Regex::new(&regex_source(pattern))
-                .map_err(|err| loc.invalid(err.to_string()))?;
-            Node::Url(Box::new(regex))
+            Node::Url(cx.add_url_leaf(url_regex(pattern, loc)?, loc)?)
         }
         Cond::UserAgent(pattern) => {
             cx.demands.http = true;
@@ -691,21 +519,11 @@ fn process(cx: &mut Cx<'_>, by_name: bool, mode: ProcessMode) -> Node {
     Node::Process { by_name, mode }
 }
 
-fn in_type_mask(items: &[String]) -> u8 {
-    const KINDS: [InboundKind; 8] = [
-        InboundKind::Http,
-        InboundKind::Https,
-        InboundKind::Socks4,
-        InboundKind::Socks5,
-        InboundKind::Redir,
-        InboundKind::TProxy,
-        InboundKind::Tun,
-        InboundKind::Inner,
-    ];
-    let mut mask = 0u8;
+fn in_type_mask(items: &[String]) -> u32 {
+    let mut mask = 0;
     for item in items {
         let upper = item.to_uppercase();
-        for kind in KINDS {
+        for kind in InboundKind::ALL {
             let wanted = if upper == "SOCKS" {
                 matches!(kind, InboundKind::Socks4 | InboundKind::Socks5)
             } else {

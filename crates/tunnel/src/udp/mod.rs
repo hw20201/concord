@@ -54,15 +54,27 @@ const PENDING_CAPACITY: usize = 128;
 const OVERFLOW_CAPACITY: usize = 128;
 const MAX_FLOWS: usize = 16_384;
 
+/// The source a NAT key holds: the client's address, or none where `conn` names the
+/// inbound connection, so the flows of a client whose address changes stay its own.
+fn nat_src(src: SocketAddr, conn: u64) -> SocketAddr {
+    if conn == 0 {
+        src
+    } else {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FlowId {
     src: SocketAddr,
+    conn: u64,
     dst: Address,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SessionKey {
     src: SocketAddr,
+    conn: u64,
     outbound: usize,
     /// Set only for DIRECT, whose socket has one address family.
     v6: Option<bool>,
@@ -201,6 +213,46 @@ mod tests {
     use crate::table::ConnTable;
 
     mod alloc;
+
+    #[tokio::test]
+    async fn a_flow_named_by_its_connection_follows_the_client_and_no_other_connection() {
+        let (tunnel, inner) = inner();
+        tunnel.set_status(crate::runtime::TunnelStatus::Running);
+        let session = session(&inner, batching(), Arc::default(), 1);
+        let id = FlowId {
+            src: nat_src(source(), 7),
+            conn: 7,
+            dst: target(),
+        };
+        inner.nat.flows.insert(id, ready_flow(&session));
+        let inbound = InboundInfo::new(InboundKind::Shadowsocks);
+        let flow = |src, conn| UdpFlow {
+            inbound: &inbound,
+            src,
+            conn,
+            dst: target(),
+            dscp: 0,
+        };
+
+        let moved: Arc<dyn UdpReply> = Arc::new(Client::default());
+        let elsewhere = "10.0.0.9:2000".parse().unwrap();
+        handle(
+            &inner,
+            flow(elsewhere, 7),
+            UdpPayload::Borrowed(b"x"),
+            &moved,
+        );
+        assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
+
+        let stranger: Arc<dyn UdpReply> = Arc::new(Client::default());
+        handle(
+            &inner,
+            flow(source(), 8),
+            UdpPayload::Borrowed(b"y"),
+            &stranger,
+        );
+        assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
+    }
 
     #[derive(Default)]
     struct Wire {
@@ -457,6 +509,7 @@ mod tests {
         ));
         let key = SessionKey {
             src: source(),
+            conn: 0,
             outbound,
             v6: None,
             dst: None,
@@ -483,22 +536,48 @@ mod tests {
             .insert(key, Arc::new(OnceCell::new_with(Some(session.clone()))));
         let id = FlowId {
             src: source(),
+            conn: 0,
             dst: target(),
         };
         lock(&session.flows).insert(id.clone());
-        inner.nat.flows.insert(
-            id,
-            Arc::new(Flow {
-                ready: OnceLock::new(),
-                pending: Mutex::new(Pending {
-                    queue: VecDeque::new(),
-                    sniffer: None,
-                }),
-                sniffed: Notify::new(),
-                last_active: AtomicU32::new(0),
-            }),
-        );
+        inner.nat.flows.insert(id, pending_flow());
         session
+    }
+
+    fn pending_flow() -> Arc<Flow> {
+        Arc::new(Flow {
+            ready: OnceLock::new(),
+            pending: Mutex::new(Pending {
+                queue: VecDeque::new(),
+                sniffer: None,
+            }),
+            sniffed: Notify::new(),
+            last_active: AtomicU32::new(0),
+        })
+    }
+
+    #[test]
+    fn a_full_table_evicts_the_flow_seen_active_least_recently() {
+        let nat = UdpNat::default();
+        let flows: Vec<_> = (1..=3)
+            .map(|port| {
+                let id = FlowId {
+                    src: SocketAddr::from(([10, 0, 0, 2], port)),
+                    conn: 0,
+                    dst: target(),
+                };
+                let flow = pending_flow();
+                nat.insert(id.clone(), flow.clone());
+                (id, flow)
+            })
+            .collect();
+        flows[0].1.last_active.store(1, Ordering::Relaxed);
+        nat.evict_oldest();
+        let held = |at: usize| nat.flows.contains_key(&flows[at].0);
+        assert!(held(0) && !held(1) && held(2));
+        nat.flows.remove(&flows[2].0);
+        nat.evict_oldest();
+        assert!(nat.flows.is_empty());
     }
 
     fn ready_flow(session: &Arc<Session>) -> Arc<Flow> {
@@ -655,6 +734,7 @@ mod tests {
         inner.nat.clock.store(42, Ordering::Relaxed);
         let id = FlowId {
             src: source(),
+            conn: 0,
             dst: target(),
         };
         let flow = inner.nat.flows.get(&id).unwrap().clone();
@@ -1024,42 +1104,43 @@ mod tests {
         let session = session(&inner, batching(), Arc::default(), 1);
         let id = FlowId {
             src: source(),
+            conn: 0,
             dst: target(),
         };
         let other = Address::Socket("9.9.9.9:53".parse().unwrap());
 
-        let (none, lease) = take_round_flow(source(), &target());
+        let (none, lease) = take_round_flow(source(), 0, &target());
         assert!(none.is_none());
         lease.keep(id.clone(), ready_flow(&session));
         assert!(
-            take_round_flow(source(), &target()).0.is_none(),
+            take_round_flow(source(), 0, &target()).0.is_none(),
             "outside a round"
         );
 
         let round = BatchRound::begin(&inner);
-        let (_, lease) = take_round_flow(source(), &target());
+        let (_, lease) = take_round_flow(source(), 0, &target());
         lease.keep(id.clone(), ready_flow(&session));
-        assert!(take_round_flow(source(), &other).0.is_none());
-        let (kept, lease) = take_round_flow(source(), &target());
+        assert!(take_round_flow(source(), 0, &other).0.is_none());
+        let (kept, lease) = take_round_flow(source(), 0, &target());
         let (kept_id, flow) = kept.expect("the round's flow");
         assert_eq!(kept_id, id);
         lease.keep(kept_id, flow);
 
-        let (taken, stale) = take_round_flow(source(), &target());
+        let (taken, stale) = take_round_flow(source(), 0, &target());
         let (taken_id, flow) = taken.unwrap();
         forget_round_flow();
         stale.keep(taken_id, flow);
         assert!(
-            take_round_flow(source(), &target()).0.is_none(),
+            take_round_flow(source(), 0, &target()).0.is_none(),
             "a flow forgotten while it was out does not come back"
         );
 
-        let (_, lease) = take_round_flow(source(), &target());
+        let (_, lease) = take_round_flow(source(), 0, &target());
         lease.keep(id, ready_flow(&session));
         drop(round);
         let _round = BatchRound::begin(&inner);
         assert!(
-            take_round_flow(source(), &target()).0.is_none(),
+            take_round_flow(source(), 0, &target()).0.is_none(),
             "a new round starts empty"
         );
     }
@@ -1075,15 +1156,16 @@ mod tests {
         let session = session(&inner, wire, Arc::default(), 1);
         let id = FlowId {
             src: source(),
+            conn: 0,
             dst: target(),
         };
 
         let _round = BatchRound::begin(&inner);
-        let (_, lease) = take_round_flow(source(), &target());
+        let (_, lease) = take_round_flow(source(), 0, &target());
         lease.keep(id, ready_flow(&session));
         retire(&inner, &session);
 
-        assert!(take_round_flow(source(), &target()).0.is_none());
+        assert!(take_round_flow(source(), 0, &target()).0.is_none());
     }
 
     fn adopted(payloads: &[Vec<u8>]) -> (Tunnel, Arc<Inner>, Arc<Session>, Arc<dyn ReplySource>) {
@@ -1284,5 +1366,91 @@ mod tests {
         let (_tunnel, inner) = inner();
         let _outer = BatchRound::begin(&inner);
         let _inner = BatchRound::begin(&inner);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "loopback test fixture for DIRECT UDP port tracking"
+    )]
+    #[tokio::test]
+    async fn tcp_carried_udp_ignores_direct_udp_port_collision() {
+        let guard = LoopbackGuard::new(true);
+        let direct = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = direct.local_addr().unwrap().port();
+        let _ticket = guard.track_udp(&direct);
+        let src: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        for kind in [
+            InboundKind::Shadowsocks,
+            InboundKind::Vmess,
+            InboundKind::Vless,
+            InboundKind::Trojan,
+            InboundKind::AnyTls,
+        ] {
+            let meta = FlowMeta {
+                dscp: 0,
+                network: Network::Udp,
+                inbound: InboundInfo::new(kind).over_tcp(),
+                src,
+                dst: target(),
+            };
+            assert!(
+                session::check_loopback(&guard, |_| false, &meta).is_ok(),
+                "{kind:?} over TCP must not match DIRECT udp_ports"
+            );
+        }
+
+        for kind in [InboundKind::Shadowsocks, InboundKind::Socks5] {
+            let native = FlowMeta {
+                dscp: 0,
+                network: Network::Udp,
+                inbound: InboundInfo::new(kind),
+                src,
+                dst: target(),
+            };
+            let err = session::check_loopback(&guard, |_| false, &native).unwrap_err();
+            assert!(
+                matches!(
+                    concord_common::CoreError::of(&err),
+                    Some(concord_common::CoreError::Loopback(_))
+                ),
+                "UDP-carried {kind:?} must still match DIRECT udp_ports"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_carried_udp_still_rejects_true_tcp_loopback() {
+        let guard = LoopbackGuard::new(true);
+        let (client, _server) = concord_test_support::tcp_pair().await;
+        let src = client.local_addr().unwrap();
+        let arrived = client.peer_addr().unwrap();
+        let _tracked = guard.track_tcp(client);
+
+        for kind in [
+            InboundKind::Shadowsocks,
+            InboundKind::Vmess,
+            InboundKind::Vless,
+            InboundKind::Trojan,
+            InboundKind::AnyTls,
+        ] {
+            let mut inbound = InboundInfo::new(kind).over_tcp();
+            inbound.addr = Some(arrived);
+            let meta = FlowMeta {
+                dscp: 0,
+                network: Network::Udp,
+                inbound,
+                src,
+                dst: target(),
+            };
+            let err = session::check_loopback(&guard, |_| false, &meta).unwrap_err();
+            assert!(
+                matches!(
+                    concord_common::CoreError::of(&err),
+                    Some(concord_common::CoreError::Loopback(_))
+                ),
+                "{kind:?} over TCP must still reject a true TCP loopback"
+            );
+        }
     }
 }

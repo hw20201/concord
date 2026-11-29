@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use concord_common::{InboundKind, Network};
+use concord_config::mitm::regex_source;
 use concord_config::net::IpCidr;
 use concord_config::rule::{NetworkKind, parse_rule};
 use indexmap::IndexMap;
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 use crate::geo::is_lan;
 use crate::testkit::{Flow, Kit, Trace, drive};
@@ -53,6 +54,34 @@ const WILDCARDS: [&str; 4] = ["*.a.com", "x.*.com", "*b*", "d?.c.org"];
 const REGEXES: [&str; 3] = ["^x\\.", "\\.org$", "^[a-z]{1,2}\\.com$"];
 const TARGETS: [&str; 6] = ["T0", "T1", "T2", "T3", "PASS", "PASS-RULE"];
 const PROCESSES: [&str; 3] = ["curl", "chrome", "wget"];
+const URLS: [&str; 6] = [
+    "https://a.com/ad?x=1",
+    "http://b.com/api/v2/list",
+    "https://kw.io/track/AD",
+    "https://x.a.com/",
+    "http://zzz.net/aa/bb",
+    "https://c.org/img.png",
+];
+/// The first six run as one regex set; the last three need fancy-regex.
+const URL_PATTERNS: [&str; 9] = [
+    r"^https://a\.com/",
+    "/ad",
+    "(?i)/TRACK/",
+    r"api/v\d+",
+    r"\.png$",
+    "^http://",
+    r"^https://(?!a\.)",
+    r"/(\w)\1/",
+    r"(?<=\.)net/",
+];
+
+fn url_line(rng: &mut StdRng) -> String {
+    format!(
+        "URL-REGEX,{},{}",
+        choose(rng, &URL_PATTERNS),
+        choose(rng, &TARGETS)
+    )
+}
 
 struct SetModel {
     behavior: Behavior,
@@ -139,6 +168,9 @@ fn rule_line(rng: &mut StdRng, sub_names: &[&str]) -> String {
     if roll == 0 {
         return logic(rng, 0);
     }
+    if roll == 2 {
+        return url_line(rng);
+    }
     if roll == 1 && !sub_names.is_empty() {
         return format!(
             "SUB-RULE,({}),{}",
@@ -169,7 +201,7 @@ fn list(rng: &mut StdRng, length: usize, sub_names: &[&str]) -> Vec<String> {
         } else {
             1
         };
-        let family = rng.random_range(0..3);
+        let family = rng.random_range(0..4);
         for _ in 0..burst {
             let line = match family {
                 0 => {
@@ -193,6 +225,7 @@ fn list(rng: &mut StdRng, length: usize, sub_names: &[&str]) -> Vec<String> {
                     let cidr = choose(rng, &CIDRS);
                     format!("IP-CIDR,{cidr},{target}{}", flags(rng))
                 }
+                2 => url_line(rng),
                 _ => rule_line(rng, sub_names),
             };
             out.push(line);
@@ -242,6 +275,7 @@ fn flow(rng: &mut StdRng) -> Flow {
     flow.kind = *[InboundKind::Http, InboundKind::Socks5, InboundKind::Tun]
         .choose(rng)
         .unwrap();
+    flow.http = rng.random_bool(0.6).then(|| (choose(rng, &URLS), None));
     flow.process = rng.random_bool(0.7).then(|| {
         (
             choose(rng, &PROCESSES),
@@ -453,6 +487,16 @@ impl Model<'_> {
                 want == self.flow.kind.rule_name()
                     || (want == "SOCKS" && self.flow.kind == InboundKind::Socks5)
             }),
+            Cond::UrlRegex(pattern) => match self.flow.http {
+                Some((url, _)) => fancy_regex::Regex::new(&regex_source(pattern))
+                    .unwrap()
+                    .is_match(url)
+                    .unwrap(),
+                None => {
+                    self.trace.http_pending = true;
+                    false
+                }
+            },
             Cond::And(children) => children.iter().all(|c| self.eval(c, false, true, view)),
             Cond::Or(children) => children.iter().any(|c| self.eval(c, false, true, view)),
             Cond::Not(child) => !self.eval(child, false, true, view),
@@ -619,6 +663,7 @@ struct Coverage {
     accepted: usize,
     ip_lookups: u32,
     process_lookups: u32,
+    http_pending: usize,
 }
 
 fn run_seed(seed: u64, cases: usize, flows: usize) -> Coverage {
@@ -640,9 +685,10 @@ fn run_seed(seed: u64, cases: usize, flows: usize) -> Coverage {
                     seen.accepted += usize::from(got.accepted.is_some());
                     seen.ip_lookups += got.ip_lookups;
                     seen.process_lookups += got.process_lookups;
+                    seen.http_pending += usize::from(got.http_pending);
                     assert!(
                         want == got,
-                        "seed {seed} case {case_no} merge {merge} accept_first {accept_first}\nrules: {:#?}\nsubs: {:#?}\nflow host {:?} ip {:?} resolves {:?} net {:?} src {} port {} proc {:?}\nwant {want:?}\n got {got:?}",
+                        "seed {seed} case {case_no} merge {merge} accept_first {accept_first}\nrules: {:#?}\nsubs: {:#?}\nflow host {:?} ip {:?} resolves {:?} net {:?} src {} port {} proc {:?} http {:?}\nwant {want:?}\n got {got:?}",
                         case.rules,
                         case.subs,
                         flow.host,
@@ -652,6 +698,7 @@ fn run_seed(seed: u64, cases: usize, flows: usize) -> Coverage {
                         flow.src,
                         flow.dst_port,
                         flow.process,
+                        flow.http,
                     );
                 }
             }
@@ -670,6 +717,7 @@ fn programs_agree_with_a_linear_evaluator() {
         total.accepted += seen.accepted;
         total.ip_lookups += seen.ip_lookups;
         total.process_lookups += seen.process_lookups;
+        total.http_pending += seen.http_pending;
     }
     eprintln!(
         "probes {} candidates {} accepted {} ip lookups {} process lookups {}",
@@ -678,6 +726,7 @@ fn programs_agree_with_a_linear_evaluator() {
     assert!(total.accepted > total.probes / 4);
     assert!(total.candidates > total.probes);
     assert!(total.ip_lookups > 1000 && total.process_lookups > 1000);
+    assert!(total.http_pending > total.probes / 20);
 }
 
 #[test]
@@ -686,4 +735,201 @@ fn programs_agree_with_a_linear_evaluator_soak() {
     for seed in 100..160 {
         run_seed(seed, 300, 20);
     }
+}
+
+fn interleaved_url_list(rng: &mut StdRng, blocks: usize, sub_names: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(blocks * 6 + 1);
+    for _ in 0..blocks {
+        let non_url = rng.random_range(1..6);
+        for _ in 0..non_url {
+            match rng.random_range(0..5) {
+                0 => out.push(format!(
+                    "DOMAIN,{},{}",
+                    choose(rng, &HOSTS),
+                    choose(rng, &TARGETS)
+                )),
+                1 => out.push(format!(
+                    "DOMAIN-SUFFIX,{},{}",
+                    choose(rng, &["a.com", "b.com", "c.org", "io"]),
+                    choose(rng, &TARGETS)
+                )),
+                2 => out.push(format!(
+                    "IP-CIDR,{},{}{}",
+                    choose(rng, &CIDRS),
+                    choose(rng, &TARGETS),
+                    flags(rng)
+                )),
+                3 if !sub_names.is_empty() => out.push(format!(
+                    "SUB-RULE,(URL-REGEX,{}),{}",
+                    choose(rng, &URL_PATTERNS),
+                    choose(rng, sub_names)
+                )),
+                _ => out.push(format!(
+                    "AND,((DOMAIN,{}),(URL-REGEX,{})),{}",
+                    choose(rng, &HOSTS),
+                    choose(rng, &URL_PATTERNS),
+                    choose(rng, &TARGETS)
+                )),
+            }
+        }
+        out.push(url_line(rng));
+    }
+    if rng.random_bool(0.5) {
+        out.push(format!("MATCH,{}", choose(rng, &TARGETS)));
+    }
+    out
+}
+
+#[test]
+fn interleaved_url_leaves_agree_with_linear_evaluator() {
+    let mut rng = StdRng::seed_from_u64(42);
+    let kit = Kit::new();
+    let sets = install_sets(&kit);
+    let mut hits = 0usize;
+    let mut set_programs = 0usize;
+    for case_no in 0..80 {
+        let blocks = rng.random_range(3..20);
+        let case = Case {
+            rules: interleaved_url_list(&mut rng, blocks, &["s0", "s1"]),
+            subs: vec![
+                ("s0".to_string(), interleaved_url_list(&mut rng, 4, &[])),
+                ("s1".to_string(), interleaved_url_list(&mut rng, 4, &["s0"])),
+            ],
+        };
+        let probes: Vec<Flow> = (0..12).map(|_| flow(&mut rng)).collect();
+        for merge in [1, 2, 8, 1000] {
+            let (program, rules, subs) = compile_case(&kit, &case, merge);
+            if program.url_set.is_set() {
+                set_programs += 1;
+            }
+            for flow in &probes {
+                for accept_first in [false, true] {
+                    let want = oracle(&rules, &subs, &sets, flow, accept_first);
+                    let got = drive(&program, &kit.geo, flow, accept_first);
+                    hits += got.candidates.len();
+                    assert_eq!(
+                        want, got,
+                        "interleaved case {case_no} merge {merge} accept_first {accept_first}\nrules: {:#?}\nsubs: {:#?}\nflow http {:?}",
+                        case.rules, case.subs, flow.http
+                    );
+                }
+            }
+        }
+    }
+    assert!(set_programs > 100, "expected UrlSet::Set to be exercised");
+    assert!(hits > 1000);
+}
+
+#[test]
+fn chunked_url_run_and_set_agree_with_linear_oracle() {
+    let mut rng = StdRng::seed_from_u64(99);
+    let patterns = [
+        r"^https?://([a-z0-9-]+\.)*a\.com/p",
+        r"/api/v\d+/alpha",
+        r"(?i)\.b\.com/.*\.png$",
+        r"^https://c\.org/(?!static/)",
+        r"/collect/\d+/",
+        r"/ad/",
+        r"/track/(?!ignore)",
+        r"(?i)/promo/[a-z]+",
+        r"/tail/end$",
+    ];
+    let urls = [
+        "https://a.com/p/api/v1/alpha",
+        "https://sub.b.com/img/x.PNG",
+        "https://c.org/dyn/ad/tail/end",
+        "https://c.org/static/collect/42/",
+        "https://x.test/track/ok/PROMO/sale/tail/end",
+        "https://x.test/track/ignore/nothing",
+        "https://unlisted.test/plain",
+    ];
+    let mut multi_set_cases = 0usize;
+    let mut multi_run_cases = 0usize;
+
+    for _ in 0..40 {
+        let len = rng.random_range(8..24);
+        let chosen: Vec<&str> = (0..len).map(|_| choose(&mut rng, &patterns)).collect();
+        let compiled: Vec<fancy_regex::Regex> = chosen
+            .iter()
+            .map(|p| fancy_regex::Regex::new(p).unwrap())
+            .collect();
+
+        for limit in [1024usize, 2048, 4096] {
+            let run_items: Vec<(u32, crate::runs::CompiledUrl)> = chosen
+                .iter()
+                .zip(&compiled)
+                .enumerate()
+                .map(|(i, (pat, re))| {
+                    let item = match concord_config::mitm::delegatable_within_nfa_limit(pat) {
+                        Some(cooked) => crate::runs::CompiledUrl::Delegated {
+                            cooked,
+                            source: (*pat).to_string(),
+                        },
+                        None => crate::runs::CompiledUrl::Fancy(re.clone()),
+                    };
+                    (i as u32, item)
+                })
+                .collect();
+            let run =
+                crate::runs::UrlRun::build_with_limit(0, len as u32, run_items, limit).unwrap();
+            if run.bucket_count() >= 2 {
+                multi_run_cases += 1;
+            }
+
+            let mut del_cooked = Vec::new();
+            let mut del_sources = Vec::new();
+            let mut del_indices = Vec::new();
+            for (i, pat) in chosen.iter().enumerate() {
+                if let Some(cooked) = concord_config::mitm::delegatable_within_nfa_limit(pat) {
+                    del_cooked.push(cooked);
+                    del_sources.push((*pat).to_string());
+                    del_indices.push(i);
+                }
+            }
+            let set =
+                crate::runs::UrlSet::build_with_limit(del_cooked, del_sources, limit).unwrap();
+            if set.bucket_count() >= 2 {
+                multi_set_cases += 1;
+            }
+
+            for url in urls {
+                let mut want_run = Vec::new();
+                for (i, re) in compiled.iter().enumerate() {
+                    if re.is_match(url).unwrap_or(false) {
+                        want_run.push(i as u32);
+                    }
+                }
+                let mut got_run = Vec::new();
+                let mut from = 0u32;
+                while let Some(hit) = run.next_from(url, from) {
+                    got_run.push(hit);
+                    from = hit + 1;
+                }
+                assert_eq!(want_run, got_run, "UrlRun mismatch limit={limit} url={url}");
+
+                let http = std::sync::Arc::new(concord_common::HttpFacts {
+                    url: url.into(),
+                    host: "a.com".into(),
+                    user_agent: None,
+                });
+                let mut order: Vec<usize> = (0..del_indices.len()).collect();
+                for i in (1..order.len()).rev() {
+                    let j = rng.random_range(0..=i);
+                    order.swap(i, j);
+                }
+                let mut cache = None;
+                for &slot in order.iter().chain(order.iter().rev()) {
+                    let orig_idx = del_indices[slot];
+                    let want = compiled[orig_idx].is_match(url).unwrap_or(false);
+                    let got = set.matches(slot as u32, &http, &mut cache);
+                    assert_eq!(
+                        want, got,
+                        "UrlSet mismatch limit={limit} slot={slot} url={url}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(multi_run_cases > 20, "expected multi-bucket UrlRun cases");
+    assert!(multi_set_cases > 20, "expected multi-bucket UrlSet cases");
 }

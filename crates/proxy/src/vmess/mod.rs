@@ -1,6 +1,7 @@
 mod cfb;
 pub(crate) mod crypto;
-mod stream;
+mod one_shot;
+pub(crate) mod stream;
 
 use std::cell::Cell;
 use std::hash::{BuildHasher, RandomState};
@@ -130,7 +131,7 @@ impl Outbound for Vmess {
 }
 
 /// Datagrams that are one VMess chunk each.
-struct VmessPackets {
+pub(crate) struct VmessPackets {
     stream: Mutex<BoxedVmess>,
     remote: Address,
     packet_addr: bool,
@@ -139,7 +140,7 @@ struct VmessPackets {
 }
 
 impl VmessPackets {
-    fn new(stream: BoxedVmess, remote: Address, packet_addr: bool) -> Self {
+    pub(crate) fn new(stream: BoxedVmess, remote: Address, packet_addr: bool) -> Self {
         VmessPackets {
             stream: Mutex::new(stream),
             remote,

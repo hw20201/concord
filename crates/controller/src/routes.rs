@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_api::{Control, ControlService, Delivery, Origin, Reload, valid_status_ranges};
+use concord_common::Tasks;
 use concord_proto::types::{
     ConfigPatchParams, ConnectionCloseParams, CoreEvent, DelayRunEvent, DelayRunParams,
     DelayTestParams, DnsQueryParams, Empty, EventsWatchParams, GeoUpdateParams, ProviderKind,
@@ -15,7 +16,6 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body as _, Incoming};
 use serde_json::{Map, Value, json};
-use tokio_util::sync::CancellationToken;
 
 use crate::http::{
     Body, bad_request, empty, error, json, not_found, parse_body, query, segments, unsupported,
@@ -25,7 +25,7 @@ use crate::stream;
 
 pub struct Routes {
     pub control: Arc<Control>,
-    pub stop: CancellationToken,
+    pub sessions: Tasks,
 }
 
 impl Routes {
@@ -43,11 +43,11 @@ impl Routes {
             })),
             (&Method::GET, ["traffic"]) => {
                 let values = stream::traffic(&self.control).await;
-                stream::respond(request, values, self.stop.clone())
+                stream::respond(request, values, &self.sessions)
             }
             (&Method::GET, ["memory"]) => {
                 let values = stream::memory(self.control.clone());
-                stream::respond(request, values, self.stop.clone())
+                stream::respond(request, values, &self.sessions)
             }
             (&Method::GET, ["logs"]) => self.logs(request).await,
             (_, ["configs", ..]) => self.configs(request, &method, &path[1..]).await,
@@ -93,7 +93,7 @@ impl Routes {
         };
         let structured = query(request.uri(), "format").as_deref() == Some("structured");
         let values = stream::logs(&self.control, level, structured).await;
-        stream::respond(request, values, self.stop.clone())
+        stream::respond(request, values, &self.sessions)
     }
 
     async fn catalog(&self) -> Option<Catalog> {
@@ -324,12 +324,9 @@ impl Routes {
                 };
                 let values =
                     stream::connections(self.control.clone(), Duration::from_millis(period));
-                stream::respond(request, values, self.stop.clone())
+                stream::respond(request, values, &self.sessions)
             }
-            (&Method::GET, []) => {
-                let mut table = stream::Table::new(self.control.clone());
-                json(&table.snapshot().await)
-            }
+            (&Method::GET, []) => json(&stream::connection_snapshot(&self.control).await),
             (&Method::DELETE, []) => {
                 let params = ConnectionCloseParams {
                     ids: None,
@@ -705,7 +702,6 @@ fn patch_params(body: &Map<String, Value>, host_owned: bool) -> Result<ConfigPat
                     .get("device")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                stack: tun.get("stack").and_then(Value::as_str).map(str::to_string),
                 auto_route: tun.get("auto-route").and_then(Value::as_bool),
             });
         }
@@ -843,6 +839,21 @@ mod tests {
         ));
         let params = patch_params(&body, false).ok().unwrap();
         assert_eq!(params.tun.map(|tun| tun.enable), Some(true));
+    }
+
+    #[test]
+    fn a_tun_stack_patches_nothing() {
+        let without = patch_params(&object(json!({ "tun": { "enable": true } })), false).ok();
+        for stack in [
+            json!("System"),
+            json!("bogus"),
+            json!(""),
+            json!(1),
+            json!({}),
+        ] {
+            let body = object(json!({ "tun": { "enable": true, "stack": stack } }));
+            assert_eq!(patch_params(&body, false).ok(), without, "{stack}");
+        }
     }
 
     #[test]

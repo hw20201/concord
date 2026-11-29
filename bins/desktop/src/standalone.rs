@@ -12,11 +12,12 @@ use concord_proto::types::{
     LogWatchParams, ProfileRef,
 };
 use futures_util::StreamExt;
+use tokio_util::sync::CancellationToken;
 
 pub const USAGE: &str = "\
 Usage: concord run [-c <file>] [-d <directory>]
 
-  -c, --config <file>         The Clash profile to run [default: <directory>/config.yaml]
+  -c, -f, --config <file>     The Clash profile to run [default: <directory>/config.yaml]
   -d, --directory <directory> Home of the working config, geo data and provider caches
                               [default: ~/.config/concord]
   -h, --help                  Print this help
@@ -45,7 +46,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     while let Some(arg) = args.next() {
         let slot = match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
-            "-c" | "--config" => &mut config,
+            "-c" | "-f" | "--config" => &mut config,
             "-d" | "--directory" => &mut home,
             _ => return Err(format!("unexpected argument {arg}")),
         };
@@ -65,7 +66,11 @@ fn default_home() -> Option<PathBuf> {
 }
 
 pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
-    let controller = tokio::spawn(concord_controller::serve(Arc::clone(&control)));
+    let controller_stop = CancellationToken::new();
+    let controller = tokio::spawn(concord_controller::serve(
+        Arc::clone(&control),
+        controller_stop.clone(),
+    ));
     let code = match start(&control, &options).await {
         Ok(home) => {
             serve(&control, options.config.as_deref(), &home).await;
@@ -76,7 +81,8 @@ pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
             ExitCode::FAILURE
         }
     };
-    controller.abort();
+    controller_stop.cancel();
+    let _ = controller.await;
     super::shut_down(&control).await;
     code
 }
@@ -258,6 +264,10 @@ mod tests {
             parse_args(&["--directory", "home", "--config", "a.yaml"]),
             Ok(expected)
         );
+        let Ok(Command::Run(options)) = parse_args(&["-d", "home", "-f", "a.yaml"]) else {
+            panic!("-f is -c")
+        };
+        assert_eq!(options.config, Some(PathBuf::from("a.yaml")));
     }
 
     #[test]

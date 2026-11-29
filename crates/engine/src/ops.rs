@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 
@@ -155,13 +154,11 @@ pub(crate) fn clear_effect(home: &HomeDir, profile_id: i64) -> Result<(), Failur
     if profile_id <= 0 {
         return Err(Failure::core("invalid profile id"));
     }
-    let root = home.join("profiles").join("providers");
-    match std::fs::remove_dir_all(root.join(profile_id.to_string())) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+    let root = std::path::Path::new("profiles").join("providers");
+    home.remove_dir_confined(root.join(profile_id.to_string()))?;
+    if let Ok(confined) = home.confine(&root) {
+        let _ = std::fs::remove_dir(confined);
     }
-    let _ = std::fs::remove_dir(root);
     Ok(())
 }
 
@@ -240,7 +237,7 @@ mod tests {
         let path = dir.path().join("config.yaml");
         std::fs::write(
             &path,
-            "geodata-mode: true\ntun: {enable: true, congestion-controller: bbr3}\n",
+            "inbound-tfo: true\ntun: {enable: true, congestion-controller: bbr3}\n",
         )
         .unwrap();
         let path = path.to_string_lossy().into_owned();
@@ -248,7 +245,7 @@ mod tests {
             warnings.into_iter().map(|w| (w.path, w.code)).collect()
         };
         let desktop = codes(check_config(path.clone(), false).await.unwrap());
-        assert!(desktop.contains(&("geodata-mode".into(), "unsupported_key")));
+        assert!(desktop.contains(&("inbound-tfo".into(), "unsupported_key")));
         assert!(desktop.contains(&("tun.congestion-controller".into(), "not_applied")));
         let android = codes(check_config(path, true).await.unwrap());
         assert!(!android.iter().any(|(path, _)| path.starts_with("tun.")));

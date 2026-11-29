@@ -135,6 +135,7 @@ pub fn meta(key: &str) -> Meta {
         "cps" => ("connections/s", Higher),
         "jain" => ("fairness (Jain)", Higher),
         "min_flow_gbps" => ("slowest flow Gbit/s", Higher),
+        "min_flow_mbps" => ("slowest flow Mbit/s", Higher),
         "interval_p10_gbps" => ("p10 of 100 ms rates, Gbit/s", Higher),
         "ipc" => ("instructions/cycle", Higher),
         "cpu_s_per_gb" => ("core CPU-s/GB", Lower),
@@ -142,7 +143,9 @@ pub fn meta(key: &str) -> Meta {
         "cycles_per_byte" => ("core cycles/byte", Lower),
         "instructions_per_byte" => ("core instructions/byte", Lower),
         "ctx_per_mb" => ("context switches/MB", Lower),
+        "ctx_per_min" => ("context switches/min", Lower),
         "syscalls_per_mb" => ("syscalls/MB", Lower),
+        "syscalls_per_min" => ("syscalls/min", Lower),
         "syscalls_per_tx" => ("syscalls/transaction", Lower),
         "syscalls_per_conn" => ("syscalls/connection", Lower),
         "recv_calls_per_mb" => ("core receive-family calls/MB", Neither),
@@ -150,6 +153,7 @@ pub fn meta(key: &str) -> Meta {
         "server_syscalls_per_mb" => ("server syscalls/MB", Neither),
         "socket_bytes_per_recv_call" => ("socket bytes per receive call", Neither),
         "socket_bytes_per_send_call" => ("socket bytes per send call", Neither),
+        k if k.starts_with("sys_") && k.ends_with("_per_min") => ("calls/min", Neither),
         k if k.starts_with("sys_") || k.starts_with("server_sys_") => ("calls/MB", Neither),
         "vfs_reads_per_mb" => ("core VFS reads/MB", Neither),
         "vfs_writes_per_mb" => ("core VFS writes/MB", Neither),
@@ -189,6 +193,8 @@ pub fn meta(key: &str) -> Meta {
         "cpu_us_per_tx" => ("core CPU-µs/transaction", Lower),
         "kcycles_per_tx" => ("core kcycles/transaction", Lower),
         "cpu_us_per_conn" => ("core CPU-µs/connection", Lower),
+        "cpu_us_per_page" => ("core CPU-µs/page", Lower),
+        k if k.starts_with("bare_") => ("without the core", Neither),
         "kcycles_per_conn" => ("core kcycles/connection", Lower),
         "cores" => ("core CPUs busy", Neither),
         "server_cores" => ("server CPUs busy", Neither),
@@ -201,6 +207,7 @@ pub fn meta(key: &str) -> Meta {
         "footprint_mib" => ("MiB", Lower),
         "rss_mib" => ("RSS MiB", Lower),
         "loss_pct" => ("loss %", Lower),
+        "slow_pct" => ("transactions above --rr-slow-ms %", Lower),
         "error_pct" => ("errors %", Lower),
         "kib_per_conn" => ("KiB/held connection", Lower),
         "retained_kib_per_conn" => ("KiB/connection left after close", Lower),
@@ -208,6 +215,10 @@ pub fn meta(key: &str) -> Meta {
         "fds_per_conn" => ("fds/held connection", Lower),
         "open_ms" => ("ms to open all", Lower),
         "ready_ms" => ("ms to ready", Lower),
+        "first_byte_ms" => (
+            "ms from connect to first payload byte (uploads: origin confirmation)",
+            Lower,
+        ),
         "stop_ms" => ("ms to exit", Lower),
         "ready_cpu_ms" => ("CPU-ms at first byte", Lower),
         "startup_cpu_ms" => ("CPU-ms after settling", Lower),
@@ -233,10 +244,27 @@ pub fn primary(workload: &str) -> &'static [&'static str] {
         "tcp-rr" | "mitm-rr" | "mitm-h2-rr" | "http-rr" => {
             &["tps", "p50_us", "p99_us", "cpu_us_per_tx"]
         }
-        "tcp-crr" | "mitm-crr" => &["cps", "p50_ms", "p99_ms", "cpu_us_per_conn", "error_pct"],
+        "tcp-crr" | "mitm-crr" | "udp-crr" => {
+            &["cps", "p50_ms", "p99_ms", "cpu_us_per_conn", "error_pct"]
+        }
+        "page-load" => &[
+            "page_p50_ms",
+            "page_p95_ms",
+            "ttfb_p50_ms",
+            "ttfb_p95_ms",
+            "bare_page_p50_ms",
+            "error_pct",
+        ],
         "udp-stream" => &["mbps", "loss_pct", "rtt_p99_us", "cpu_s_per_gb"],
+        "udp-multi" => &["mbps", "loss_pct", "cpu_s_per_gb", "jain", "min_flow_mbps"],
         "udp-rr" => &["rtt_p50_us", "rtt_p99_us", "loss_pct"],
         "idle" => &["kib_per_conn", "retained_kib_per_conn", "open_ms"],
+        "quiet" => &[
+            "ctx_per_min",
+            "sys_epoll_pwait_per_min",
+            "sys_epoll_pwait2_per_min",
+            "sys_futex_per_min",
+        ],
         "startup" => &["ready_ms", "footprint_mib", "threads", "stop_ms"],
         "large" => &["ready_ms", "peak_mib", "footprint_mib"],
         _ => &[],

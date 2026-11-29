@@ -69,6 +69,7 @@ pub struct Profile {
     /// already merged in, their section lines are not.
     pub modules: Vec<AppliedModule>,
     pub tls: TlsConfig,
+    pub inbounds: crate::listener::InboundDefs,
     pub report: LoadReport,
 }
 
@@ -116,6 +117,7 @@ impl Profile {
             mitm: crate::mitm::MitmDef::default(),
             modules: Vec::new(),
             tls: TlsConfig::default(),
+            inbounds: crate::listener::InboundDefs::default(),
             report: LoadReport::default(),
         }
     }
@@ -412,40 +414,7 @@ fn resolve_groups(
     Ok((groups, refused))
 }
 
-fn warn_tun_settings(tun: &TunConfig, report: &mut LoadReport) {
-    if !tun.enable {
-        return;
-    }
-    match tun.stack_name.to_ascii_lowercase().as_str() {
-        "mixed" => report.warn(
-            "tun_stack_fallback",
-            "tun.stack",
-            "mixed runs as the userspace stack",
-        ),
-        "system" => report.warn(
-            "tun_stack_fallback",
-            "tun.stack",
-            "the system stack is not available, so the userspace stack runs instead",
-        ),
-        _ => {}
-    }
-}
-
 fn warn_ignored_sections(raw: &RawConfig, report: &mut LoadReport) {
-    let differs = |map: &Map, key: &str, default: bool| {
-        map.get(key)
-            .and_then(crate::lenient::to_bool)
-            .is_some_and(|value| value != default)
-    };
-    if differs(&raw.experimental, "quic-go-disable-gso", false)
-        || differs(&raw.experimental, "quic-go-disable-ecn", true)
-    {
-        report.warn(
-            "not_applied",
-            "experimental",
-            "quic-go-disable-gso and quic-go-disable-ecn are not applied by this core",
-        );
-    }
     for key in [
         "certificate",
         "private-key",
@@ -481,9 +450,6 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let geo = GeoConfig::from_map(&raw.geox_url)?;
     let hosts = parse_hosts(&raw.hosts, &mut report)?;
 
-    if !options.android {
-        warn_tun_settings(&tun, &mut report);
-    }
     warn_ignored_sections(&raw, &mut report);
     if dns.enable {
         for (key, iface) in dns.dhcp_interfaces() {
@@ -608,16 +574,9 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     };
     let (rules, sub_rules) =
         checked_rules(rules, &raw.lines.rules, &mut modules, &ctx, &mut report)?;
-    for rule in &dns.fake_ip_filter_rules {
-        let mut sets = Vec::new();
-        rule.cond.rule_sets(&mut sets);
-        if let Some(missing) = sets.into_iter().find(|name| !provider_names.contains(name)) {
-            return Err(ConfigError::new(format!(
-                "dns.fake-ip-filter [{}] error: rule-set '{missing}' not found",
-                rule.text
-            )));
-        }
-    }
+    check_fake_ip_filter(&dns, &provider_names)?;
+    let inbounds = crate::listener::from_general(&raw.general, &mut report)?;
+    crate::listener::check_refs(&inbounds, &names.known, &names.quarantined, &sub_rules)?;
 
     let flag = |map: &Map, key: &str| {
         map.get(key)
@@ -647,8 +606,23 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         mitm,
         modules: modules.list,
         tls: TlsConfig::from_map(&raw.tls),
+        inbounds,
         report,
     })
+}
+
+fn check_fake_ip_filter(dns: &DnsConfig, provider_names: &HashSet<&str>) -> Result<()> {
+    for rule in &dns.fake_ip_filter_rules {
+        let mut sets = Vec::new();
+        rule.cond.rule_sets(&mut sets);
+        if let Some(missing) = sets.into_iter().find(|name| !provider_names.contains(name)) {
+            return Err(ConfigError::new(format!(
+                "dns.fake-ip-filter [{}] error: rule-set '{missing}' not found",
+                rule.text
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -702,7 +676,7 @@ rules:
         let text = "\
 proxies:
   - {name: a, type: socks5, server: 127.0.0.1, port: 1080}
-  - {name: ts, type: tailscale}
+  - {name: ts, type: easytier}
   - {name: kcp, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: mkcp}
 proxy-groups:
   - {name: mixed, type: select, proxies: [a, ts]}
@@ -799,9 +773,9 @@ rules:
     }
 
     #[test]
-    fn a_tailscale_dns_server_is_skipped_and_a_list_of_only_those_answers_refused() {
+    fn an_easytier_dns_server_is_skipped_and_a_list_of_only_those_answers_refused() {
         let profile = load_text(
-            "dns:\n  nameserver: ['ts://node', 8.8.8.8]\n  nameserver-policy: {'+.ts.net': 'tailscale://node'}\n",
+            "dns:\n  nameserver: ['et://node', 8.8.8.8]\n  nameserver-policy: {'+.ts.net': 'easytier://node'}\n",
         )
         .unwrap();
         let texts: Vec<&str> = profile
@@ -912,18 +886,6 @@ proxy-groups:
     }
 
     #[test]
-    fn a_tun_stack_that_is_not_run_as_named_is_warned() {
-        for stack in ["mixed", "System"] {
-            let text = format!("tun:\n  enable: true\n  stack: {stack}\n");
-            assert_eq!(warned_paths(&text, false), ["tun.stack"], "{stack}");
-            assert!(warned_paths(&text, true).is_empty(), "{stack} on android");
-        }
-        assert!(warned_paths("tun:\n  enable: true\n  stack: mips\n", false).is_empty());
-        assert!(warned_paths("tun:\n  enable: false\n  stack: system\n", false).is_empty());
-        assert!(warned_paths("tun:\n  enable: true\n  gso: true\n", false).is_empty());
-    }
-
-    #[test]
     fn a_rule_provider_path_in_bundle_is_warned_and_the_provider_kept() {
         let text = "rule-providers:\n  cn: {type: http, behavior: domain, format: mrs, url: \"https://a.test/cn.mrs\", path: ./cn.mrs, path-in-bundle: geo/geosite/cn.mrs}\n  \
                     own: {type: inline, behavior: domain, payload: [a.test], path-in-bundle: x}\n\
@@ -1015,7 +977,7 @@ proxy-groups:
     #[test]
     fn an_include_all_group_names_the_set_aside_nodes_it_lost() {
         let profile = load_text(
-            "proxies:\n  - {name: hk-a, type: socks5, server: 127.0.0.1, port: 1}\n  - {name: hk-b, type: tailscale}\n\
+            "proxies:\n  - {name: hk-a, type: socks5, server: 127.0.0.1, port: 1}\n  - {name: hk-b, type: easytier}\n\
              proxy-groups:\n  - {name: HK, type: select, include-all-proxies: true, filter: hk}\n  \
              - {name: TS, type: select, include-all-proxies: true, filter: hk-b, empty-fallback: DIRECT}\n",
         )
@@ -1153,17 +1115,29 @@ proxy-groups:
     }
 
     #[test]
+    fn experimental_keys_for_quic_go_take_any_value_without_an_effect_or_a_warning() {
+        let loaded = |text: &str| {
+            let mut profile = load_text(text).unwrap();
+            let report = std::mem::take(&mut profile.report);
+            (format!("{profile:?}"), report.warnings)
+        };
+        let empty = loaded("");
+        for key in ["quic-go-disable-gso", "quic-go-disable-ecn", "fingerprints"] {
+            for value in ["true", "false", "bogus", "[a]", "{a: 1}", "null"] {
+                let text = format!("experimental:\n  {key}: {value}\n");
+                assert_eq!(loaded(&text), empty, "{key}: {value}");
+            }
+        }
+    }
+
+    #[test]
     fn settings_that_are_not_applied_are_warned_unless_they_are_the_defaults() {
         assert!(
             warned_paths(
-                "experimental:\n  quic-go-disable-gso: false\n  quic-go-disable-ecn: true\ntls:\n  certificate: \"\"\n  custom-certifactes: []\n",
+                "tls:\n  certificate: \"\"\n  custom-certifactes: []\n",
                 false
             )
             .is_empty()
-        );
-        assert_eq!(
-            warned_paths("experimental:\n  quic-go-disable-ecn: false\n", false),
-            ["experimental"]
         );
         assert_eq!(
             warned_paths("tls:\n  certificate: server.crt\n  ech-key: k\n", false),
@@ -1212,37 +1186,31 @@ proxy-groups:
     }
 
     #[test]
-    fn asking_for_geoip_dat_warns() {
-        let warned = |text: &str| -> Vec<String> {
-            load_text(text)
-                .unwrap()
-                .report
-                .warnings
-                .iter()
-                .map(|warning| warning.path.clone())
-                .collect()
-        };
-        assert_eq!(warned("geodata-mode: true\n"), ["geodata-mode"]);
-        assert!(warned("geodata-mode: false\n").is_empty());
-        assert_eq!(
-            warned("geox-url:\n  geoip: http://x/geoip.dat\n"),
-            ["geox-url.geoip"]
-        );
+    fn listeners_and_tunnels_load_and_keep_the_profile_text() {
+        let text = "listeners:\n  - {name: l, type: socks, port: 1, proxy: a}\n\
+                    tunnels: ['tcp,:2,1.1.1.1:53,g']\nss-config: ''\n";
+        let profile = load_text(&format!("{BASE}{text}")).unwrap();
+        assert_eq!(profile.inbounds.listeners[0].name, "l");
+        assert_eq!(profile.inbounds.tunnels[0].proxy.as_deref(), Some("g"));
+        assert!(profile.report.warnings.is_empty(), "{:?}", profile.report);
+        let raw = crate::raw::parse_raw(text.as_bytes()).unwrap();
+        assert_eq!(raw.to_json()["listeners"][0]["name"], "l");
     }
 
     #[test]
-    fn tier_two_sections_warn_and_are_never_opened() {
-        let profile =
-            load_text("listeners:\n  - {name: l, type: socks, port: 1}\ntunnels: [tcp]\n").unwrap();
-        let report = profile.report.to_json();
-        let warned: Vec<&str> = report
-            .as_array()
-            .map(|items| items.iter().filter_map(|w| w["path"].as_str()).collect())
-            .unwrap_or_default();
-        assert!(
-            warned.contains(&"listeners") && warned.contains(&"tunnels"),
-            "{warned:?}"
+    fn inbound_references_must_exist() {
+        let listener = |extra: &str| {
+            format!("{BASE}listeners:\n  - {{name: l, type: http, port: 1, {extra}}}\n")
+        };
+        assert!(error(&listener("proxy: nope")).contains("listener l: proxy nope not found"));
+        assert!(error(&listener("rule: nope")).contains("listener l: sub-rule nope not found"));
+        let with_sub = format!(
+            "{}sub-rules:\n  inner: [\"MATCH,DIRECT\"]\n",
+            listener("rule: inner")
         );
+        load_text(&with_sub).unwrap();
+        let tunnel = format!("{BASE}tunnels: ['tcp,:2,1.1.1.1:53,nope']\n");
+        assert!(error(&tunnel).contains("tunnel proxy nope not found"));
     }
 
     #[test]
@@ -1254,7 +1222,7 @@ proxy-providers:
     type: inline
     payload:
       - {name: c, type: socks5, server: 127.0.0.3, port: 1080}
-      - {name: d, type: tailscale}
+      - {name: d, type: easytier}
 proxy-groups:
   - {name: g, type: select, use: [sub]}
 ";

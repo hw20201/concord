@@ -15,9 +15,10 @@ use crate::script::{
 };
 use crate::task::ScriptRunError;
 use crate::testing::{
-    Client, Handler, Reply, Rig, TestServer, echo, eventually, flow, header_value, offer_on,
-    rig_for, start_server,
+    Client, Handler, Reply, Rig, TestServer, echo, flow, header_value, offer_on, rig_for,
+    start_server,
 };
+use concord_test_support::eventually;
 
 async fn scripted(programs: Vec<(&str, Arc<dyn ScriptProgram>)>) -> (TestServer, Rig) {
     let server = start_server(true, &["http/1.1", "h2"], echo()).await;
@@ -59,7 +60,7 @@ async fn a_request_script_rewrites_answers_and_aborts() {
                     vec!["application/json".to_string()],
                 )]
                 .into(),
-                body: Some(b"tea".to_vec()),
+                body: Some(bytes::Bytes::from_static(b"tea")),
                 trailers: None,
             }),
             ..ScriptResult::default()
@@ -145,7 +146,7 @@ async fn a_response_script_rewrites_status_and_body() {
             .body
             .clone()
             .unwrap_or_default();
-        let mut changed = body.clone();
+        let mut changed = body.to_vec();
         changed.extend_from_slice(b"+script");
         Ok(ScriptResult {
             status: 201,
@@ -200,8 +201,9 @@ fn appends(mark: &'static str) -> Arc<dyn ScriptProgram> {
             .as_ref()
             .unwrap()
             .body
-            .clone()
-            .unwrap_or_default();
+            .as_deref()
+            .unwrap_or_default()
+            .to_vec();
         body.extend_from_slice(mark.as_bytes());
         Ok(ScriptResult {
             body: Some(body),
@@ -320,7 +322,7 @@ async fn sessions_past_the_limit_are_relayed() {
     let engine = rig.mitm.engine().unwrap();
     assert_eq!(engine.core.open_sessions(), 1);
     drop(first);
-    eventually(|| engine.core.open_sessions() == 0).await;
+    assert!(eventually(|| engine.core.open_sessions() == 0).await);
 }
 
 #[tokio::test]
@@ -402,7 +404,7 @@ async fn tasks_run_while_started_and_the_user_can_run_them() {
     ])));
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     rig.mitm.set_running(true);
-    eventually(|| runs.load(Ordering::SeqCst) == 1).await;
+    assert!(eventually(|| runs.load(Ordering::SeqCst) == 1).await);
     let output = rig.mitm.run_script("Tool").await.unwrap();
     assert_eq!(
         (output.logs.as_slice(), output.result.as_str()),
@@ -535,7 +537,7 @@ async fn a_response_script_gets_a_decoded_body_and_the_request_id() {
             }
             let mut header = response.header.clone();
             header.insert("X-Status".into(), vec![response.status.to_string()]);
-            let body = String::from_utf8(response.body.clone().unwrap_or_default())
+            let body = String::from_utf8(response.body.as_deref().unwrap_or_default().to_vec())
                 .unwrap()
                 .replace(r#""ad":true"#, r#""ad":false"#);
             Ok(ScriptResult {
@@ -713,7 +715,7 @@ async fn cron_scripts_run_while_started() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(lock(&runs).is_empty(), "a cron script ran while stopped");
     rig.mitm.set_running(true);
-    eventually(|| !lock(&runs).is_empty()).await;
+    assert!(eventually(|| !lock(&runs).is_empty()).await);
     assert_eq!(
         lock(&runs)[0],
         Run {
@@ -751,7 +753,7 @@ async fn event_scripts_run_on_their_event_while_started() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(lock(&runs).is_empty(), "ran on another event");
     rig.mitm.notify(EVENT_NETWORK_CHANGED);
-    eventually(|| !lock(&runs).is_empty()).await;
+    assert!(eventually(|| !lock(&runs).is_empty()).await);
     assert_eq!(lock(&runs)[0].event, EVENT_NETWORK_CHANGED);
 }
 
@@ -1036,4 +1038,310 @@ async fn a_notice_on_a_request_bound_elsewhere_names_no_connection_until_it_is_s
         named[1].0 == "R" && named[1].1.is_some_and(|seq| seq != 1),
         "the response names the connection to other.test: {named:?}"
     );
+}
+
+#[tokio::test]
+async fn stage_boundaries_rescan_url_after_whole_head_url_rewrite_and_request_script() {
+    let seen_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let req_ids = seen_ids.clone();
+    let req_script = sync_program(move |inv| {
+        lock(&req_ids).push(inv.request.as_ref().unwrap().id.clone());
+        Ok(ScriptResult {
+            url: "https://example.test/three".to_string(),
+            ..ScriptResult::default()
+        })
+    });
+    let resp_ids = seen_ids.clone();
+    let resp_script = sync_program(move |inv| {
+        lock(&resp_ids).push(inv.request.as_ref().unwrap().id.clone());
+        let mut header = inv.response.as_ref().unwrap().header.clone();
+        header.insert("X-Resp-Script".to_string(), vec!["ran".to_string()]);
+        Ok(ScriptResult {
+            header: Some(header),
+            ..ScriptResult::default()
+        })
+    });
+
+    // Case A: whole-head rewrites /A%2fb?q=%2B -> /one, url-rewrite -> /two, map-local hits /two.
+    let (_server, rig) = scripted(vec![("req", req_script), ("resp", resp_script)]).await;
+    let errors = rig.config(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "header-rewrite": [
+            r"http-request ^https://example\.test/A%2fb\?q=%2B header-text-replace ^(GET\s+)/A%2fb\?q=%2B(\s+HTTP/) $1/one$2",
+        ],
+        "url-rewrite": [
+            r"^https://example\.test/one https://example.test/two header",
+        ],
+        "map-local": [
+            r#"^https://example\.test/two data-type=text data="local-two" status-code=200"#,
+        ],
+    }));
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let reply = client.get("/A%2fb?q=%2B").await;
+    assert_eq!(reply.text(), "local-two");
+
+    // Case B: no map-local; request script rewrites /two -> /three; response rules + script hit /three
+    // and both request & response scripts receive the same non-empty request ID.
+    let errors = rig.config(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "header-rewrite": [
+            r"http-request ^https://example\.test/A%2fb\?q=%2B header-text-replace ^(GET\s+)/A%2fb\?q=%2B(\s+HTTP/) $1/one$2",
+            r"http-response ^https://example\.test/three header-add X-Resp-Rule yes",
+        ],
+        "url-rewrite": [
+            r"^https://example\.test/one https://example.test/two header",
+        ],
+        "script": [
+            r"req = type=http-request,pattern=^https://example\.test/two,script-path=req.js",
+            r"resp = type=http-response,pattern=^https://example\.test/three,script-path=resp.js",
+        ],
+    }));
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let reply = client.get("/A%2fb?q=%2B").await;
+    assert_eq!(reply.header("x-resp-rule"), "yes");
+    assert_eq!(reply.header("x-resp-script"), "ran");
+    let ids = lock(&seen_ids).clone();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(!ids[0].is_empty() && ids[0] == ids[1], "{ids:?}");
+}
+
+#[tokio::test]
+async fn response_precheck_preserves_identity_fallback_sent_headers_and_response_only_id() {
+    use crate::testing::{Service, start_service};
+    use http_body_util::BodyExt as _;
+
+    let saw_accept_encoding = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mode_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ae_log = saw_accept_encoding.clone();
+    let mode_flag = mode_on.clone();
+    let service: Service = Arc::new(move |req| {
+        let ae = req
+            .headers()
+            .get(http::header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        lock(&ae_log).push(ae);
+        let on = mode_flag.load(std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            let mut builder = http::Response::builder().status(200);
+            if on {
+                builder = builder.header("X-Mode", "on");
+            }
+            builder
+                .body(
+                    http_body_util::Full::new(bytes::Bytes::from_static(b"body"))
+                        .map_err(|never| match never {})
+                        .boxed(),
+                )
+                .unwrap()
+        })
+    });
+
+    let ran = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let ran1 = ran.clone();
+    let first = sync_program(move |inv| {
+        lock(&ran1).push((
+            "first".to_string(),
+            inv.request.as_ref().unwrap().id.clone(),
+        ));
+        Ok(ScriptResult::default())
+    });
+    let ran2 = ran.clone();
+    let second = sync_program(move |inv| {
+        lock(&ran2).push((
+            "second".to_string(),
+            inv.request.as_ref().unwrap().id.clone(),
+        ));
+        Ok(ScriptResult::default())
+    });
+
+    let server = start_service(&["http/1.1"], service).await;
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("first".into(), first);
+    runtime.0.insert("second".into(), second);
+    let rig = rig_for(&server, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(rig.resources().join("first.js"), "first").unwrap();
+    std::fs::write(rig.resources().join("second.js"), "second").unwrap();
+
+    // Two response scripts on the same URL: first requires-body + X-Mode: on, second unconditional.
+    let errors = rig.config(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "script": [
+            r"s1 = type=http-response,pattern=^https://example\.test/item,requires-body=1,response-head=X-Mode:\s*on,script-path=first.js",
+            r"s2 = type=http-response,pattern=^https://example\.test/item,script-path=second.js",
+        ],
+    }));
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    client.get("/item").await;
+    mode_on.store(true, std::sync::atomic::Ordering::Relaxed);
+    client.get("/item").await;
+
+    let ae = lock(&saw_accept_encoding).clone();
+    assert_eq!(ae, vec!["identity", "identity"]);
+    let log = lock(&ran).clone();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0].0, "second");
+    assert!(
+        !log[0].1.is_empty(),
+        "response-only script must have non-empty request ID"
+    );
+    assert_eq!(log[1].0, "first");
+    assert!(!log[1].1.is_empty());
+
+    // Response header rewrite with request-head condition sees rewritten request header even with NO scripts.
+    let errors = rig.config(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "header-rewrite": [
+            r"http-request ^https://example\.test/cond header-add X-Tag matched",
+            r"http-response ^https://example\.test/cond request-head X-Tag:\s*matched header-add X-Saw-Tag yes",
+        ],
+    }));
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+    let reply = client.get("/cond").await;
+    assert_eq!(reply.header("x-saw-tag"), "yes");
+}
+
+#[tokio::test]
+async fn body_rewrite_to_script_handoff_respects_limits_buffer_and_pressure() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let avail_during = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let bodies_slot: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let program = {
+        let seen = seen.clone();
+        let avail_during = avail_during.clone();
+        let bodies_slot = bodies_slot.clone();
+        sync_program(move |inv| {
+            let body = inv
+                .response
+                .as_ref()
+                .and_then(|r| r.body.as_deref())
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(body).into_owned();
+            lock(&seen).push(text.clone());
+            if let Some(sem) = lock(&bodies_slot).as_ref() {
+                lock(&avail_during).push(sem.available_permits());
+            }
+            Ok(ScriptResult {
+                body: Some(format!("{text}+script").into_bytes()),
+                ..ScriptResult::default()
+            })
+        })
+    };
+    let (_server, rig) = scripted(vec![("post", program)]).await;
+    let errors = rig.config(json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "limits": {"max-body-size": 160, "body-buffer": 256},
+        "body-rewrite": [
+            r"http-response ^https://example\.test/same foo bar",
+            r"http-response ^https://example\.test/grow X XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+            r"http-response ^https://example\.test/big foo bar",
+        ],
+        "script": [
+            r"s1 = type=http-response,pattern=^https://example\.test/same,requires-body=1,script-path=post.js",
+            r"s2 = type=http-response,pattern=^https://example\.test/grow,requires-body=1,max-size=128,script-path=post.js",
+            r"s3 = type=http-response,pattern=^https://example\.test/big,requires-body=1,max-size=-1,script-path=post.js",
+        ],
+    }));
+    assert!(errors.is_empty(), "{errors:?}");
+    let bodies = rig.mitm.engine().unwrap().core.bodies.clone();
+    *lock(&bodies_slot) = Some(bodies.clone());
+
+    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+        .await
+        .unwrap();
+
+    let req = client.request("POST", "/same", &[], "hello foo");
+    let reply = client.send(req).await.unwrap();
+    assert_eq!(reply.text(), "example.test|/same||hello bar+script");
+    assert_eq!(lock(&seen).last().unwrap(), "example.test|/same||hello bar");
+    assert!(
+        *lock(&avail_during).last().unwrap() < 256,
+        "permits must remain held during script execution"
+    );
+    assert_eq!(bodies.available_permits(), 256);
+
+    let req = client.request("POST", "/grow", &[], "X");
+    let reply = client.send(req).await.unwrap();
+    let expected_grown = format!("example.test|/grow||{}", "X".repeat(64));
+    assert_eq!(reply.text(), format!("{expected_grown}+script"));
+    let held = 256 - *lock(&avail_during).last().unwrap();
+    assert!(
+        held >= expected_grown.len(),
+        "permits ({held}) must cover expanded body ({})",
+        expected_grown.len()
+    );
+    assert_eq!(bodies.available_permits(), 256);
+
+    let taken = bodies.clone().try_acquire_many_owned(200).unwrap();
+    let count_before = lock(&seen).len();
+    let req = client.request("POST", "/grow", &[], "X");
+    let reply = client.send(req).await.unwrap();
+    assert_eq!(
+        reply.text(),
+        expected_grown,
+        "extra permit timeout skips script and keeps rewritten body"
+    );
+    assert_eq!(lock(&seen).len(), count_before);
+    drop(taken);
+    assert_eq!(bodies.available_permits(), 256);
+
+    let count_before = lock(&seen).len();
+    let req = client.request("POST", "/grow", &[], "XX");
+    let reply = client.send(req).await.unwrap();
+    assert_eq!(
+        reply.text(),
+        format!("example.test|/grow||{}", "X".repeat(128))
+    );
+    assert_eq!(lock(&seen).len(), count_before);
+
+    let over_max = format!("{}foo", "z".repeat(160));
+    let req = client.request("POST", "/big", &[], &over_max);
+    let reply = client.send(req).await.unwrap();
+    assert_eq!(
+        reply.text(),
+        format!("example.test|/big||{over_max}+script")
+    );
+    assert_eq!(bodies.available_permits(), 256);
+
+    let count_before = lock(&seen).len();
+    rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
+    let req = client.request("POST", "/same", &[], "hello foo");
+    assert_eq!(
+        client.send(req).await.unwrap().text(),
+        "example.test|/same||hello bar"
+    );
+    assert_eq!(lock(&seen).len(), count_before);
+
+    rig.mitm.set_pressure(PRESSURE_NO_BODIES);
+    let req = client.request("POST", "/same", &[], "hello foo");
+    assert_eq!(
+        client.send(req).await.unwrap().text(),
+        "example.test|/same||hello foo"
+    );
+    assert_eq!(lock(&seen).len(), count_before);
 }

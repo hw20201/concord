@@ -19,6 +19,23 @@ const SAMPLES: &[(&str, &str)] = &[
     ("lan-disallowed-ips", "lan-disallowed-ips: [192.168.1.1/32]"),
     ("authentication", "authentication: [\"user:pass\"]"),
     ("skip-auth-prefixes", "skip-auth-prefixes: [10.0.0.0/8]"),
+    (
+        "listeners",
+        "listeners: [{name: in, type: mixed, port: 7896}]",
+    ),
+    ("tunnels", "tunnels: [\"tcp,127.0.0.1:7897,a.test:22\"]"),
+    (
+        "ss-config",
+        "ss-config: \"ss://aes-128-gcm:password@127.0.0.1:7898\"",
+    ),
+    (
+        "vmess-config",
+        "vmess-config: \"vmess://1:9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68@127.0.0.1:7899\"",
+    ),
+    (
+        "tuic-server",
+        "tuic-server: {enable: true, listen: \"127.0.0.1:7900\", users: {9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68: pw}}",
+    ),
     ("mode", "mode: global"),
     ("log-level", "log-level: debug"),
     ("ipv6", "ipv6: false"),
@@ -150,7 +167,6 @@ const SAMPLES: &[(&str, &str)] = &[
     ),
     ("tun.enable", "tun: {enable: true}"),
     ("tun.device", "tun: {device: utun9}"),
-    ("tun.stack", "tun: {stack: gvisor}"),
     ("tun.auto-route", "tun: {auto-route: false}"),
     (
         "tun.auto-detect-interface",
@@ -238,8 +254,6 @@ const SAMPLES: &[(&str, &str)] = &[
         "geox-url: {geosite: \"https://a.test/s.dat\"}",
     ),
     ("profile.store-fake-ip", "profile: {store-fake-ip: true}"),
-    ("geodata-loader", "geodata-loader: standard"),
-    ("profile.store-selected", "profile: {store-selected: false}"),
 ];
 
 /// What a sample is compared with when its key is read only beside another, which the sample
@@ -286,10 +300,14 @@ fn nested(path: &str, value: &str) -> String {
 
 type Loaded = (String, Vec<(String, &'static str)>);
 
-/// What loads, without the report, and the report's codes by path.
 fn loaded(text: &str) -> Result<Loaded, String> {
+    loaded_with(text, &LoadOptions::default())
+}
+
+/// What loads, without the report, and the report's codes by path.
+fn loaded_with(text: &str, options: &LoadOptions) -> Result<Loaded, String> {
     let mut profile: Profile =
-        load_str(text, &LoadOptions::default()).map_err(|err| format!("does not load: {err}"))?;
+        load_str(text, options).map_err(|err| format!("does not load: {err}"))?;
     let report = std::mem::take(&mut profile.report);
     let warnings = report
         .warnings
@@ -336,8 +354,7 @@ fn every_applied_key_changes_what_loads() {
 }
 
 #[test]
-fn every_unsupported_key_is_warned_and_every_inert_key_is_not() {
-    let (empty, _) = loaded("").unwrap();
+fn every_unsupported_key_is_warned() {
     let mut failures = Vec::new();
     for (section, tiers) in SECTIONS {
         for key in tiers.t2 {
@@ -347,17 +364,36 @@ fn every_unsupported_key_is_warned_and_every_inert_key_is_not() {
                 other => failures.push(format!("{path}: not warned ({other:?})")),
             }
         }
-        for key in tiers.inert {
-            let path = path(section, key);
-            match sample(&path).and_then(loaded) {
-                Ok((applied, warnings)) if applied == empty && warnings.is_empty() => {}
-                other => failures.push(format!("{path}: has an effect or a warning ({other:?})")),
-            }
-        }
         let path = path(section, "no-such-key");
         match loaded(&nested(&path, "true")) {
             Ok((_, warnings)) if warnings.contains(&(path.clone(), "unknown_key")) => {}
             other => failures.push(format!("{path}: not reported unknown ({other:?})")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn an_inert_key_takes_any_value_without_an_effect_or_a_warning() {
+    let mut failures = Vec::new();
+    for android in [false, true] {
+        let options = LoadOptions {
+            android,
+            ..LoadOptions::default()
+        };
+        let (empty, _) = loaded_with("", &options).unwrap();
+        for (section, tiers) in SECTIONS {
+            for key in tiers.inert {
+                let path = path(section, key);
+                for value in ["true", "bogus", "1", "[a]", "{a: 1}", "null"] {
+                    match loaded_with(&nested(&path, value), &options) {
+                        Ok((applied, warnings)) if applied == empty && warnings.is_empty() => {}
+                        other => {
+                            failures.push(format!("{path}: {value}, android {android}: {other:?}"))
+                        }
+                    }
+                }
+            }
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

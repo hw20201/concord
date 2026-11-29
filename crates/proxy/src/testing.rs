@@ -337,26 +337,27 @@ pub(crate) fn quic_server(
     alpn: &[u8],
     wrap: impl FnOnce(Arc<dyn quinn::AsyncUdpSocket>) -> Arc<dyn quinn::AsyncUdpSocket>,
 ) -> (quinn::Endpoint, u16) {
+    quic_server_tuned(alpn, wrap, |_| {})
+}
+
+/// `quic_server` with `tune` applied to its transport settings.
+pub(crate) fn quic_server_tuned(
+    alpn: &[u8],
+    wrap: impl FnOnce(Arc<dyn quinn::AsyncUdpSocket>) -> Arc<dyn quinn::AsyncUdpSocket>,
+    tune: impl FnOnce(&mut quinn::TransportConfig),
+) -> (quinn::Endpoint, u16) {
     use quinn::Runtime;
 
     #[allow(clippy::unwrap_used, reason = "test helper")]
     {
-        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![made.cert.der().clone()], key.into())
-        .unwrap();
+        let (mut tls, _) = concord_test_support::localhost_tls(&[&rustls::version::TLS13]);
         tls.alpn_protocols = vec![alpn.to_vec()];
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls)).unwrap(),
         ));
         let mut transport = quinn::TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(1 << 20));
+        tune(&mut transport);
         config.transport_config(Arc::new(transport));
         let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = std_socket.local_addr().unwrap().port();
@@ -370,4 +371,63 @@ pub(crate) fn quic_server(
         .unwrap();
         (endpoint, port)
     }
+}
+
+#[derive(Default)]
+struct MessageVisitor(String);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        if field.name() == "message" {
+            let _ = write!(self.0, "{value:?}");
+        } else {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        if field.name() == "message" {
+            self.0.push_str(value);
+        } else {
+            let _ = write!(self.0, " {}={value}", field.name());
+        }
+    }
+}
+
+struct ErrorCapture(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for ErrorCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::ERROR
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::ERROR {
+            return;
+        }
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+        lock(&self.0).push(visitor.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Captures `ERROR`-level tracing events on the current thread until the guard drops.
+pub(crate) fn capture_errors() -> (Arc<Mutex<Vec<String>>>, tracing::subscriber::DefaultGuard) {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let guard = tracing::subscriber::set_default(ErrorCapture(errors.clone()));
+    (errors, guard)
 }

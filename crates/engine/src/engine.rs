@@ -44,6 +44,8 @@ use crate::views::*;
 
 mod connections;
 #[cfg(test)]
+mod fetch_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 #[cfg_attr(not(feature = "mitm"), path = "engine/mitm_disabled.rs")]
 mod mitm;
@@ -79,7 +81,6 @@ pub struct SetupRequest {
 pub struct TunPatch {
     pub enable: bool,
     pub device: Option<String>,
-    pub stack: Option<String>,
     pub auto_route: Option<bool>,
 }
 
@@ -155,10 +156,22 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 impl Engine {
     /// Call inside the runtime that should carry the flows.
     pub fn new(config: EngineConfig) -> Arc<Self> {
+        let loopback_enabled = !config.android;
+        Self::build(config, loopback_enabled)
+    }
+
+    /// For integration tests only: like [`Engine::new`], with the loopback guard off for
+    /// localhost harness setups where unrelated local sockets share a port number with DIRECT.
+    #[doc(hidden)]
+    pub fn without_loopback_guard(config: EngineConfig) -> Arc<Self> {
+        Self::build(config, false)
+    }
+
+    fn build(config: EngineConfig, loopback_enabled: bool) -> Arc<Self> {
         let events = config.sink;
         let route = Arc::new(RouteCounters::new(events.clone()));
-        let loopback_guard = LoopbackGuard::new(!config.android);
-        let loopback = (!config.android).then(|| loopback_guard.clone());
+        let loopback_guard = LoopbackGuard::new(loopback_enabled);
+        let loopback = loopback_enabled.then(|| loopback_guard.clone());
         let sockets = Arc::new(Sockets::new(config.platform.clone()));
         let tasks = TaskTracker::new();
         let own = Tasks::current(tasks.clone(), CancellationToken::new());
@@ -206,6 +219,7 @@ impl Engine {
             android: config.android,
             proxy_tasks,
             scripts: Arc::default(),
+            carried: Arc::default(),
         };
         Arc::new(Engine {
             home: ArcSwapOption::empty(),
@@ -252,8 +266,10 @@ impl Engine {
     }
 
     pub fn init(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
+        let mut home = HomeDir::new(home_dir);
+        home.validate_root()?;
+        let home = Arc::new(home);
         self.sdk_version.store(sdk_version, Ordering::SeqCst);
-        let home = Arc::new(HomeDir::new(home_dir));
         self.shared.geo.set_home(home.clone());
         self.shared.geo.reopen();
         self.shared.geo.store.set_dir(home.root());
@@ -382,6 +398,7 @@ impl Engine {
             trust,
             globals,
         } = built;
+        applied.fell_back = rejected.is_some();
         if !self.profile_controller.load(Ordering::Relaxed) {
             host_owns_controller(&mut applied.general, &mut warnings);
         }
@@ -611,8 +628,11 @@ impl Engine {
         }
     }
 
+    /// A DNS connection opened over the network the device left may stay open and never answer,
+    /// so the upstream connections go with the cached answers.
     pub fn network_changed(&self) {
         self.shared.platform.network_changed();
+        self.reset_resolver_connections();
         self.clear_dns_cache();
         self.mitm.network_changed();
         if let Some(outbounds) = self.outbounds() {
@@ -627,6 +647,7 @@ impl Engine {
         self.network_changed();
         if let Some(outbounds) = self.outbounds() {
             outbounds.reset_sessions();
+            outbounds.link_changed();
         }
         self.route.reset(self.is_running());
     }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use concord_test_support::localhost_tls;
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
     ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, EcnCodepoint, Endpoint, Event,
@@ -95,29 +96,13 @@ struct Pair {
 }
 impl Pair {
     fn new(window: Option<u32>) -> Self {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
-            )
-            .unwrap();
-        tls.alpn_protocols = vec![b"pto-contract".to_vec()];
+        let (mut server_tls, mut client_tls) = localhost_tls(rustls::DEFAULT_VERSIONS);
+        server_tls.alpn_protocols = vec![b"pto-contract".to_vec()];
+        client_tls.alpn_protocols = vec![b"pto-contract".to_vec()];
         let mut server =
-            ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert.cert.der().clone()).unwrap();
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![b"pto-contract".to_vec()];
-        let mut client = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+            ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap()));
+        let mut client =
+            ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap()));
         let mut transport = TransportConfig::default();
         transport
             .max_idle_timeout(None)
@@ -553,4 +538,61 @@ fn a_stream_reply_carries_the_ack() {
     let mut p = datagram_pair();
     let acks = request(&mut p, |p| p.send(b"response", false).1);
     assert_eq!(acks, 1);
+}
+
+fn acked(p: &mut Pair, id: StreamId) -> usize {
+    std::iter::from_fn(|| p.client.conn().poll())
+        .filter(|e| matches!(e, Event::Stream(StreamEvent::Acked { id: got }) if *got == id))
+        .count()
+}
+
+#[test]
+fn a_waited_stream_is_acknowledged_only_once_its_bytes_are() {
+    let mut p = Pair::new(None);
+    let (id, packets) = p.send(b"last writes", false);
+    assert!(!p.client.conn().send_stream(id).wait_acked());
+    p.deliver_client(packets);
+    assert_eq!(bytes(p.read(id).0), b"last writes");
+    assert_eq!(acked(&mut p, id), 0);
+    assert!(!p.client.conn().send_stream(id).wait_acked());
+    let ack = p.server_ack();
+    p.deliver_server(ack);
+    assert_eq!(acked(&mut p, id), 1);
+    assert!(p.client.conn().send_stream(id).wait_acked());
+}
+
+#[test]
+fn a_waited_stream_whose_packet_is_lost_is_acknowledged_after_the_retransmission() {
+    let mut p = Pair::new(None);
+    let (id, _lost) = p.send(b"lost once", false);
+    assert!(!p.client.conn().send_stream(id).wait_acked());
+    let probes = p.probe();
+    assert_eq!(acked(&mut p, id), 0);
+    p.deliver_client(probes);
+    assert_eq!(bytes(p.read(id).0), b"lost once");
+    let ack = p.server_ack();
+    p.deliver_server(ack);
+    assert_eq!(acked(&mut p, id), 1);
+}
+
+#[test]
+fn a_stream_nobody_waits_on_raises_no_acked_event() {
+    let mut p = Pair::new(None);
+    let (id, packets) = p.send(b"unwatched", false);
+    p.deliver_client(packets);
+    assert_eq!(bytes(p.read(id).0), b"unwatched");
+    let ack = p.server_ack();
+    p.deliver_server(ack);
+    p.drive();
+    assert_eq!(acked(&mut p, id), 0);
+}
+
+#[test]
+fn a_reset_stream_leaves_nothing_to_wait_for() {
+    let mut p = Pair::new(None);
+    let (id, _lost) = p.send(b"abandoned", false);
+    p.client.conn().send_stream(id).reset(7u32.into()).unwrap();
+    assert!(p.client.conn().send_stream(id).wait_acked());
+    p.drive();
+    assert_eq!(acked(&mut p, id), 0);
 }

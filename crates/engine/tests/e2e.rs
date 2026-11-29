@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
@@ -15,7 +15,7 @@ use concord_engine::{
     Engine, EngineConfig, Failure, ProxyView, RouteHit, SetupRequest, UpdateRequest,
 };
 use concord_platform::{NativePlatform, Platform};
-use concord_test_support::{tcp_echo, udp_echo};
+use concord_test_support::{eventually, port_to_bind_later, tcp_echo, udp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -42,6 +42,9 @@ mod download_peak;
 #[cfg(feature = "mitm")]
 #[path = "e2e/script_cost.rs"]
 mod script_cost;
+
+#[path = "e2e/inbounds.rs"]
+mod inbounds;
 
 #[path = "e2e/rematch.rs"]
 mod rematch;
@@ -97,24 +100,10 @@ impl Events {
     }
 }
 
-/// The core binds its ports later than this picks them. They come from below
-/// the ephemeral range, so another test's `bind(0)` or outgoing connection
-/// cannot take one in between, and never repeat within the process.
-fn free_port() -> u16 {
-    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
-    let next = NEXT.get_or_init(|| AtomicU16::new(10_000 + (std::process::id() % 20_000) as u16));
-    loop {
-        let port = next.fetch_add(1, Ordering::Relaxed);
-        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
-        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port));
-        if tcp.is_ok() && udp.is_ok() {
-            return port;
-        }
-    }
-}
-
 /// Answers each path with its body; anything else is a 404.
-async fn http_server(routes: HashMap<&'static str, String>) -> (SocketAddr, Arc<AtomicUsize>) {
+async fn http_server<B: AsRef<[u8]> + Send + Sync + 'static>(
+    routes: HashMap<&'static str, B>,
+) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -137,16 +126,22 @@ async fn http_server(routes: HashMap<&'static str, String>) -> (SocketAddr, Arc<
                 let head = String::from_utf8_lossy(&head);
                 let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let response = match routes.get(path.as_str()) {
-                    Some(body) => format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    ),
+                    Some(body) => {
+                        let body = body.as_ref();
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(body);
+                        response
+                    }
                     None => {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_string()
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
                     }
                 };
-                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&response).await;
                 let _ = stream.shutdown().await;
             });
         }
@@ -296,16 +291,6 @@ async fn greeter_server() -> SocketAddr {
     addr
 }
 
-async fn eventually(mut check: impl FnMut() -> bool) -> bool {
-    for _ in 0..200 {
-        if check() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    check()
-}
-
 struct Rig {
     engine: Arc<Engine>,
     events: Arc<Events>,
@@ -356,7 +341,7 @@ impl Rig {
         Rig {
             engine,
             events,
-            mixed: free_port(),
+            mixed: port_to_bind_later(),
             home,
         }
     }
@@ -560,6 +545,7 @@ async fn the_selected_map_is_honoured_when_a_config_applies() {
 async fn a_rejected_config_falls_back_to_direct_and_says_so() {
     let echo = tcp_echo().await;
     let rig = Rig::new();
+    assert!(rig.engine.general().await.is_none());
     let failure = rig
         .apply("rules:\n  - NOT-A-RULE,x,DIRECT\n")
         .await
@@ -568,6 +554,7 @@ async fn a_rejected_config_falls_back_to_direct_and_says_so() {
         panic!("{failure:?}");
     };
     assert!(message.contains("NOT-A-RULE"), "{message}");
+    assert!(rig.engine.general().await.unwrap().fell_back);
     rig.engine.start_listeners().await;
     assert!(
         socks_connect(rig.mixed, echo).await.is_err(),
@@ -628,7 +615,7 @@ async fn a_provider_emptied_for_override_expr_leaves_the_config_running() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_geo_file_that_cannot_be_fetched_rejects_the_config() {
-    let (server, hits) = http_server(HashMap::new()).await;
+    let (server, hits) = http_server(HashMap::<_, String>::new()).await;
     let rig = Rig::new();
     let config = format!(
         "geox-url:\n  mmdb: http://{server}/Country.mmdb\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n"
@@ -810,6 +797,30 @@ async fn a_side_load_replaces_a_rule_set_without_a_reapply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_mrs_cache_is_not_taken_as_loaded() {
+    let mut set = concord_common::cidr::IpCidrSet::new();
+    assert!(set.add_str("192.0.2.0/24"));
+    set.merge();
+    let mrs = concord_rules::mrs::encode(1, &concord_rules::mrs::MrsPayload::IpCidr(set));
+    let (server, hits) = http_server(HashMap::from([("/r.mrs", mrs.clone())])).await;
+    let rig = Rig::new();
+    let cache = rig.home.path().join("rules/r.mrs");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, b"").unwrap();
+    let config = format!(
+        "rule-providers:\n  local:\n    type: http\n    behavior: ipcidr\n    format: mrs\n    url: http://{server}/r.mrs\n    path: rules/r.mrs\n    interval: 3600\n\
+         rules:\n  - RULE-SET,local,REJECT\n  - MATCH,DIRECT\n"
+    );
+    rig.apply(&config).await.unwrap();
+    rig.engine.start_listeners().await;
+    assert!(wait_loaded(&rig, "local").await);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.engine.providers().get("local").unwrap().count, 1);
+    assert_eq!(std::fs::read(&cache).unwrap(), mrs);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_rule_provider_reloads_when_the_file_is_rewritten() {
     let echo = tcp_echo().await;
     let rig = Rig::new();
@@ -958,7 +969,7 @@ fn last_a_record(answer: &[u8]) -> [u8; 4] {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
-    let port = free_port();
+    let port = port_to_bind_later();
     let rig = Rig::new();
     let config = format!(
         "hosts:\n  a.test: 1.2.3.4\n\
@@ -1374,7 +1385,7 @@ async fn udp_skips_a_rule_whose_outbound_has_no_udp() {
     let config = format!(
         "proxies:\n  - {{name: web, type: http, server: 127.0.0.1, port: {}}}\n\
          rules:\n  - NETWORK,UDP,web\n  - MATCH,DIRECT\n",
-        free_port()
+        port_to_bind_later()
     );
     rig.apply(&config).await.unwrap();
     rig.engine.start_listeners().await;
@@ -1454,7 +1465,7 @@ async fn direct_refuses_a_loop_back_into_the_core() {
 async fn a_fake_ip_flow_is_routed_by_the_name_behind_it() {
     let echo = tcp_echo().await;
     let (upstream, seen) = upstream_socks().await;
-    let port = free_port();
+    let port = port_to_bind_later();
     let rig = Rig::new();
     let config = format!(
         "proxies:\n  - {{name: up, type: socks5, server: 127.0.0.1, port: {upstream}}}\n\
@@ -1504,7 +1515,7 @@ async fn fake_ip_of(port: u16, host: &str) -> Ipv4Addr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stored_fake_ips_outlive_a_restart() {
-    let port = free_port();
+    let port = port_to_bind_later();
     let config = format!(
         "profile:\n  store-fake-ip: true\n\
          dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - 127.0.0.1:1\n"
@@ -1856,7 +1867,7 @@ async fn udp_after_a_switch(switch: Switch) {
         rig.engine.stop_listeners().await;
     }
     if switch.move_port {
-        rig.mixed = free_port();
+        rig.mixed = port_to_bind_later();
     }
     let lan = if switch.open_to_lan {
         "allow-lan: true\n"

@@ -5,6 +5,7 @@ members = [
     "crates/config",
     "crates/rules",
     "crates/platform",
+    "crates/tsnet",
     "crates/net",
     "crates/tls",
     "crates/transport",
@@ -31,7 +32,7 @@ members = [
     "tools/bench",
     "xtask",
 ]
-exclude = ["vendor/boring", "vendor/h3", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tun-rs", "vendor/nowhere"]
+exclude = ["vendor/boring", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs", "vendor/nowhere"]
 
 [workspace.package]
 version = "0.1.0"
@@ -39,12 +40,13 @@ edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
 publish = false
-repository = "https://github.com/chen08209/concord"
+repository = "https://github.com/Vialibrex/concord"
 
 [workspace.dependencies]
 concord-common = { path = "crates/common", default-features = false }
 concord-config = { path = "crates/config" }
 concord-rules = { path = "crates/rules" }
+concord-tsnet = { path = "crates/tsnet" }
 concord-platform = { path = "crates/platform" }
 concord-net = { path = "crates/net" }
 concord-tls = { path = "crates/tls" }
@@ -80,6 +82,7 @@ arc-swap = "1.9.3"
 dashmap = "6"
 socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
+libloading = "0.9"
 windows-sys = "0.61"
 
 # Serialization and config.
@@ -116,7 +119,7 @@ h3-quinn = "=0.0.10"
 
 # Protocols
 shadowsocks = { version = "1.25", default-features = false }
-sha3 = "0.10"
+shake = "0.1"
 hyper = { version = "1.12", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
@@ -128,21 +131,21 @@ hickory-proto = { version = "0.26.3", default-features = false, features = ["std
 gotatun = { version = "0.10.2", default-features = false, features = ["device", "aws-lc-rs"] }
 ipnetwork = "0.21"
 russh = { version = "0.65.1", default-features = false, features = ["aws-lc-rs"] }
-argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 
 # Crypto primitives the TLS stacks do not expose
-sha1 = "0.10"
-sha2 = "0.10"
-md-5 = "0.10"
-hmac = "0.12"
-blake2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
+md-5 = "0.11"
+hmac = "0.13"
+blake2 = "0.11"
 blake3 = "1"
-aes = "0.8"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 crc32fast = "1"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "reduced-round"] }
-chacha20 = { version = "0.9", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "reduced-round", "zeroize"] }
+chacha20 = { version = "0.10", default-features = false, features = ["xchacha"] }
 
 # TUN
 tun-rs = { version = "=2.8.16", default-features = false, features = ["async_tokio"] }
@@ -152,10 +155,11 @@ core-foundation = "0.10"
 rtnetlink = "0.24"
 
 # Misc
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4.5", features = ["derive", "env"] }
 compact_str = { version = "0.10", features = ["serde"] }
 hex = "0.4"
+lzokay-native = { version = "0.2.1", default-features = false, features = ["decompress"] }
 log = "0.4"
 num-bigint = { version = "0.4", default-features = false }
 idna = "1"
@@ -164,7 +168,7 @@ proc-macro2 = { version = "1", default-features = false }
 # Built from the list revision `crates/group/data/public-suffix/VERSION` pins; they move together.
 psl = "=2.1.232"
 quote = { version = "1", default-features = false }
-rand = "0.9"
+rand = "0.10"
 smallvec = "1"
 syn = { version = "2", default-features = false }
 thiserror = "2"
@@ -291,8 +295,17 @@ opt-level = 3
 [profile.release.package.boring-sys]
 opt-level = 3
 
+# Module and rule validation parses thousands of regexes; 3 cuts ~22 ms on Android arm64 for ~65 KiB.
+[profile.release.package.regex-syntax]
+opt-level = 3
+
+[profile.release.package.fancy-regex]
+opt-level = 3
+
 [patch.crates-io]
+gotatun = { path = "vendor/gotatun" }
 h3 = { path = "vendor/h3" }
+h3-quinn = { path = "vendor/h3-quinn" }
 boring = { path = "vendor/boring" }
 h2 = { path = "vendor/h2" }
 tun-rs = { path = "vendor/tun-rs" }
@@ -300,5 +313,6 @@ quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
 shadowsocks = { path = "vendor/shadowsocks" }
 mio = { path = "vendor/mio" }
+tokio = { path = "vendor/tokio" }
 
 rustls = { path = "vendor/rustls" }

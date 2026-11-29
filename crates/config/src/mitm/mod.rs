@@ -19,11 +19,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub use heads::{HeadConditionsDef, REQUEST_HEAD, RESPONSE_HEAD};
 pub use hosts::{
-    HostEntryDef, IP_ADDRESS, IPV4_ADDRESS, IPV6_ADDRESS, SIMPLE_HOSTNAME, SourceEntryDef,
-    parse_host_line, parse_source_line,
+    HostEntryDef, IP_ADDRESS, IPV4_ADDRESS, IPV6_ADDRESS, RejectedItem, SIMPLE_HOSTNAME,
+    SourceEntryDef, parse_host_line, parse_source_line,
 };
 pub use issue::{IssueKind, LineError};
-pub use pattern::{MULTILINE, check_multiline, check_pattern, multiline, parses, regex_source};
+pub use pattern::{
+    MULTILINE, check_multiline, check_pattern, delegatable_regex, delegatable_within_nfa_limit,
+    multiline, parses, regex_source,
+};
 pub use relax::relax;
 pub use rules::{
     BodyActionDef, BodyRewriteDef, DataType, HeaderEditDef, HeaderRewriteDef, MapLocalBody,
@@ -158,6 +161,8 @@ pub struct MitmLine<T> {
 pub struct Items<T> {
     pub items: Vec<T>,
     pub error: Option<LineError>,
+    /// A hostname line's bad items, each on its own; a source line names its first in `error`.
+    pub rejected: Vec<RejectedItem>,
 }
 
 pub type Read<T> = Result<T, LineError>;
@@ -233,21 +238,29 @@ fn each_line<T>(lines: &[String], read: impl Fn(&str) -> T) -> Vec<MitmLine<T>> 
 
 /// A line's bad items as one error, of the first item's kind.
 pub(crate) fn host_items(line: &str) -> Items<HostEntryDef> {
-    let (items, errors) = parse_host_line(line);
-    let error = errors.first().map(|first| {
-        let message = errors
+    let (items, rejected) = parse_host_line(line);
+    let error = rejected.first().map(|first| {
+        let message = rejected
             .iter()
-            .map(|err| err.message.as_str())
+            .map(|item| item.error().message)
             .collect::<Vec<_>>()
             .join("\n");
-        LineError::new(first.kind, message)
+        LineError::new(first.reason.kind, message)
     });
-    Items { items, error }
+    Items {
+        items,
+        error,
+        rejected,
+    }
 }
 
 pub(crate) fn source_items(line: &str) -> Items<SourceEntryDef> {
     let (items, error) = parse_source_line(line);
-    Items { items, error }
+    Items {
+        items,
+        error,
+        rejected: Vec::new(),
+    }
 }
 
 fn same_reads<T: PartialEq>(lines: &[MitmLine<T>], other: &[MitmLine<T>]) -> bool {
@@ -255,6 +268,13 @@ fn same_reads<T: PartialEq>(lines: &[MitmLine<T>], other: &[MitmLine<T>]) -> boo
         .iter()
         .map(|line| &line.read)
         .eq(other.iter().map(|line| &line.read))
+}
+
+fn same_text<T>(lines: &[MitmLine<T>], other: &[MitmLine<T>]) -> bool {
+    fn written<T>(line: &MitmLine<T>) -> (&str, Option<&str>) {
+        (&line.text, line.origin.as_deref())
+    }
+    lines.iter().map(written).eq(other.iter().map(written))
 }
 
 fn bad<'a, T>(
@@ -344,6 +364,38 @@ impl MitmDef {
             && same_reads(map_local, &other.map_local)
             && same_reads(request_body_mock, &other.request_body_mock)
             && same_reads(script, &other.script)
+    }
+
+    /// As [MitmDef::reads_the_same], and each line is also written the same and comes from
+    /// the same module, so what is said of a line names it as `other` does.
+    pub fn written_the_same(&self, other: &MitmDef) -> bool {
+        let MitmDef {
+            hostname,
+            hostname_disabled,
+            skip_server_cert_verify_hostname,
+            client_source_address,
+            url_rewrite,
+            header_rewrite,
+            body_rewrite,
+            map_local,
+            request_body_mock,
+            script,
+            ..
+        } = self;
+        self.reads_the_same(other)
+            && same_text(hostname, &other.hostname)
+            && same_text(hostname_disabled, &other.hostname_disabled)
+            && same_text(
+                skip_server_cert_verify_hostname,
+                &other.skip_server_cert_verify_hostname,
+            )
+            && same_text(client_source_address, &other.client_source_address)
+            && same_text(url_rewrite, &other.url_rewrite)
+            && same_text(header_rewrite, &other.header_rewrite)
+            && same_text(body_rewrite, &other.body_rewrite)
+            && same_text(map_local, &other.map_local)
+            && same_text(request_body_mock, &other.request_body_mock)
+            && same_text(script, &other.script)
     }
 
     /// The lines that cannot be read, list by list in the order the engine reads them.
@@ -461,7 +513,7 @@ mitm:
                 (
                     "mitm_line".into(),
                     "mitm.hostname[0]".into(),
-                    "line 4: \"a.test, bad host\": \"bad host\": unsupported character ' '".into(),
+                    "line 4: \"a.test, bad host\": \"bad host\": unsupported character U+0020".into(),
                 ),
                 (
                     "mitm_line".into(),

@@ -116,6 +116,25 @@ fn a_module_edits_dns_and_hosts_and_leaves_routes_to_the_host() {
 }
 
 #[test]
+fn the_modules_network_edits_add_up_in_module_order() {
+    let modules = [
+        "[General]\nskip-proxy = %APPEND% one.test\n",
+        "[General]\nskip-proxy = %INSERT% two.test\n",
+        "[General]\nskip-proxy = %APPEND% three.test\n",
+        "[General]\nskip-proxy = %INSERT% four.test\n",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, text)| inline(&format!("m{i}"), text))
+    .collect::<String>();
+    let profile = profile(&modules, BTreeMap::new());
+    let bypass = host_network(&profile.modules).bypass_domain.unwrap();
+    assert_eq!(bypass.before, ["four.test", "two.test"]);
+    assert_eq!(bypass.after, ["one.test", "three.test"]);
+    assert!(!bypass.replace);
+}
+
+#[test]
 fn a_module_that_cannot_be_read_or_is_named_twice_takes_no_effect() {
     let modules = format!(
         "    - {{name: gone, path: modules/gone.txt}}\n{}{}    - {{name: none}}\n",
@@ -152,6 +171,30 @@ fn a_module_that_cannot_be_read_or_is_named_twice_takes_no_effect() {
         ]
     );
     assert!(!profile.rules.iter().any(|rule| rule.contains("twice.test")));
+}
+
+/// Lines of a Surge module that blocks HTTP DNS services, whose request rules the host once
+/// showed as an unsupported rule type.
+#[test]
+fn a_modules_user_agent_and_url_regex_rules_are_kept() {
+    let lines = [
+        "DOMAIN-KEYWORD,httpdns,REJECT",
+        "USER-AGENT,httpdns*,REJECT",
+        "USER-AGENT,Httpsdns*,REJECT",
+        r"URL-REGEX,^http:\/\/((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?:\/v?[0-9]+)?\/(?:sign_)?(?:(?:d|ss)[46]?|resolve)\?,REJECT",
+        r"URL-REGEX,^http:\/\/\[[0-9a-fA-F:]+\](?:\/v?[0-9]+)?\/(?:sign_)?(?:(?:d|ss)[46]?|resolve)\?,REJECT",
+    ];
+    let text = format!("#!name=HTTPDNS\n[Rule]\n{}\n", lines.join("\n"));
+    let profile = profile(&inline("httpdns", &text), BTreeMap::new());
+    let module = &profile.modules[0];
+    assert!(module.def.ignored.is_empty(), "{:?}", module.def.ignored);
+    assert!(
+        module.refused_rules.is_empty(),
+        "{:?}",
+        module.refused_rules
+    );
+    let rules: Vec<&str> = profile.rules.iter().take(lines.len()).collect();
+    assert_eq!(rules, lines);
 }
 
 #[test]

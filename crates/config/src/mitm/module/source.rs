@@ -1,20 +1,27 @@
 /// The lines of `text` with their numbers from 1, ending at `\r\n`, `\r` or `\n`.
 pub(super) fn numbered(text: &str) -> impl Iterator<Item = (u32, &str)> {
+    let has_cr = text.contains('\r');
     let mut rest = Some(text);
     let mut number = 0u32;
     std::iter::from_fn(move || {
-        let text = rest?;
+        let current = rest?;
         number = number.saturating_add(1);
-        let Some(end) = text.find(['\r', '\n']) else {
-            rest = None;
-            return Some((number, text));
+        let found = if has_cr {
+            current.find(['\r', '\n'])
+        } else {
+            current.find('\n')
         };
-        let (line, tail) = text.split_at(end);
-        rest = Some(
-            tail.strip_prefix("\r\n")
-                .or_else(|| tail.get(1..))
-                .unwrap_or_default(),
-        );
+        let Some(end) = found else {
+            rest = None;
+            return Some((number, current));
+        };
+        let (line, tail) = current.split_at(end);
+        let step = if has_cr && tail.starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        rest = tail.get(step..);
         Some((number, line))
     })
 }
@@ -160,6 +167,36 @@ mod tests {
     fn lines_end_at_every_line_break() {
         let lines: Vec<_> = numbered("a\r\nb\rc\n\nd").collect();
         assert_eq!(lines, [(1, "a"), (2, "b"), (3, "c"), (4, ""), (5, "d")]);
+        assert_eq!(
+            numbered("a\nb\n").collect::<Vec<_>>(),
+            [(1, "a"), (2, "b"), (3, "")]
+        );
+        assert_eq!(
+            numbered("a\rb\r").collect::<Vec<_>>(),
+            [(1, "a"), (2, "b"), (3, "")]
+        );
+        assert_eq!(numbered("").collect::<Vec<_>>(), [(1, "")]);
+    }
+
+    #[test]
+    fn cr_only_lines_with_trailing_lf_stay_linear() {
+        let count = 50_000usize;
+        let mut text = String::with_capacity(count * 4 + 4);
+        for _ in 0..count {
+            text.push_str("a=b\r");
+        }
+        text.push_str("end\n");
+        let lines: Vec<_> = numbered(&text).collect();
+        assert_eq!(lines.len(), count + 2);
+        assert_eq!(lines.first().copied(), Some((1, "a=b")));
+        assert_eq!(
+            lines.get(count).copied(),
+            Some((u32::try_from(count + 1).unwrap(), "end"))
+        );
+        assert_eq!(
+            lines.last().copied(),
+            Some((u32::try_from(count + 2).unwrap(), ""))
+        );
     }
 
     #[test]

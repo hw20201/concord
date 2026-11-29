@@ -3,6 +3,7 @@ mod own_wake;
 mod pool;
 mod queues;
 mod replies;
+mod reply_packet;
 mod stats;
 mod udp;
 
@@ -98,6 +99,7 @@ impl FlowSink for HandlerSink {
         let flow = UdpFlow {
             inbound: &self.inbound,
             src: flow.src,
+            conn: 0,
             dst: Address::Socket(flow.dst),
             dscp: 0,
         };

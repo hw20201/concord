@@ -11,6 +11,11 @@ dto! {
         pub interval_ms: Option<u32>,
         #[serde(default)]
         pub only_proxy: bool,
+        /// Send a sample only when it differs from the last one sent, the
+        /// snapshot included; sampling still runs on the interval. Default
+        /// false: one sample per interval, as a running clock needs.
+        #[serde(default)]
+        pub changes_only: bool,
         #[serde(flatten)]
         pub watch: WatchOptions,
     }
@@ -207,6 +212,11 @@ dto! {
         /// Entries below this level are left out of this subscription.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub level: Option<LogLevel>,
+        /// Deliver entries below the profile's `log-level` too, so `level` alone filters this
+        /// subscription, as mihomo's `/logs` does. Default false: entries stop at the higher of
+        /// `level` and `log-level`.
+        #[serde(default)]
+        pub ignore_log_level: bool,
         #[serde(flatten)]
         pub watch: WatchOptions,
     }
@@ -326,8 +336,6 @@ dto! {
 
     pub struct TunStartParams {
         pub source: TunSource,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub stack: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mtu: Option<u32>,
         #[serde(default)]
@@ -464,6 +472,13 @@ pub enum CoreEvent {
     },
     DialerLoop {
         name: String,
+    },
+    /// The node of that name can carry nothing until its user logs in at `url`: a tailscale
+    /// node with no auth key and no saved login. Sent each time the node asks, which is on
+    /// its first dial and again if the login expires.
+    NodeLogin {
+        name: String,
+        url: String,
     },
     Delay {
         name: String,

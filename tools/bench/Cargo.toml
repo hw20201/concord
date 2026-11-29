@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+concord-tsnet = { workspace = true }
 hex = { workspace = true }
 bytes = { workspace = true }
 h3 = { workspace = true }
@@ -51,6 +52,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 concord-ipc = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
 
 [lints]
 workspace = true

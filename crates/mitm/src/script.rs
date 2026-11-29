@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, ScriptNotification, Tasks};
 use concord_config::mitm::{IssueKind, LineError, ScriptDef};
@@ -18,7 +20,7 @@ use crate::cron::CronSchedule;
 use crate::heads::HeadConditions;
 use crate::limits::Limits;
 use crate::pattern::Pattern;
-use crate::rules::read_resource;
+use crate::rules::{FileKind, FileRecord, FileRef, ResourceSeen, read_resource};
 use crate::view::{LineView, ScriptView, ScriptViewKind};
 
 pub(crate) const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,14 +36,14 @@ pub struct ScriptRequest {
     pub url: String,
     pub method: String,
     pub header: HeaderList,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Bytes>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ScriptResponse {
     pub status: u16,
     pub header: HeaderList,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Bytes>,
     /// What followed a body read whole, as gRPC's `grpc-status`.
     pub trailers: Option<HeaderList>,
 }
@@ -146,8 +148,21 @@ impl From<CompileError> for LineError {
     }
 }
 
+pub trait ScriptBatch {
+    fn compile(
+        &mut self,
+        name: &str,
+        source: &[u8],
+    ) -> Result<Arc<dyn ScriptProgram>, CompileError>;
+}
+
 pub trait ScriptRuntime: Send + Sync {
     fn compile(&self, name: &str, source: &[u8]) -> Result<Arc<dyn ScriptProgram>, CompileError>;
+
+    /// A short-lived compile session reused across one config load and dropped when it finishes.
+    fn batch(&self) -> Option<Box<dyn ScriptBatch>> {
+        None
+    }
 }
 
 /// Compiled once and run concurrently. The future must stop its work when it
@@ -164,6 +179,8 @@ pub trait ScriptProgram: Send + Sync {
 pub struct ScriptHost {
     runtime: Mutex<Option<Arc<dyn ScriptRuntime>>>,
     programs: Mutex<HashMap<[u8; 32], Arc<dyn ScriptProgram>>>,
+    /// Counts the runtimes set, so a section compiled under another one compiles again.
+    generation: AtomicU64,
 }
 
 impl ScriptHost {
@@ -171,7 +188,12 @@ impl ScriptHost {
         ScriptHost {
             runtime: Mutex::new(runtime),
             programs: Mutex::default(),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn set_runtime(&self, runtime: Option<Arc<dyn ScriptRuntime>>) {
@@ -183,23 +205,46 @@ impl ScriptHost {
             let mut programs = lock(&self.programs);
             programs.clear();
         }
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     fn compile(
         &self,
         resources: &Path,
         name: &str,
+        files: &mut Vec<FileRecord>,
+        batch: &mut Option<Box<dyn ScriptBatch>>,
     ) -> Result<(Arc<dyn ScriptProgram>, [u8; 32]), LineError> {
         let runtime = lock(&self.runtime)
             .clone()
             .ok_or_else(|| LineError::unsupported("this build runs no scripts"))?;
-        let source = read_resource(resources, "script-path", name)?;
+        let file = FileRef::new("script-path", name, FileKind::Whole);
+        let source = match read_resource(resources, "script-path", name) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                files.push(FileRecord {
+                    file,
+                    seen: Err(err.clone()),
+                });
+                return Err(err);
+            }
+        };
         let key: [u8; 32] = Sha256::digest(&source).into();
+        files.push(FileRecord {
+            file,
+            seen: Ok(ResourceSeen::Content(key)),
+        });
         let cached = lock(&self.programs).get(&key).cloned();
         if let Some(program) = cached {
             return Ok((program, key));
         }
-        let program = runtime.compile(name, &source)?;
+        if batch.is_none() {
+            *batch = runtime.batch();
+        }
+        let program = match batch.as_deref_mut() {
+            Some(session) => session.compile(name, &source)?,
+            None => runtime.compile(name, &source)?,
+        };
         {
             let mut programs = lock(&self.programs);
             programs.insert(key, program.clone());
@@ -209,8 +254,9 @@ impl ScriptHost {
 
     pub(crate) fn keep(&self, scripts: &[Arc<Script>]) {
         {
+            let keys: HashSet<&[u8; 32]> = scripts.iter().map(|script| &script.key).collect();
             let mut programs = lock(&self.programs);
-            programs.retain(|key, _| scripts.iter().any(|script| &script.key == key));
+            programs.retain(|key, _| keys.contains(key));
         }
     }
 }
@@ -311,6 +357,8 @@ pub(crate) fn compile_script(
     def: &ScriptDef,
     resources: &Path,
     host: &ScriptHost,
+    files: &mut Vec<FileRecord>,
+    batch: &mut Option<Box<dyn ScriptBatch>>,
 ) -> Result<Script, LineError> {
     let cron = match def.kind {
         ScriptKind::Cron => Some(CronSchedule::parse(&def.cronexp)?),
@@ -326,7 +374,7 @@ pub(crate) fn compile_script(
     });
     let pattern = def.pattern.as_deref().map(Pattern::new).transpose()?;
     let conditions = HeadConditions::compile(&def.conditions)?;
-    let (program, key) = host.compile(resources, &def.path)?;
+    let (program, key) = host.compile(resources, &def.path, files, batch)?;
     Ok(Script {
         name: def.name.clone(),
         path: def.path.clone(),
@@ -354,7 +402,13 @@ pub(crate) fn parse_script(
     resources: &Path,
     host: &ScriptHost,
 ) -> Result<Script, LineError> {
-    compile_script(&concord_config::mitm::parse_script(line)?, resources, host)
+    compile_script(
+        &concord_config::mitm::parse_script(line)?,
+        resources,
+        host,
+        &mut Vec::new(),
+        &mut None,
+    )
 }
 
 #[cfg(test)]
@@ -446,12 +500,17 @@ mod tests {
         let (_home, resources, host) = setup();
         concord_test_support::poison(&host.runtime);
         concord_test_support::poison(&host.programs);
-        let (first, _) = host.compile(&resources, "a.js").unwrap();
-        let (again, _) = host.compile(&resources, "a.js").unwrap();
+        let (first, _) = host
+            .compile(&resources, "a.js", &mut Vec::new(), &mut None)
+            .unwrap();
+        let (again, _) = host
+            .compile(&resources, "a.js", &mut Vec::new(), &mut None)
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &again), "the program was cached");
         host.set_runtime(None);
         assert_eq!(
-            host.compile(&resources, "a.js").err(),
+            host.compile(&resources, "a.js", &mut Vec::new(), &mut None)
+                .err(),
             Some(LineError::unsupported("this build runs no scripts"))
         );
     }
@@ -722,6 +781,10 @@ mod tests {
             (
                 "X = type=http-request,pattern=a,script-path=../a.js",
                 "not a file in the resources directory",
+            ),
+            (
+                "X = type=http-request,pattern=a,script-path=https://cdn.test/a.js",
+                r#"script-path "https://cdn.test/a.js" has not been downloaded"#,
             ),
             (
                 "X = type=http-request,pattern=a,script-path=broken.js",

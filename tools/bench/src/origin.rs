@@ -12,6 +12,21 @@ use crate::mitm;
 
 pub const CHUNK: usize = 64 * 1024;
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
+pub const SINK_MAGIC: [u8; 8] = *b"CBSINK02";
+pub const REPORT_BYTES: usize = 16;
+
+pub fn encode_report(elapsed_ns: u64, total: u64) -> [u8; REPORT_BYTES] {
+    let mut out = [0u8; REPORT_BYTES];
+    out[..8].copy_from_slice(&elapsed_ns.to_le_bytes());
+    out[8..].copy_from_slice(&total.to_le_bytes());
+    out
+}
+
+pub fn decode_report(raw: [u8; REPORT_BYTES]) -> (u64, u64) {
+    let elapsed_ns = u64::from_le_bytes(raw[..8].try_into().unwrap_or_default());
+    let total = u64::from_le_bytes(raw[8..].try_into().unwrap_or_default());
+    (elapsed_ns, total)
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Ports {
@@ -35,33 +50,6 @@ impl Ports {
             https: base + 5,
             http: base + 6,
         }
-    }
-}
-
-/// Paces a source flow at a fixed rate. A deadline in the past is not waited for, so the flow catches up on what
-/// a coarse timer made it miss, up to `CATCH_UP` of the rate.
-struct Pace {
-    per_chunk: Duration,
-    next: Instant,
-}
-
-const CATCH_UP: Duration = Duration::from_millis(10);
-
-impl Pace {
-    fn new(mbit: f64, now: Instant) -> Pace {
-        Pace {
-            per_chunk: Duration::from_secs_f64(CHUNK as f64 * 8.0 / (mbit * 1e6)),
-            next: now,
-        }
-    }
-
-    /// When the chunk after the one just written may go out.
-    fn after_chunk(&mut self, now: Instant) -> Instant {
-        if let Some(floor) = now.checked_sub(CATCH_UP) {
-            self.next = self.next.max(floor);
-        }
-        self.next += self.per_chunk;
-        self.next
     }
 }
 
@@ -125,34 +113,40 @@ where
 }
 
 async fn source_flow(mut stream: TcpStream, rate_mbit: Option<f64>) -> std::io::Result<()> {
-    let chunk = vec![0x5au8; CHUNK];
-    let mut pace = rate_mbit.map(|mbit| Pace::new(mbit, Instant::now()));
-    loop {
-        stream.write_all(&chunk).await?;
-        if let Some(pace) = &mut pace {
-            let due = pace.after_chunk(Instant::now());
-            tokio::time::sleep_until(due.into()).await;
-        }
-    }
+    crate::pace::send_chunks(&mut stream, 0x5a, rate_mbit).await
 }
 
-/// Reports the running total so the uploader learns the receiver's rate, not its own buffers'.
-async fn sink_flow(stream: TcpStream) -> std::io::Result<()> {
+/// Reports `(elapsed_ns, total)` on its own clock every `REPORT_EVERY`, so upload rates
+/// and interval steadiness reflect what the origin received rather than client buffers or
+/// return-path report bunching.
+pub(crate) async fn sink_flow(stream: TcpStream) -> std::io::Result<()> {
     let (mut read, mut write) = stream.into_split();
+    write.write_all(&SINK_MAGIC).await?;
     let mut buf = vec![0u8; CHUNK];
     let mut total = 0u64;
-    let mut tick = tokio::time::interval(REPORT_EVERY);
+    let started = Instant::now();
+    let mut tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + REPORT_EVERY, REPORT_EVERY);
     loop {
         tokio::select! {
             read = read.read(&mut buf) => {
                 let n = read?;
                 if n == 0 {
-                    write.write_all(&total.to_le_bytes()).await?;
+                    let report = encode_report(started.elapsed().as_nanos() as u64, total);
+                    write.write_all(&report).await?;
                     return Ok(());
                 }
+                let first = total == 0;
                 total += n as u64;
+                if first {
+                    let report = encode_report(started.elapsed().as_nanos() as u64, total);
+                    write.write_all(&report).await?;
+                }
             }
-            _ = tick.tick() => write.write_all(&total.to_le_bytes()).await?,
+            _ = tick.tick() => {
+                let report = encode_report(started.elapsed().as_nanos() as u64, total);
+                write.write_all(&report).await?;
+            }
         }
     }
 }
@@ -185,26 +179,5 @@ async fn udp_echo(socket: UdpSocket) {
             continue;
         };
         let _ = socket.send_to(&buf[..n], peer).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_paced_flow_keeps_its_rate_and_bounds_what_it_catches_up() {
-        let start = Instant::now();
-        let mut pace = Pace::new(524.288, start);
-        let per_chunk = Duration::from_millis(1);
-        assert_eq!(pace.per_chunk, per_chunk);
-        assert_eq!(pace.after_chunk(start), start + per_chunk);
-        assert_eq!(pace.after_chunk(start), start + 2 * per_chunk);
-
-        let late = start + Duration::from_millis(7);
-        assert_eq!(pace.after_chunk(late), start + 3 * per_chunk);
-
-        let stalled = start + Duration::from_secs(1);
-        assert_eq!(pace.after_chunk(stalled), stalled - CATCH_UP + per_chunk);
     }
 }

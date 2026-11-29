@@ -479,6 +479,25 @@ pub struct HttpProxyOpts {
     pub headers: IndexMap<String, String>,
 }
 
+/// sing-box's `naive` outbound (`option/naive.go`); mihomo has no such type.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NaiveOpts {
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub tls: TlsOpts,
+    pub headers: IndexMap<String, String>,
+    pub quic: bool,
+    pub insecure_concurrency: u32,
+    pub udp_over_tcp: bool,
+    pub udp_over_tcp_version: u8,
+    /// Bytes; zero keeps the default.
+    pub stream_receive_window: u64,
+    pub quic_session_receive_window: u64,
+    pub quic_congestion_control: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WgPeer {
     pub server: String,
@@ -514,8 +533,6 @@ pub struct AmneziaWgOpts {
     pub disable_cookies: bool,
 }
 
-pub const IP_STACK_MODES: [&str; 3] = ["auto", "gvisor", "mips"];
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MasqueOpts {
     pub server: String,
@@ -533,7 +550,6 @@ pub struct MasqueOpts {
     pub congestion_controller: String,
     pub cwnd: u32,
     pub bbr_profile: String,
-    pub ip_stack_mode: String,
     pub ip_stack_congestion_controller: String,
     pub remote_dns_resolve: bool,
     pub dns: Vec<String>,
@@ -544,10 +560,8 @@ pub struct WireGuardOpts {
     pub ip: String,
     pub ipv6: String,
     pub private_key: String,
-    pub workers: u32,
     pub mtu: u32,
     pub persistent_keepalive: u32,
-    pub ip_stack_mode: String,
     pub ip_stack_congestion_controller: String,
     pub amnezia: Option<AmneziaWgOpts>,
     pub peers: Vec<WgPeer>,
@@ -679,12 +693,15 @@ pub enum ProxyKind {
     Http(HttpProxyOpts),
     WireGuard(Box<WireGuardOpts>),
     Masque(Box<MasqueOpts>),
+    OpenVpn(Box<super::OpenVpnOpts>),
+    Tailscale(Box<super::TailscaleOpts>),
     Hysteria(Box<HysteriaOpts>),
     Ssr(SsrOpts),
     Snell(SnellOpts),
     Mieru(MieruOpts),
     Ssh(SshOpts),
     ShadowQuic(Box<ShadowQuicOpts>),
+    Naive(Box<NaiveOpts>),
 }
 
 impl ProxyKind {
@@ -707,12 +724,15 @@ impl ProxyKind {
             ProxyKind::Http(_) => "http",
             ProxyKind::WireGuard(_) => "wireguard",
             ProxyKind::Masque(_) => "masque",
+            ProxyKind::OpenVpn(_) => "openvpn",
+            ProxyKind::Tailscale(_) => "tailscale",
             ProxyKind::Hysteria(_) => "hysteria",
             ProxyKind::Ssr(_) => "ssr",
             ProxyKind::Snell(_) => "snell",
             ProxyKind::Mieru(_) => "mieru",
             ProxyKind::Ssh(_) => "ssh",
             ProxyKind::ShadowQuic(_) => "shadowquic",
+            ProxyKind::Naive(_) => "naive",
         }
     }
 
@@ -722,8 +742,10 @@ impl ProxyKind {
             | ProxyKind::Reject(_)
             | ProxyKind::Dns(_)
             | ProxyKind::Rematch(_)
-            | ProxyKind::WireGuard(_) => None,
+            | ProxyKind::WireGuard(_)
+            | ProxyKind::Tailscale(_) => None,
             ProxyKind::Masque(o) => Some((&o.server, o.port)),
+            ProxyKind::OpenVpn(o) => Some((&o.server, o.port)),
 
             ProxyKind::Ss(o) => Some((&o.server, o.port)),
             ProxyKind::Vmess(o) => Some((&o.server, o.port)),
@@ -742,6 +764,7 @@ impl ProxyKind {
             ProxyKind::Mieru(o) => Some((&o.server, o.port)),
             ProxyKind::Ssh(o) => Some((&o.server, o.port)),
             ProxyKind::ShadowQuic(o) => Some((&o.server, o.port)),
+            ProxyKind::Naive(o) => Some((&o.server, o.port)),
         }
     }
 }

@@ -1,5 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+mod ended;
 mod gost_plugin;
 mod gun;
 mod h2_transport;
@@ -8,6 +9,7 @@ pub mod h3io;
 mod http1;
 mod http_obfs;
 mod outgoing;
+pub mod server;
 mod shadowtls;
 mod simple_obfs;
 mod singmux;
@@ -17,6 +19,7 @@ mod xhttp;
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use concord_common::{BoxStream, Tasks};
 use concord_tls::TlsConnector;
@@ -25,14 +28,23 @@ use futures_util::future::BoxFuture;
 pub use gun::{GrpcOptions, GunClient};
 pub use h2_transport::H2Options;
 pub use http_obfs::HttpOptions;
-pub use shadowtls::{DEFAULT_ALPN, ShadowTlsClient, ShadowTlsOptions, WS_ALPN};
+pub use shadowtls::{
+    Accepted as ShadowTlsAccepted, DEFAULT_ALPN, Dial as ShadowTlsDial, HandshakeTarget,
+    ShadowTlsClient, ShadowTlsOptions, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser,
+    ShadowTlsVersion, WS_ALPN, WildcardSni,
+};
 pub use simple_obfs::{ObfsMode, ObfsOptions};
 pub use singmux::{
-    Brutal, MuxDialFn, MuxProtocol, PacketReader, PacketWriter, SingMuxClient, SingMuxOptions,
+    Brutal, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions,
+    serve_session as serve_mux_session,
 };
 pub use v2ray_plugin::V2rayPluginOptions;
 pub use ws::WsOptions;
 pub use xhttp::{QuicDialFn, XhttpClient, XhttpDial, XhttpDownload, XhttpOptions, XhttpReuse};
+
+/// How long a tunnel that ends with a reset rather than a half close waits for its writes first:
+/// over HTTP/2 for its queued DATA to go out, over HTTP/3 for every byte to be acknowledged.
+pub const RESET_DRAIN: Duration = Duration::from_secs(10);
 
 pub type DialFn = Arc<dyn Fn() -> BoxFuture<'static, io::Result<BoxStream>> + Send + Sync>;
 

@@ -7,17 +7,19 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use concord_api::sync::lock;
-use concord_api::{Control, ControlOptions, ControlService, Delivery, EventBus};
+use concord_api::{Control, ControlOptions, ControlService, Delivery, EventBus, LogBridge};
+use concord_common::sync::lock;
 use concord_engine::{Engine, EngineConfig};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
-use concord_test_support::free_port;
+use concord_test_support::port_to_bind_later;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::layer::SubscriberExt;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -34,8 +36,11 @@ rules:
 
 struct Rig {
     control: Arc<Control>,
+    bus: Arc<EventBus>,
     port: u16,
     secret: &'static str,
+    stop: CancellationToken,
+    served: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,
 }
 
@@ -54,7 +59,7 @@ impl Rig {
         });
         let control = Control::new(
             engine,
-            bus,
+            bus.clone(),
             ControlOptions {
                 profile_controller,
                 ..ControlOptions::default()
@@ -67,7 +72,7 @@ impl Rig {
             })
             .await
             .unwrap();
-        let port = free_port();
+        let port = port_to_bind_later();
         let secret = "s3cret";
         let mut profile = profile.to_string();
         if profile_controller {
@@ -80,11 +85,15 @@ impl Rig {
             .config_apply(ConfigApplyParams::default())
             .await
             .unwrap();
-        tokio::spawn(concord_controller::serve(control.clone()));
+        let stop = CancellationToken::new();
+        let served = tokio::spawn(concord_controller::serve(control.clone(), stop.clone()));
         let rig = Rig {
             control,
+            bus,
             port,
             secret,
+            stop,
+            served,
             _dir: dir,
         };
         if profile_controller {
@@ -533,6 +542,25 @@ async fn a_core_on_its_own_takes_the_controller_from_its_profile_and_reloads_a_p
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tun_stack_is_neither_reported_nor_refused() {
+    let rig = Rig::with_profile(true, &format!("{PROFILE}tun: {{stack: system}}\n")).await;
+    let reported = |configs: Value| configs["tun"].get("stack").cloned();
+    assert_eq!(
+        reported(rig.call("GET", "/configs", None).await.json()),
+        None
+    );
+    for stack in [json!("gvisor"), json!("bogus"), json!(1)] {
+        let patch = json!({ "tun": { "enable": false, "stack": stack } });
+        assert_eq!(rig.call("PATCH", "/configs", Some(patch)).await.status, 204);
+    }
+    assert_eq!(
+        reported(rig.call("GET", "/configs", None).await.json()),
+        None
+    );
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rules_connections_and_providers_have_mihomos_shape() {
     let rig = Rig::new(false).await;
     let rules = rig.call("GET", "/rules", None).await.json();
@@ -584,7 +612,7 @@ async fn rules_connections_and_providers_have_mihomos_shape() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_address_moves_the_controller_and_an_empty_one_closes_it() {
     let rig = Rig::new(false).await;
-    let moved = free_port();
+    let moved = port_to_bind_later();
     rig.listen(moved).await;
     rig.wait_open(moved).await;
     assert!(TcpStream::connect(("127.0.0.1", rig.port)).await.is_err());
@@ -603,6 +631,39 @@ async fn a_new_address_moves_the_controller_and_an_empty_one_closes_it() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the controller stayed open");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_controller_returns_only_after_its_sessions_end() {
+    let mut rig = Rig::new(false).await;
+    let stream = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let request = format!(
+        "GET /traffic HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        rig.secret
+    );
+    reader
+        .get_mut()
+        .write_all(request.as_bytes())
+        .await
+        .unwrap();
+    let mut head = String::new();
+    timeout(PATIENCE, reader.read_line(&mut head))
+        .await
+        .expect("the push did not start")
+        .unwrap();
+    rig.stop.cancel();
+    timeout(PATIENCE, &mut rig.served)
+        .await
+        .expect("serve did not return")
+        .unwrap();
+    let mut rest = Vec::new();
+    timeout(PATIENCE, reader.read_to_end(&mut rest))
+        .await
+        .expect("the push outlived the controller")
+        .unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", rig.port)).await.is_err());
+    rig.control.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -760,4 +821,395 @@ async fn next_resource(
             other => panic!("no resource update: {:?}", other.map(|item| item.is_some())),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_log_stream_filters_by_the_level_it_asks_for_and_not_the_profiles() {
+    let rig = Rig::with_profile(false, &format!("log-level: warning\n{PROFILE}")).await;
+    let _logging = tracing::subscriber::set_default(tracing_subscriber::registry().with(
+        LogBridge::new(rig.bus.gate().clone(), rig.bus.clone(), false),
+    ));
+    let reading = tokio::spawn(first_line(rig.port, "/logs?level=info", rig.secret));
+    timeout(PATIENCE, async {
+        while rig.bus.topic_counts()[0] == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the log stream did not open");
+    tracing::debug!("below what the stream asked for");
+    tracing::info!("[TCP] below the profile's level");
+    let line = reading.await.unwrap();
+    assert_eq!(
+        line,
+        json!({"type": "info", "payload": "[TCP] below the profile's level"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_get_connections_snapshots_without_subscribing_and_matches_websocket() {
+    let proxy = port_to_bind_later();
+    let rig = Rig::with_profile(
+        false,
+        &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .await;
+    rig.control.engine_start(Empty {}).await.unwrap();
+
+    let empty = rig.call("GET", "/connections", None).await.json();
+    assert_eq!(empty["connections"], json!([]));
+    assert_eq!(rig.bus.topic_joins()[4], 0);
+    assert_eq!(rig.bus.subscribers(), 0);
+
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let mut clients = Vec::new();
+    let mut peers = Vec::new();
+    for idx in 0..12usize {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+            .await
+            .unwrap();
+        client
+            .write_all(format!("CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut ok = [0u8; 39];
+        client.read_exact(&mut ok).await.unwrap();
+        let (mut far, _) = target.accept().await.unwrap();
+        let payload = format!("msg-{idx:02}");
+        client.write_all(payload.as_bytes()).await.unwrap();
+        let mut received = vec![0u8; payload.len()];
+        far.read_exact(&mut received).await.unwrap();
+        clients.push(client);
+        peers.push(far);
+    }
+
+    let get_body = rig.call("GET", "/connections", None).await.json();
+    assert_eq!(
+        rig.bus.topic_joins()[4],
+        0,
+        "plain GET must not open a connection.watch subscription"
+    );
+    let get_conns = get_body["connections"].as_array().unwrap();
+    assert_eq!(get_conns.len(), 12);
+    let ids: Vec<u64> = get_conns
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().parse::<u64>().unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    assert!(get_body["uploadTotal"].as_i64().unwrap() >= 72);
+    assert!(get_body["memory"].is_u64());
+
+    let url = format!(
+        "ws://127.0.0.1:{}/connections?token={}",
+        rig.port, rig.secret
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let first = timeout(PATIENCE, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ws_body: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert_eq!(rig.bus.topic_joins()[4], 1);
+    assert_eq!(get_body["connections"], ws_body["connections"]);
+    assert_eq!(get_body["uploadTotal"], ws_body["uploadTotal"]);
+    assert_eq!(get_body["downloadTotal"], ws_body["downloadTotal"]);
+
+    assert_eq!(
+        rig.call("DELETE", "/connections/not-a-number", None)
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        rig.call("DELETE", "/connections/999999999", None)
+            .await
+            .status,
+        204
+    );
+    let target_id = ids[0];
+    assert_eq!(
+        rig.call("DELETE", &format!("/connections/{target_id}"), None)
+            .await
+            .status,
+        204
+    );
+    timeout(PATIENCE, async {
+        loop {
+            let after = rig.call("GET", "/connections", None).await.json();
+            let list = after["connections"].as_array().unwrap();
+            if list.len() == 11
+                && !list
+                    .iter()
+                    .any(|item| item["id"].as_str() == Some(&target_id.to_string()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("DELETE /connections/{id} did not close the connection");
+
+    drop((socket, clients, peers));
+    rig.control.shutdown().await;
+}
+
+fn dummy_conn_record() -> concord_common::ConnRecord {
+    concord_common::ConnRecord::new(
+        concord_common::ConnMeta {
+            network: concord_common::Network::Tcp,
+            inbound: concord_common::InboundInfo::new(concord_common::InboundKind::Socks5),
+            src: "127.0.0.1:1".parse().unwrap(),
+            dst_ip: None,
+            dst_port: 1,
+            host: concord_common::Host::default(),
+            sniff_host: concord_common::Host::default(),
+            dns_mode: None,
+            uid: None,
+            process: String::new(),
+            process_path: String::new(),
+            remote_destination: String::new(),
+            src_geoip: None,
+            dst_geoip: None,
+            src_asn: String::new(),
+            dst_asn: String::new(),
+            rematch_name: String::new(),
+            special_rules: String::new(),
+            special_proxy: String::new(),
+        },
+        Box::new([]),
+        Box::new([]),
+        Arc::from(""),
+        Arc::from(""),
+        false,
+        0,
+    )
+}
+
+async fn open_proxied(proxy: u16, target: &TcpListener) -> (TcpStream, TcpStream) {
+    let target_port = target.local_addr().unwrap().port();
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy))
+        .await
+        .unwrap();
+    client
+        .write_all(format!("CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut ok = [0u8; 39];
+    client.read_exact(&mut ok).await.unwrap();
+    let (far, _) = target.accept().await.unwrap();
+    (client, far)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_connections_rebuilds_cleanly_after_resync_overflow() {
+    let proxy = port_to_bind_later();
+    let rig = Rig::with_profile(
+        false,
+        &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .await;
+    rig.control.engine_start(Empty {}).await.unwrap();
+
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (client1, far1) = open_proxied(proxy, &target).await;
+    let dummies: Vec<_> = (0..=8_192).map(|_| dummy_conn_record()).collect();
+
+    let url = format!(
+        "ws://127.0.0.1:{}/connections?interval=200&token={}",
+        rig.port, rig.secret
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let first = timeout(PATIENCE, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert_eq!(first["connections"].as_array().unwrap().len(), 1);
+    let active_id = first["connections"][0]["id"].as_str().unwrap().to_string();
+    let joins_before = rig.bus.topic_joins()[4];
+    assert_eq!(joins_before, 1);
+
+    for dummy in &dummies {
+        concord_common::EventSink::closed(rig.bus.as_ref(), dummy);
+    }
+    let (client2, far2) = open_proxied(proxy, &target).await;
+
+    let rebuilt = timeout(PATIENCE, async {
+        loop {
+            let msg = socket.next().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            let conns = frame["connections"].as_array().unwrap();
+            if rig.bus.topic_joins()[4] > joins_before && conns.len() == 2 {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("websocket table did not rebuild with both connections after Resync");
+    let conns = rebuilt["connections"].as_array().unwrap();
+    assert_eq!(conns.len(), 2);
+    assert!(
+        conns
+            .iter()
+            .any(|item| item["id"].as_str() == Some(active_id.as_str()))
+    );
+
+    drop((socket, client1, far1, client2, far2));
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_rest_and_ws_emit_matching_wire_bytes() {
+    let proxy = port_to_bind_later();
+    let rig = Rig::with_profile(
+        false,
+        &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
+    )
+    .await;
+    rig.control.engine_start(Empty {}).await.unwrap();
+
+    let empty_reply = rig.call("GET", "/connections", None).await;
+    assert_eq!(empty_reply.status, 200);
+    let empty_rest = empty_reply.body.strip_suffix('\n').unwrap();
+    let empty_rest_mem = serde_json::from_str::<Value>(empty_rest).unwrap()["memory"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        empty_rest,
+        format!(
+            r#"{{"downloadTotal":0,"uploadTotal":0,"connections":[],"memory":{empty_rest_mem}}}"#
+        )
+    );
+
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/connections?interval=200&token={}",
+        rig.port, rig.secret
+    );
+    let (mut empty_socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let empty_ws_frame = timeout(PATIENCE, empty_socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let empty_ws = empty_ws_frame.to_text().unwrap();
+    let empty_ws_mem = serde_json::from_str::<Value>(empty_ws).unwrap()["memory"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        empty_ws,
+        format!(
+            r#"{{"downloadTotal":0,"uploadTotal":0,"connections":[],"memory":{empty_ws_mem}}}"#
+        )
+    );
+    drop(empty_socket);
+
+    let mut watch_with = rig
+        .control
+        .connection_watch(ConnectionWatchParams {
+            counters: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut watch_without = rig
+        .control
+        .connection_watch(ConnectionWatchParams {
+            counters: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(watch_with.snapshot.as_ref().unwrap().connections.is_empty());
+    assert!(
+        watch_without
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .connections
+            .is_empty()
+    );
+
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut clients = Vec::new();
+    let mut peers = Vec::new();
+    for idx in 0..3usize {
+        let (mut client, mut far) = open_proxied(proxy, &target).await;
+        let payload = format!("payload-{idx}");
+        client.write_all(payload.as_bytes()).await.unwrap();
+        let mut received = vec![0u8; payload.len()];
+        far.read_exact(&mut received).await.unwrap();
+        clients.push(client);
+        peers.push(far);
+    }
+
+    let mut seen_with = 0usize;
+    let mut seen_without = 0usize;
+    timeout(PATIENCE, async {
+        while seen_with < 3 {
+            if let Some(Delivery::Event { data, .. }) = watch_with.events.next().await {
+                seen_with += data.opened.len();
+            }
+        }
+        while seen_without < 3 {
+            if let Some(Delivery::Event { data, .. }) = watch_without.events.next().await {
+                assert!(
+                    data.counters.is_empty(),
+                    "counters=false must not emit live counter updates while connections are open"
+                );
+                seen_without += data.opened.len();
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let ws_first = timeout(PATIENCE, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ws_raw = ws_first.to_text().unwrap();
+
+    let rest_reply = rig.call("GET", "/connections", None).await;
+    assert_eq!(rest_reply.status, 200);
+    let rest_raw = rest_reply.body.strip_suffix('\n').unwrap();
+
+    let (rest_prefix, rest_mem_tail) = rest_raw.rsplit_once(",\"memory\":").unwrap();
+    let (ws_prefix, ws_mem_tail) = ws_raw.rsplit_once(",\"memory\":").unwrap();
+    assert_eq!(rest_prefix, ws_prefix);
+    assert!(
+        rest_mem_tail
+            .strip_suffix('}')
+            .unwrap()
+            .parse::<u64>()
+            .is_ok()
+    );
+    assert!(
+        ws_mem_tail
+            .strip_suffix('}')
+            .unwrap()
+            .parse::<u64>()
+            .is_ok()
+    );
+
+    let parsed: Value = serde_json::from_str(rest_raw).unwrap();
+    let top_keys: Vec<&str> = parsed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        top_keys,
+        ["downloadTotal", "uploadTotal", "connections", "memory"]
+    );
+    assert_eq!(parsed["connections"].as_array().unwrap().len(), 3);
+
+    drop((socket, watch_with, watch_without, clients, peers));
+    rig.control.shutdown().await;
 }

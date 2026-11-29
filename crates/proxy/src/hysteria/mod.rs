@@ -17,7 +17,7 @@ use concord_common::{
 };
 use concord_config::proxy::{HysteriaOpts, ProxyDef};
 use concord_quic::{
-    Brutal, CONN_WINDOW, Hop, ObfsSpec, QuicConn, QuicStream, STREAM_WINDOW, SharedConn,
+    Brutal, CONN_WINDOW, Hop, MAX_IDLE, ObfsSpec, QuicConn, QuicStream, STREAM_WINDOW, SharedConn,
     SwitchFactory, Transport, io_error,
 };
 use quinn::congestion::ControllerFactory;
@@ -43,7 +43,6 @@ const DEFAULT_HOP_SECS: u64 = 10;
 /// of the server's queue.
 const DATAGRAM_FRAME: u64 = 1200;
 const MBPS: u64 = 125_000;
-const BRUTAL_MTU: u16 = 1200;
 const CLOSE_PROTOCOL: u32 = 1;
 const CLOSE_AUTH: u32 = 2;
 
@@ -96,7 +95,7 @@ impl Hysteria {
             hello.recv_bps
         };
         if let Some(switch) = self.controllers.handle() {
-            switch.replace(Box::new(Brutal::new(rate, BRUTAL_MTU, Instant::now())));
+            switch.replace_brutal(Brutal::hysteria(rate, quic.conn.rtt(), Instant::now()));
         }
         Ok(control)
     }
@@ -234,6 +233,7 @@ fn transport(opts: &HysteriaOpts, controllers: Arc<SwitchFactory>) -> Arc<Transp
         stream_window,
         conn_window,
         peer_bounded_send: true,
+        idle: MAX_IDLE,
         keep_alive: Some(KEEP_ALIVE),
         datagram_frame: DATAGRAM_FRAME,
         streams: None,

@@ -1,8 +1,12 @@
+use std::sync::Weak;
+
 use super::*;
 
 #[derive(Default)]
 pub(crate) struct UdpNat {
     pub(super) flows: DashMap<FlowId, Arc<Flow>>,
+    /// The flows in the order the sweep clock last saw them active, oldest first.
+    recency: Mutex<VecDeque<Recent>>,
     pub(super) slots: DashMap<SessionKey, Arc<OnceCell<Arc<Session>>>>,
     /// Counts the idle sweep's ticks.
     pub(super) clock: AtomicU32,
@@ -27,29 +31,57 @@ impl UdpNat {
         session.reply.load().session_ended();
     }
 
-    /// Scanning a full table on each new flow would let a port scan burn the CPU,
-    /// so a full table gives back a sixteenth of itself at once.
+    pub(super) fn insert(&self, id: FlowId, flow: Arc<Flow>) {
+        lock(&self.recency).push_back(Recent {
+            id: id.clone(),
+            flow: Arc::downgrade(&flow),
+            seen: flow.last_active.load(Ordering::Relaxed),
+        });
+        self.flows.insert(id, flow);
+    }
+
+    /// One eviction per insert into a full table, as sing-tun's freelru (sing
+    /// `contrab/freelru/lru.go:556-561`); a packet only stores the clock, so a flow active since
+    /// it was queued moves to the back here, at most once a tick.
     pub(super) fn evict_oldest(&self) {
-        let mut ages: Vec<(u32, FlowId)> = self
-            .flows
-            .iter()
-            .map(|entry| {
-                (
-                    entry.value().last_active.load(Ordering::Relaxed),
-                    entry.key().clone(),
-                )
-            })
-            .collect();
-        let count = (ages.len() / 16).max(1);
-        if count < ages.len() {
-            ages.select_nth_unstable_by_key(count, |(age, _)| *age);
-        }
-        for (_, id) in ages.into_iter().take(count) {
-            if let Some((id, flow)) = self.flows.remove(&id) {
+        let mut recency = lock(&self.recency);
+        while let Some(mut recent) = recency.pop_front() {
+            let Some(flow) = recent.flow.upgrade() else {
+                continue;
+            };
+            if !self
+                .flows
+                .get(&recent.id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &flow))
+            {
+                continue;
+            }
+            let active = flow.last_active.load(Ordering::Relaxed);
+            if active != recent.seen {
+                recent.seen = active;
+                recency.push_back(recent);
+                continue;
+            }
+            drop(recency);
+            if let Some((id, flow)) = self
+                .flows
+                .remove_if(&recent.id, |_, current| Arc::ptr_eq(current, &flow))
+            {
                 flow.detach(&id);
             }
+            return;
         }
     }
+
+    pub(super) fn forget_departed(&self) {
+        lock(&self.recency).retain(|recent| recent.flow.strong_count() > 0);
+    }
+}
+
+struct Recent {
+    id: FlowId,
+    flow: Weak<Flow>,
+    seen: u32,
 }
 
 pub(crate) fn handle(
@@ -61,10 +93,11 @@ pub(crate) fn handle(
     if !inner.handles(flow.inbound.kind) {
         return;
     }
-    let (cached, lease) = take_round_flow(flow.src, &flow.dst);
+    let (cached, lease) = take_round_flow(flow.src, flow.conn, &flow.dst);
     let known = cached.or_else(|| {
         let id = FlowId {
-            src: flow.src,
+            src: nat_src(flow.src, flow.conn),
+            conn: flow.conn,
             dst: flow.dst.clone(),
         };
         let known = inner.nat.flows.get(&id).map(|known| known.clone());
@@ -79,7 +112,8 @@ pub(crate) fn handle(
         return;
     };
     let id = FlowId {
-        src: flow.src,
+        src: nat_src(flow.src, flow.conn),
+        conn: flow.conn,
         dst: flow.dst.clone(),
     };
     start_flow(inner, runtime, id, flow.meta(), payload, reply.clone());
@@ -165,7 +199,7 @@ pub(super) fn start_flow(
         sniffed: Notify::new(),
         last_active: AtomicU32::new(inner.nat.now()),
     });
-    inner.nat.flows.insert(id.clone(), flow.clone());
+    inner.nat.insert(id.clone(), flow.clone());
     start_scanner(inner);
 
     let task = establish(inner.clone(), runtime, flow, id, state, reply);
@@ -238,7 +272,7 @@ pub(super) async fn connect(
         concord_common::query_trail::traced(resolve_target(runtime, state, &decision)).await;
     state.note_queries(queries);
     let target = target?;
-    let session = session_for(inner, runtime, state, &decision, &reply, &target).await?;
+    let session = session_for(inner, runtime, state, id.conn, &decision, &reply, &target).await?;
 
     if let (Some(origin), Some(ip)) = (id.dst.ip(), target.ip()) {
         session.map_target(unmap(ip), unmap(origin));

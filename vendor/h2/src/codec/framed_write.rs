@@ -103,6 +103,13 @@ where
         }
     }
 
+    // Concord: bytes sent ahead of the first buffered frame, in the same write.
+    pub(crate) fn with_prefix(inner: T, prefix: &[u8]) -> FramedWrite<T, B> {
+        let mut framed = FramedWrite::new(inner);
+        framed.encoder.buf.get_mut().extend_from_slice(prefix);
+        framed
+    }
+
     /// Returns `Ready` when `send` is able to accept a frame
     ///
     /// Calling this function may result in the current contents of the buffer
@@ -343,9 +350,19 @@ impl<T, B> FramedWrite<T, B> {
         self.encoder.hpack.update_max_size(val);
     }
 
+    // Concord: see `client::Builder::index_pseudo_headers`.
+    pub(crate) fn set_index_pseudo_headers(&mut self, enabled: bool) {
+        self.encoder.hpack.set_index_pseudo_headers(enabled);
+    }
+
     /// Retrieve the last data frame that has been sent
     pub fn take_last_data_frame(&mut self) -> Option<frame::Data<B>> {
         self.encoder.last_data_frame.take()
+    }
+
+    // Concord: expose whether any encoded bytes or chained frame remain unwritten.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.encoder.next.is_none() && self.encoder.buf.get_ref().is_empty()
     }
 
     pub fn get_mut(&mut self) -> &mut T {

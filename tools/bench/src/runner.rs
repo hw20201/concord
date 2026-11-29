@@ -14,6 +14,7 @@ use tokio::process::Child;
 
 use crate::cases::{self, Case};
 use crate::core::{CoreSpec, Launch, Running};
+use crate::fresh;
 use crate::isolate::{self, CpuPlan, Netns, Placement, Role};
 use crate::load::{self, Ctx, Metrics, Pids, Workload};
 use crate::mitm::{self, Authority, Clients};
@@ -41,6 +42,9 @@ pub struct Rig {
     pub cores: Vec<CoreSpec>,
     pub mihomo: PathBuf,
     pub sing_box: Option<PathBuf>,
+    pub openvpn: Option<PathBuf>,
+    pub tailscale: Option<PathBuf>,
+    pub core_log: String,
     pub cpus: Option<CpuPlan>,
     pub netns: Option<Netns>,
     pub dir: PathBuf,
@@ -57,9 +61,24 @@ struct Far {
     xray: Option<Child>,
     gost: Vec<(String, Child)>,
     masque: Option<Child>,
+    openvpn: Vec<(String, Child)>,
     cases: Vec<Case>,
     /// Cases whose listener the server refused, with its reason.
     refused: Vec<(String, String)>,
+}
+
+/// The cases whose listener the server log says failed, with its message.
+fn refused_listeners(dir: &Path, built: &[Case]) -> Vec<(String, String)> {
+    let log = std::fs::read_to_string(dir.join("logs/server.log")).unwrap_or_default();
+    built
+        .iter()
+        .filter_map(|c| {
+            let marker = format!("Listener {} listen err", c.name());
+            let line = log.lines().find(|l| l.contains(&marker))?;
+            let message = line.split_once("msg=").map_or(line, |(_, m)| m);
+            Some((c.name().to_string(), message.trim_matches('"').to_string()))
+        })
+        .collect()
 }
 
 impl Rig {
@@ -111,6 +130,26 @@ impl Rig {
             .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |n| n.far_ip)
     }
 
+    fn build_cases(&self, ip: IpAddr, certs: &Path) -> Vec<Case> {
+        let mut port = 21_000 + (std::process::id() % 2000) as u16 * 10;
+        let host = if ip.is_loopback() {
+            "127.0.0.1".to_string()
+        } else {
+            ip.to_string()
+        };
+        let mut built = Vec::new();
+        for spec in &self.plan.cases {
+            let main = free_port_from(&mut port, ip);
+            let decoy = if cases::needs_decoy(*spec) {
+                free_port_from(&mut port, ip)
+            } else {
+                0
+            };
+            built.push(cases::build(*spec, &host, main, decoy, certs));
+        }
+        built
+    }
+
     async fn start_far(&self) -> Result<Far, String> {
         let ip = self.far_ip();
         let (ports, _, origin, authority) = self.start_origin(ip).await?;
@@ -119,23 +158,8 @@ impl Rig {
         // mihomo reads files only from under its home directory.
         let certs = self.dir.join("server/certs");
         std::fs::create_dir_all(&certs).map_err(|e| e.to_string())?;
-        cases::write_certs(&certs).map_err(|e| e.to_string())?;
-        let mut port = 21_000 + (std::process::id() % 2000) as u16 * 10;
-        let mut built = Vec::new();
-        for spec in &self.plan.cases {
-            let host = if ip.is_loopback() {
-                "127.0.0.1".to_string()
-            } else {
-                ip.to_string()
-            };
-            let main = free_port_from(&mut port, ip);
-            let decoy = if cases::needs_decoy(*spec) {
-                free_port_from(&mut port, ip)
-            } else {
-                0
-            };
-            built.push(cases::build(*spec, &host, main, decoy, &certs));
-        }
+        cases::write_certs(&certs, ip).map_err(|e| e.to_string())?;
+        let mut built = self.build_cases(ip, &certs);
         let server = if built.iter().any(|c| c.listener.is_some()) {
             let home = self.dir.join("server");
             std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
@@ -164,7 +188,7 @@ impl Rig {
             let binary = self
                 .sing_box
                 .as_ref()
-                .ok_or("hysteria-brutal needs --sing-box")?;
+                .ok_or("a case served by sing-box needs --sing-box")?;
             let config = self.dir.join("server/singbox.json");
             std::fs::write(&config, cases::singbox_config(&built).to_string())
                 .map_err(|e| e.to_string())?;
@@ -210,22 +234,15 @@ impl Rig {
         };
         let gost = crate::gost::start(&built, &self.dir, &self.placement(Role::Server))?;
         let masque = self.start_masque_peer(&built)?;
+        let server_side = self.placement(Role::Server);
+        let openvpn =
+            crate::openvpn::start(&built, ip, self.openvpn.as_deref(), &self.dir, &server_side);
+        let mut openvpn = openvpn.await.map_err(|error| error.to_string())?;
+        let tools = self.tailscale.as_deref();
+        let peers = crate::tailscale::start(&mut built, ip, tools, &self.dir, &server_side);
+        openvpn.extend(peers.await.map_err(|error| error.to_string())?);
         tokio::time::sleep(Duration::from_millis(800)).await;
-        let log = std::fs::read_to_string(self.dir.join("logs/server.log")).unwrap_or_default();
-        let refused = built
-            .iter()
-            .filter_map(|c| {
-                let marker = format!("Listener {} listen err", c.name());
-                let line = log.lines().find(|l| l.contains(&marker))?;
-                Some((
-                    c.name().to_string(),
-                    line.split_once("msg=")
-                        .map_or(line, |(_, m)| m)
-                        .trim_matches('"')
-                        .to_string(),
-                ))
-            })
-            .collect();
+        let refused = refused_listeners(&self.dir, &built);
         Ok(Far {
             ip,
             ports,
@@ -237,6 +254,7 @@ impl Rig {
             xray,
             gost,
             masque,
+            openvpn,
             cases: built,
             refused,
         })
@@ -441,6 +459,7 @@ impl Rig {
         drop(far.xray.take());
         drop(std::mem::take(&mut far.gost));
         drop(far.masque.take());
+        drop(std::mem::take(&mut far.openvpn));
         drop(far.origin);
         Ok(())
     }
@@ -466,9 +485,10 @@ impl Rig {
             core,
             server: if case.xray_listener.is_some() {
                 far.xray.as_ref().and_then(Child::id)
-            } else if case.gost.is_some() {
+            } else if case.gost.is_some() || case.openvpn.is_some() || case.tailscale {
                 far.gost
                     .iter()
+                    .chain(&far.openvpn)
                     .find(|(name, _)| name == case.name())
                     .and_then(|(_, child)| child.id())
             } else if case.name() == "masque-l4" {
@@ -484,6 +504,7 @@ impl Rig {
         };
         let mut ctx = self.load_ctx(entry, far.ip, far.ports, pids);
         ctx.tls = far.clients.clone().filter(|_| cases::is_mitm(case.spec));
+        ctx.origin_tls = far.clients.clone();
         ctx
     }
 
@@ -493,17 +514,22 @@ impl Rig {
             origin,
             ports,
             warmup: self.plan.warmup,
+            first_byte_timeout: self.plan.first_byte_timeout,
             duration: self.plan.duration,
             pids,
             flows: self.plan.flows,
             crr_conns: self.plan.crr_conns,
+            rr_slow: self.plan.rr_slow,
             crr_concurrency: self.plan.crr_concurrency,
+            page_conns: self.plan.page_conns,
             udp_size: self.plan.udp_size,
             udp_window: self.plan.udp_window,
             idle_conns: self.plan.idle_conns,
             net_counters: self.plan.net_counters,
+            client_rate: self.plan.client_rate,
             far_netns: self.netns.as_ref().map(|n| n.far.clone()),
             tls: None,
+            origin_tls: None,
         }
     }
 
@@ -520,8 +546,7 @@ impl Rig {
         let mixed = free_port(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let home = self
             .dir
-            .join("homes")
-            .join(format!("{}-{}-{tag}", spec.name, case.name()));
+            .join(format!("homes/{}-{}-{tag}", spec.name, case.name()));
         let _ = std::fs::remove_dir_all(&home);
         let entry = if tun.is_some() {
             Entry::Tun
@@ -552,14 +577,15 @@ impl Rig {
                     )
                 })
                 .flatten(),
+            trust: Some(self.dir.join("server/certs/cert.pem")).filter(|p| p.exists()),
             mixed,
             placement: self.placement(Role::Core),
             log: self
                 .dir
-                .join("logs")
-                .join(format!("{}-{}-{tag}.log", spec.name, case.name())),
+                .join(format!("logs/{}-{}-{tag}.log", spec.name, case.name())),
             probe: SocketAddr::new(far.ip, far.ports.echo),
             entry,
+            log_level: &self.core_log,
         })
         .await
     }
@@ -674,14 +700,12 @@ impl Rig {
         let Some(background) = self.plan.background else {
             return load::run(workload, ctx).await;
         };
-        let (outcome, beside) = tokio::join!(load::run(workload, ctx), load::run(background, ctx));
+        let mut bg = ctx.clone();
+        bg.first_byte_timeout = Duration::ZERO;
+        let (outcome, beside) = tokio::join!(load::run(workload, ctx), load::run(background, &bg));
         let mut metrics = outcome?;
         let beside = beside.map_err(|err| format!("background {}: {err}", background.name()))?;
-        metrics.extend(
-            beside
-                .into_iter()
-                .map(|(name, value)| (format!("bg_{name}"), value)),
-        );
+        metrics.extend(beside.into_iter().map(|(k, v)| (format!("bg_{k}"), v)));
         Ok(metrics)
     }
 
@@ -719,13 +743,12 @@ impl Rig {
     ) -> Result<Metrics, String> {
         let launch = self.launch(far, case, core, workload.name(), profile, tun);
         let running = launch.await?;
-        let pid = running.pid;
+        let (pid, ready) = (running.pid, running.ready);
         let result = match workload {
-            Workload::Idle => load::idle(&self.ctx(far, case, running.entry, pid)).await,
-            Workload::Startup => {
-                Ok(load::settled(pid, running.ready, Duration::from_secs(2)).await)
-            }
-            Workload::Large => Ok(load::settled(pid, running.ready, Duration::from_secs(3)).await),
+            Workload::Idle => fresh::idle(&self.ctx(far, case, running.entry, pid)).await,
+            Workload::Quiet => fresh::quiet(&self.ctx(far, case, running.entry, pid)).await,
+            Workload::Startup => Ok(fresh::settled(pid, ready, Duration::from_secs(2)).await),
+            Workload::Large => Ok(fresh::settled(pid, ready, Duration::from_secs(3)).await),
             other => Err(format!("{} is not a fresh-core workload", other.name())),
         };
         let stop = running.stop().await;
@@ -789,6 +812,9 @@ fn check_far(far: &mut Far) -> Result<(), String> {
             "the Xray server exited: {status}; see logs/xray.log"
         ));
     }
+    if let Some(exited) = crate::openvpn::exited(&mut far.openvpn) {
+        return Err(exited);
+    }
     if let Some(server) = far.masque.as_mut()
         && let Ok(Some(status)) = server.try_wait()
     {
@@ -838,9 +864,9 @@ fn free_port_from(next: &mut u16, ip: IpAddr) -> u16 {
         if !ip.is_loopback() {
             return port;
         }
-        let tcp = std::net::TcpListener::bind((ip, port)).is_ok();
-        let udp = std::net::UdpSocket::bind((ip, port)).is_ok();
-        if tcp && udp {
+        if std::net::TcpListener::bind((ip, port)).is_ok()
+            && std::net::UdpSocket::bind((ip, port)).is_ok()
+        {
             return port;
         }
     }

@@ -14,7 +14,8 @@ use crate::{
     error::{internal_error::InternalConnectionError, Code},
     frame::FrameStream,
     proto::{
-        coding::{Decode as _, Encode},
+        // Concord: backport hyperium/h3#318.
+        coding::Encode,
         frame::{Frame, Settings},
         stream::StreamType,
         varint::VarInt,
@@ -120,6 +121,8 @@ where
 
 pub enum UniStreamHeader {
     Control(Settings),
+    // Concord: SETTINGS then Chromium's grease frame, in one write as Chromium flushes them.
+    GreasedControl(Settings),
     WebTransportUni(SessionId),
     Encoder,
     Decoder,
@@ -131,6 +134,12 @@ impl Encode for UniStreamHeader {
             Self::Control(settings) => {
                 StreamType::CONTROL.encode(buf);
                 settings.encode(buf);
+            }
+            // Concord: see `UniStreamHeader::GreasedControl`.
+            Self::GreasedControl(settings) => {
+                StreamType::CONTROL.encode(buf);
+                settings.encode(buf);
+                crate::proto::frame::encode_chromium_grease(buf);
             }
             Self::WebTransportUni(session_id) => {
                 StreamType::WEBTRANSPORT_UNI.encode(buf);
@@ -324,9 +333,10 @@ where
                 Err(StreamErrorIncoming::StreamTerminated { error_code }) => {
                     Some(StreamEnd::Reset(error_code))
                 }
-                Err(StreamErrorIncoming::Unknown(err)) => {
+                // Concord: backport hyperium/h3#318.
+                Err(StreamErrorIncoming::Unknown(_err)) => {
                     #[cfg(feature = "tracing")]
-                    tracing::error!("Unknown error when reading stream {}", err);
+                    tracing::error!("Unknown error when reading stream {}", _err);
 
                     Some(StreamEnd::Other)
                 }
@@ -383,6 +393,8 @@ where
 
 enum StreamEnd {
     EndOfStream,
+    // Concord: backport hyperium/h3#318.
+    #[allow(dead_code)]
     Reset(u64),
     // if the quic layer returns an unknown error
     Other,
@@ -540,6 +552,14 @@ where
 
     fn send_data<T: Into<WriteBuf<B>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
         self.stream.send_data(data)
+    }
+
+    // Concord: see `quic::SendStream::poll_acked`.
+    fn poll_acked(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Result<(), StreamErrorIncoming>> {
+        self.stream.poll_acked(cx)
     }
 }
 

@@ -3,7 +3,7 @@
 //! rule providers, their DNS and hosts entries edit the profile's own, and their section lines
 //! follow the profile's, each remote file a line reads named by the file it is stored in.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -374,29 +374,35 @@ pub fn script_names(own: &MitmDef, modules: &[AppliedModule], kind: ScriptKind) 
         .collect()
 }
 
-fn joined<T: Clone>(a: &[T], b: &[T]) -> Vec<T> {
-    [a, b].concat()
+/// Puts `next` after what `merged` edits so far.
+fn edit_after(merged: &mut Option<ListEdit>, next: &Option<ListEdit>) {
+    if let Some(next) = next {
+        *merged = Some(match merged.take() {
+            Some(earlier) => earlier.then(next.clone()),
+            None => next.clone(),
+        });
+    }
 }
 
 fn merged_network<'a>(modules: impl Iterator<Item = &'a AppliedModule>) -> NetworkDef {
-    let edit = |a: &Option<ListEdit>, b: &Option<ListEdit>| match (a, b) {
-        (Some(a), Some(b)) => Some(a.clone().then(b.clone())),
-        (a, b) => a.clone().or_else(|| b.clone()),
-    };
-    modules.fold(NetworkDef::default(), |merged, module| {
+    let mut merged = NetworkDef::default();
+    for module in modules {
         let next = &module.def.network;
-        NetworkDef {
-            nameserver: edit(&merged.nameserver, &next.nameserver),
-            default_nameserver: edit(&merged.default_nameserver, &next.default_nameserver),
-            fake_ip_filter: edit(&merged.fake_ip_filter, &next.fake_ip_filter),
-            nameserver_policy: joined(&merged.nameserver_policy, &next.nameserver_policy),
-            hosts: joined(&merged.hosts, &next.hosts),
-            route_address: joined(&merged.route_address, &next.route_address),
-            route_exclude_address: edit(&merged.route_exclude_address, &next.route_exclude_address),
-            bypass_domain: edit(&merged.bypass_domain, &next.bypass_domain),
-            lines: Vec::new(),
-        }
-    })
+        edit_after(&mut merged.nameserver, &next.nameserver);
+        edit_after(&mut merged.default_nameserver, &next.default_nameserver);
+        edit_after(&mut merged.fake_ip_filter, &next.fake_ip_filter);
+        merged
+            .nameserver_policy
+            .extend_from_slice(&next.nameserver_policy);
+        merged.hosts.extend_from_slice(&next.hosts);
+        merged.route_address.extend_from_slice(&next.route_address);
+        edit_after(
+            &mut merged.route_exclude_address,
+            &next.route_exclude_address,
+        );
+        edit_after(&mut merged.bypass_domain, &next.bypass_domain);
+    }
+    merged
 }
 
 /// What of the modules' network requests the host carries out: TUN routes and the system
@@ -430,8 +436,12 @@ fn edit_list(map: &mut Map, key: &str, edit: &ListEdit) {
 /// that writes it, as Surge adds up `[Ruleset]` sections of one name.
 fn rule_sets<'a>(modules: impl Iterator<Item = &'a AppliedModule>) -> Vec<RuleSetDef> {
     let mut sets: Vec<RuleSetDef> = Vec::new();
+    let mut named: HashMap<&str, usize> = HashMap::new();
     for set in modules.flat_map(|module| &module.def.rule_sets) {
-        match sets.iter_mut().find(|known| known.name == set.name) {
+        match named
+            .get(set.name.as_str())
+            .and_then(|&at| sets.get_mut(at))
+        {
             Some(known) => {
                 if let (RuleSetSource::Inline { rules }, RuleSetSource::Inline { rules: more }) =
                     (&mut known.source, &set.source)
@@ -439,7 +449,10 @@ fn rule_sets<'a>(modules: impl Iterator<Item = &'a AppliedModule>) -> Vec<RuleSe
                     rules.extend(more.iter().cloned());
                 }
             }
-            None => sets.push(set.clone()),
+            None => {
+                named.insert(&set.name, sets.len());
+                sets.push(set.clone());
+            }
         }
     }
     sets
@@ -496,6 +509,7 @@ pub fn compose(
     let mut appended = Vec::new();
     for module in modules.iter().filter(|module| module.in_force()) {
         let mut lines = module.def.section(&module.text);
+        name_stored_files(&mut lines, &stored);
         lines.mark_origin(&module.origin());
         let inserts = module.def.lists.hostname.iter().map(|line| line.def.insert);
         for (line, insert) in lines.hostname.into_iter().zip(inserts) {
@@ -515,28 +529,27 @@ pub fn compose(
             .extend(lines.client_source_address);
         section.url_rewrite.extend(lines.url_rewrite);
         section.header_rewrite.extend(lines.header_rewrite);
-        section
-            .body_rewrite
-            .extend(stored_in(
-                lines.body_rewrite,
-                &stored,
-                |def| match &mut def.action {
-                    BodyActionDef::JqFile(path) => Some(path),
-                    _ => None,
-                },
-            ));
-        section
-            .map_local
-            .extend(stored_in(lines.map_local, &stored, local_file));
-        section
-            .request_body_mock
-            .extend(stored_in(lines.request_body_mock, &stored, local_file));
-        section
-            .script
-            .extend(stored_in(lines.script, &stored, |def| Some(&mut def.path)));
+        section.body_rewrite.extend(lines.body_rewrite);
+        section.map_local.extend(lines.map_local);
+        section.request_body_mock.extend(lines.request_body_mock);
+        section.script.extend(lines.script);
     }
     section.hostname.extend(appended);
     section
+}
+
+/// Names each remote file a module's `lines` read by the file `stored` keeps it in, leaving
+/// the URL of a file not stored.
+pub fn name_stored_files(lines: &mut MitmDef, stored: &impl Fn(&str) -> Option<String>) {
+    stored_in(&mut lines.body_rewrite, stored, |def| {
+        match &mut def.action {
+            BodyActionDef::JqFile(path) => Some(path),
+            _ => None,
+        }
+    });
+    stored_in(&mut lines.map_local, stored, local_file);
+    stored_in(&mut lines.request_body_mock, stored, local_file);
+    stored_in(&mut lines.script, stored, |def| Some(&mut def.path));
 }
 
 fn local_file(def: &mut super::MapLocalDef) -> Option<&mut String> {
@@ -544,11 +557,11 @@ fn local_file(def: &mut super::MapLocalDef) -> Option<&mut String> {
 }
 
 fn stored_in<T>(
-    mut lines: Vec<MitmLine<Read<T>>>,
+    lines: &mut [MitmLine<Read<T>>],
     stored: &impl Fn(&str) -> Option<String>,
     path: impl Fn(&mut T) -> Option<&mut String>,
-) -> Vec<MitmLine<Read<T>>> {
-    for line in &mut lines {
+) {
+    for line in lines {
         if let Ok(def) = &mut line.read
             && let Some(path) = path(def)
             && is_url(path)
@@ -557,7 +570,6 @@ fn stored_in<T>(
             *path = file;
         }
     }
-    lines
 }
 
 #[cfg(test)]

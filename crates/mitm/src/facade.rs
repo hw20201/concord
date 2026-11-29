@@ -13,7 +13,9 @@ use crate::capture::{Body, CaptureStore, Exchange, ExchangeList, QueryAnswer};
 use concord_config::mitm::MitmDef;
 use concord_config::mitm::module::ModuleInput;
 
-use crate::config::{Config, ParseEnv, RawConfig, Validation, check, normalize_fingerprint};
+use crate::config::{
+    Applied, Config, ParseEnv, RawConfig, Validation, check, normalize_fingerprint,
+};
 use crate::cron::LocalClock;
 use crate::engine::{MitmEngine, Shared};
 use crate::limits::Pressure;
@@ -36,6 +38,7 @@ pub struct MitmEnv {
 #[derive(Default)]
 struct State {
     running: bool,
+    applied: Option<Applied>,
 }
 
 pub struct Mitm {
@@ -153,8 +156,13 @@ impl Mitm {
         check(raw, &self.parse_env())
     }
 
-    pub fn read_module(&self, text: &str, input: &ModuleInput<'_>) -> ModuleView {
-        view_module(text, input, &self.parse_env())
+    pub fn read_module(
+        &self,
+        text: &str,
+        input: &ModuleInput<'_>,
+        stored: impl Fn(&str) -> Option<String>,
+    ) -> ModuleView {
+        view_module(text, input, &self.parse_env(), &stored)
     }
 
     /// Replaces the section, keeping the engine, its schedule and the tasks
@@ -173,9 +181,10 @@ impl Mitm {
     }
 
     fn apply_def(&self, def: Option<MitmDef>, unread: bool) -> Vec<String> {
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         let previous = self.current.load_full();
         let Some(def) = def.filter(|def| def.enable) else {
+            state.applied = None;
             self.current.store(None);
             self.shared.captures.clear();
             if let Some(previous) = previous {
@@ -184,16 +193,31 @@ impl Mitm {
             }
             return Vec::new();
         };
-        let (config, errors) = Config::compile(def, &self.parse_env(), unread);
-        if let Some(previous) = &previous
-            && previous.config().same(&config)
-            && previous.trusts(&self.shared.trust.load())
+        let env = self.parse_env();
+        let kept = previous
+            .as_ref()
+            .filter(|previous| previous.trusts(&self.shared.trust.load()));
+        if let Some(previous) = kept
+            && let Some(applied) = &state.applied
+            && applied.compiles_from(&def, &env)
         {
+            if state.running {
+                previous.notify(EVENT_PROFILE_RELOADED);
+            }
+            return applied.errors(unread);
+        }
+        let (config, applied) = Config::compile_applied(def, &env);
+        let errors = applied.errors(unread);
+        if let Some(previous) = kept
+            && previous.config().same(&config)
+        {
+            state.applied = Some(applied);
             if state.running {
                 previous.notify(EVENT_PROFILE_RELOADED);
             }
             return errors;
         }
+        state.applied = Some(applied);
         let engine = Arc::new(MitmEngine::new(
             config,
             self.shared.clone(),

@@ -3,8 +3,9 @@ use smallvec::SmallVec;
 
 use crate::eval::{Ev, Node, Yield};
 use crate::observed::Observed;
-use crate::prog::{Op, host_holds};
+use crate::prog::{Op, Prog, host_holds};
 use crate::program::{MatchCtx, RouteProgram, RuleRef, Step};
+use crate::runs::{IpRun, UrlCache, UrlRun};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Frame {
@@ -17,6 +18,17 @@ pub(crate) struct Frame {
 enum Advance {
     Leaf,
     Pos(u32),
+}
+
+/// A run's rule that holds is a candidate; if it is passed, the run goes on after it.
+fn run_candidate<'p>(found: Option<u32>) -> Outcome<'p> {
+    match found {
+        Some(idx) => Outcome::Candidate {
+            idx,
+            advance: Advance::Pos(idx + 1),
+        },
+        None => Outcome::Next,
+    }
 }
 
 enum Outcome<'p> {
@@ -36,6 +48,7 @@ pub struct Run<'p> {
     replay: u32,
     observed: Observed,
     http_pending: bool,
+    url_hits: Option<Box<UrlCache>>,
 }
 
 impl<'p> Run<'p> {
@@ -48,7 +61,13 @@ impl<'p> Run<'p> {
             replay: 0,
             observed: Observed::default(),
             http_pending: false,
+            url_hits: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_url_hits(&self) -> bool {
+        self.url_hits.is_some()
     }
 
     /// A rule passed over so far was left undecided for want of an HTTP request: with the
@@ -81,6 +100,7 @@ impl<'p> Run<'p> {
         self.pending = None;
         self.replay = 0;
         self.root = 0;
+        self.url_hits = None;
     }
 
     /// Leaves an empty record behind.
@@ -90,9 +110,19 @@ impl<'p> Run<'p> {
 
     pub fn step(&mut self, flow: &FlowMeta, state: &RouteState, ctx: &MatchCtx<'_>) -> Step<'p> {
         let program = self.program;
-        loop {
+        let mut ev = Ev::new(
+            flow,
+            state,
+            ctx.geo,
+            ctx.dscp,
+            std::mem::take(&mut self.replay),
+            std::mem::take(&mut self.observed),
+            &program.url_set,
+            std::mem::take(&mut self.url_hits),
+        );
+        let step = loop {
             let Some(&frame) = self.frames.last() else {
-                return Step::Done;
+                break Step::Done;
             };
             let Some(prog) = program.progs.get(frame.prog as usize) else {
                 self.frames.pop();
@@ -102,86 +132,11 @@ impl<'p> Run<'p> {
                 self.frames.pop();
                 continue;
             };
-            let mut ev = Ev::new(
-                flow,
-                state,
-                ctx.geo,
-                ctx.dscp,
-                std::mem::take(&mut self.replay),
-                std::mem::take(&mut self.observed),
-            );
-            let mut miss_end = None;
-            let outcome = match *op {
-                Op::Leaf { idx, node } => match prog.nodes.get(node as usize) {
-                    None => Outcome::Next,
-                    Some(node) => match ev.eval(node) {
-                        Ok(false) => self.passed_over(&ev),
-                        Ok(true) => match node {
-                            Node::SubRule { sub, .. } => Outcome::Enter {
-                                sub: *sub,
-                                from: idx,
-                            },
-                            _ => Outcome::Candidate {
-                                idx,
-                                advance: Advance::Leaf,
-                            },
-                        },
-                        Err(why) => Outcome::Yield(self.yielded(why)),
-                    },
-                },
-                Op::Host { idx, how, extended } => {
-                    if prog
-                        .table
-                        .payload(idx)
-                        .is_some_and(|payload| host_holds(&ev, how, extended, payload))
-                    {
-                        Outcome::Candidate {
-                            idx,
-                            advance: Advance::Leaf,
-                        }
-                    } else {
-                        Outcome::Next
-                    }
-                }
-                Op::Domain(run) => match prog.domain_runs.get(run as usize) {
-                    None => Outcome::Next,
-                    Some(run) => {
-                        miss_end = Some(run.end);
-                        match run.next_in(&ev, frame.pos, &prog.table) {
-                            Some(idx) => Outcome::Candidate {
-                                idx,
-                                advance: Advance::Pos(idx + 1),
-                            },
-                            None => Outcome::Next,
-                        }
-                    }
-                },
-                Op::Ip(run) => match prog.ip_runs.get(run as usize) {
-                    None => Outcome::Next,
-                    Some(run) => {
-                        miss_end = Some(run.end);
-                        let ip = if run.src {
-                            Ok(ev.src_ip())
-                        } else {
-                            ev.dst_ip(run.resolves)
-                        };
-                        match ip {
-                            Err(why) => Outcome::Yield(self.yielded(why)),
-                            Ok(ip) => match ip.and_then(|ip| run.next_from(ip, frame.pos)) {
-                                Some(idx) => Outcome::Candidate {
-                                    idx,
-                                    advance: Advance::Pos(idx + 1),
-                                },
-                                None => Outcome::Next,
-                            },
-                        }
-                    }
-                },
-            };
-            self.observed = ev.observed;
+            let (outcome, miss_end) = self.eval_op(prog, op, frame.pos, &mut ev);
             match outcome {
-                Outcome::Yield(step) => return step,
+                Outcome::Yield(step) => break step,
                 Outcome::Next => {
+                    ev.reset_op();
                     if let Some(top) = self.frames.last_mut() {
                         top.op += 1;
                         if let Some(end) = miss_end {
@@ -190,6 +145,7 @@ impl<'p> Run<'p> {
                     }
                 }
                 Outcome::Enter { sub, from } => {
+                    ev.reset_op();
                     if self.frames.len() == 1 {
                         self.root = from;
                     }
@@ -209,9 +165,83 @@ impl<'p> Run<'p> {
                         .target(idx)
                         .map_or("", |id| program.target_name(id));
                     let rule = self.rule_ref(idx);
-                    return Step::Candidate { target, rule };
+                    break Step::Candidate { target, rule };
                 }
             }
+        };
+        self.observed = ev.observed;
+        self.url_hits = ev.url_hits;
+        step
+    }
+
+    #[inline]
+    fn eval_op(
+        &mut self,
+        prog: &Prog,
+        op: &Op,
+        pos: u32,
+        ev: &mut Ev<'_>,
+    ) -> (Outcome<'p>, Option<u32>) {
+        let mut miss_end = None;
+        let outcome = match *op {
+            Op::Leaf { idx, node } => match prog.nodes.get(node as usize) {
+                None => Outcome::Next,
+                Some(node) => self.leaf_op(idx, node, ev),
+            },
+            Op::Host { idx, how, extended } => {
+                if prog
+                    .table
+                    .payload(idx)
+                    .is_some_and(|payload| host_holds(ev, how, extended, payload))
+                {
+                    Outcome::Candidate {
+                        idx,
+                        advance: Advance::Leaf,
+                    }
+                } else {
+                    Outcome::Next
+                }
+            }
+            Op::Domain(run) => match prog.domain_runs.get(run as usize) {
+                None => Outcome::Next,
+                Some(run) => {
+                    miss_end = Some(run.end);
+                    run_candidate(run.next_in(ev, pos, &prog.table))
+                }
+            },
+            Op::Url(run) => match prog.url_runs.get(run as usize) {
+                None => Outcome::Next,
+                Some(run) => {
+                    miss_end = Some(run.end);
+                    self.url_run(run, ev, pos)
+                }
+            },
+            Op::Ip(run) => match prog.ip_runs.get(run as usize) {
+                None => Outcome::Next,
+                Some(run) => {
+                    miss_end = Some(run.end);
+                    self.ip_run(run, ev, pos)
+                }
+            },
+        };
+        (outcome, miss_end)
+    }
+
+    #[inline]
+    fn leaf_op(&mut self, idx: u32, node: &Node, ev: &mut Ev<'_>) -> Outcome<'p> {
+        match ev.eval(node) {
+            Ok(false) => self.passed_over(ev),
+            Ok(true) => match node {
+                Node::SubRule { sub, .. } => Outcome::Enter {
+                    sub: *sub,
+                    from: idx,
+                },
+                _ => Outcome::Candidate {
+                    idx,
+                    advance: Advance::Leaf,
+                },
+            },
+            Err(why) => Outcome::Yield(self.yielded(why)),
         }
     }
 
@@ -224,6 +254,28 @@ impl<'p> Run<'p> {
             },
             self.frames.first().map_or(0, |frame| frame.prog),
         )
+    }
+
+    /// The first rule of `run` at or after `pos` that holds; without the request every rule
+    /// of it is undecided.
+    fn url_run(&mut self, run: &UrlRun, ev: &Ev<'_>, pos: u32) -> Outcome<'p> {
+        let Some(http) = &ev.state.http else {
+            self.http_pending = true;
+            return Outcome::Next;
+        };
+        run_candidate(run.next_from(&http.url, pos))
+    }
+
+    fn ip_run(&mut self, run: &IpRun, ev: &mut Ev<'_>, pos: u32) -> Outcome<'p> {
+        let ip = if run.src {
+            Ok(ev.src_ip())
+        } else {
+            ev.dst_ip(run.resolves)
+        };
+        match ip {
+            Err(why) => Outcome::Yield(self.yielded(why)),
+            Ok(ip) => run_candidate(ip.and_then(|ip| run.next_from(ip, pos))),
+        }
     }
 
     fn yielded(&mut self, why: Yield) -> Step<'p> {

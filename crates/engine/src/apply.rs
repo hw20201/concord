@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, ClockOffset, CoreOptions, DialEnv, EventSink, HostResolver, NodeDialer,
-    PacketSession, SockOpts,
+    Address, BoxStream, ClockOffset, CoreOptions, DialCx, DialEnv, EventSink, HostResolver,
+    Initiator, NodeDialer, PacketSession, SockOpts,
 };
 use concord_config::general::General;
 use concord_config::mitm::modules::{ModuleTexts, Unreadable};
@@ -18,10 +18,10 @@ use concord_config::tun::TunConfig;
 use concord_config::{Capabilities, ConfigError, LoadOptions, Profile, RawConfig};
 use concord_dns::{
     DnsError, DomainMatch, GeoIpLookup, RESPECT_RULES, Resolver, ResolverDeps, RuleEnv, RuleError,
-    UpstreamDialer, domain_matchers, ip_matchers,
+    UpstreamDialer, domain_matchers, ip_matchers, no_node_dns,
 };
 use concord_group::{
-    EnvFactory, GroupDeps, GroupError, Outbounds, ProxyFactory, RouteMoved, SelectionStore,
+    EnvFactory, GroupDeps, GroupError, Node, Outbounds, ProxyFactory, RouteMoved, SelectionStore,
     TestDefaults,
 };
 use concord_inbound::ListenSpec;
@@ -104,6 +104,19 @@ impl UpstreamDialer for TunnelUpstream {
         target: &Address,
     ) -> std::io::Result<Arc<dyn PacketSession>> {
         self.tunnel.associate_inner(target, via_proxy(via)).await
+    }
+
+    async fn exchange(&self, via: &str, query: &[u8]) -> std::io::Result<Vec<u8>> {
+        let runtime = self.tunnel.runtime().ok_or_else(|| no_node_dns(via))?;
+        let Some(Node::Leaf(leaf)) = runtime.outbounds.node(via) else {
+            return Err(no_node_dns(via));
+        };
+        let env = runtime.outbounds.env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        leaf.outbound()
+            .exchange_dns(&cx, query)
+            .await
+            .unwrap_or_else(|| Err(no_node_dns(via)))
     }
 }
 
@@ -336,6 +349,8 @@ pub(crate) struct Applied {
     pub dns_listen_mark: u32,
     pub store_fake_ip: bool,
     pub sniffing: bool,
+    pub fell_back: bool,
+    pub inbounds: Vec<concord_inbound::NamedListener>,
     pub stop: CancellationToken,
 }
 
@@ -393,6 +408,7 @@ pub(crate) struct Shared {
     pub android: bool,
     pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
     pub scripts: Arc<concord_common::scripts::ScriptSlot>,
+    pub carried: Arc<crate::inbounds::Carried>,
 }
 
 /// Why a config could not be applied. Only the text reaches the host, as the failure message.
@@ -613,6 +629,13 @@ pub(crate) async fn build(
         shared.scripts.clone(),
     ));
     let applied = Applied {
+        inbounds: crate::inbounds::build(
+            &profile.inbounds,
+            home,
+            &shared.carried,
+            &shared.clock,
+            &shared.proxy_tasks.tasks(),
+        ),
         tun_inet4: crate::tun::inet4_of(profile.dns.fake_ip_range),
         dns_listen: if profile.dns.enable {
             profile.dns.listen.clone()
@@ -622,6 +645,7 @@ pub(crate) async fn build(
         dns_listen_mark: profile.dns.listen_routing_mark,
         store_fake_ip: profile.store_fake_ip,
         sniffing: profile.sniffer.enable,
+        fell_back: false,
         tun: profile.tun,
         ntp: profile.ntp,
         general: profile.general,

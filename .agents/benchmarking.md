@@ -62,7 +62,7 @@ Four roles take part, and each one is measured:
 
 For each case, every core starts on its own port and stays up. Rounds run the cores in rotating order (AB, BA, ...), so
 drift over the run affects each core alike. Each workload has one warmup trial per core that is not counted, and each
-trial measures over a window that opens after `warmup`. `idle`, `startup` and `large` start a fresh core for every
+trial measures over a window that opens after `warmup`. `idle`, `quiet`, `startup` and `large` start a fresh core for every
 trial. With `--fresh-cores`, the other workloads also start every core afresh for each round, with a warmup trial per
 process, so an interval covers process starts rather than only connections. Concord is stopped by closing its control connection, as a host does when it quits; mihomo by SIGTERM, and on
 Windows by terminating it, so `stop_ms` only compares on Unix.
@@ -142,6 +142,11 @@ server. Use them with `--link wan`, `--link lossy` or an explicit link; the ordi
 Hysteria v1 needs `--sing-box <binary>` built with QUIC support, because mihomo has no v1 listener. Its server CPU
 is measured separately from the mihomo servers. ShadowQUIC uses a local TLS listener on the same mihomo server
 for its JLS upstream. Include `tcp-multi` for fairness and `udp-stream` for end-to-end loss.
+
+`naive` and `naive-quic` are served by sing-box's naive inbound, so they need `--sing-box` too; UDP goes over
+UDP-over-TCP. Their reference is a sing-box client arm (`NAME=singbox:PATH`, a release built with
+`with_naive_outbound`), not mihomo, which has no naive outbound. sing-box's client cannot skip certificate
+verification, so it trusts the bench server's certificate; Concord skips verification as it does for the other cases.
 
 A second Linux machine on the same host may take the link-bound runs while the main VM measures: a plan whose
 `--link` sets a rate (`lossy`, `wan`, or `rate=` of at most 300 Mbit/s) and that runs only `tcp-down`, `tcp-up`,
@@ -238,12 +243,12 @@ pass decides and the cell needs a real machine.
 that is read on the payload rate. Through SOCKS no arm reached it (406 to 818 Mbit/s, the arms up to 13% apart), and
 over TUN `direct` did with the arms 1.6% apart, so `udp-stream` is judged at full speed everywhere for now.
 
-`--link` needs Linux. Elsewhere `--origin-rate 1000` holds both arms of a download to one rate, and nothing does for an
-upload or UDP. Concord's arm is tight there in 10 s windows (3% to 11% over six rounds);
-mihomo's had one round a third below the rest in two of three cases, so read it with 6 rounds or more. It is another
-regime: the origin under-supplies the server, which then writes small bursts, where a netem cap leaves the server
-backlogged. The levels do not transfer (`ss-aes128` download, Concord: 2.79 CPU-s/GB for the core and 3.18 for the
-server under the origin's cap, 1.63 and 0.48 under netem's), so never compare a figure across the two.
+`--link` needs Linux. Elsewhere `--origin-rate 1000` holds both arms of a download to one rate, `--client-rate 1000`
+those of an upload, and nothing does for UDP. Concord's download arm is tight in 10 s windows (3% to 11% over six
+rounds); mihomo's had one round a third below the rest in two of three cases, so read it with 6 rounds or more. It is
+another regime: the origin under-supplies the server, which then writes small bursts, where a netem cap leaves the
+server backlogged. The levels do not transfer (`ss-aes128` download, Concord: 2.79 CPU-s/GB for the core and 3.18 for
+the server under the origin's cap, 1.63 and 0.48 under netem's), so never compare a figure across the two.
 
 ## Fixed Go references
 
@@ -275,17 +280,40 @@ and a drift of at most 1.61%. The same case on the second machine is a separate 
 | `tcp-rr` | 64-byte transactions/s, p50/p90/p99/p99.9 latency, CPU-µs per transaction |
 | `tcp-crr` | connect, exchange one byte, close: connections/s, p50/p99 setup latency, errors, CPU-µs per connection |
 | `udp-stream` | windowed UDP echo through SOCKS5 UDP ASSOCIATE: Mbit/s, loss, RTT percentiles, CPU-s/GB |
+| `udp-multi` | `udp-stream` over the tier's parallel flows (as `tcp-multi`), each its own socket and so its own session: aggregate Mbit/s, loss, CPU-s/GB, Jain fairness, slowest flow |
 | `udp-rr` | one UDP ping in flight: RTT and loss |
+| `udp-crr` | a fresh UDP socket per session, one 64-byte echo, close, as a port scan opens sessions: sessions/s (`cps`), p50/p99 latency, lost sessions (`error_pct`, 250 ms), CPU-µs per session; `--crr-conns` beyond the core's UDP flow table (`MAX_FLOWS` in `crates/tunnel/src/udp/mod.rs`) runs its eviction |
 | `idle` | KiB per held connection, KiB still held after they close, fds per connection, time to open them all |
+| `quiet` | one proven connection held for `--duration` with no traffic: the core's context switches per minute (each is a thread waking from a wait) and, with `--count-syscalls`, its `epoll_pwait`, `epoll_pwait2` and `futex` calls per minute; on the plain cases |
 | `startup` | spawn to first proxied byte, idle memory, threads, fds, CPU spent starting, time to exit after SIGTERM |
 | `large` | a generated profile (quick tier 5k proxies and 50k rules, full tier 20k and 200k): time to ready, peak and settled memory |
 | `mitm-rr`, `mitm-h2-rr` | `mitm` cases: a 64-byte POST and its answer over one HTTPS connection, HTTP/1.1 or HTTP/2, with `tcp-rr`'s metrics and `decrypted` (1 when the core answered the handshake with its own certificate) |
 | `mitm-crr` | `mitm` cases: TLS connect, one HTTP/1.1 exchange, close, with `tcp-crr`'s metrics |
 | `http-rr` | `mitm` cases: `mitm-rr` over plain HTTP/1.1 |
+| `page-load` | pages of `--page-conns` (default 16) HTTPS connections opened at once, one GET of 10 to 200 KiB each, 250 ms apart: page p50/p95 to the last byte, response-head p50/p95, the same pages fetched without the core before each trial (`bare_page_*`), CPU-µs per page; on every case, in no tier |
 
-Upload rates come from the origin's receive counter, which it reports every 100 ms, not from the client's send
-calls, so socket buffers cannot inflate them. `interval_cv` and `interval_p10_gbps` show how steady the 100 ms rates
-were.
+Upload rates come from the origin's receive counter, which it stamps with its own monotonic clock and reports
+every 100 ms as `(elapsed_ns, total_bytes)`, not from the client's send calls, so socket buffers cannot inflate
+them. `interval_cv` and `interval_p10_gbps` are computed from those origin-side 100 ms intervals rather than
+client-side timer ticks, so reverse-path report delay or frame coalescing does not read as an upload stall; a
+record whose `env.bench_rev` predates the commit that introduced `origin::REPORT_BYTES` (when the origin sent bare
+8-byte totals sampled on the client's timer) is not directly comparable on `tcp-up`'s `interval_cv` and
+`interval_p10_gbps` columns, while headline `gbps` keeps the same definition.
+
+Bulk TCP trials (`tcp-down`, `tcp-up`, `tcp-multi`) wait for every flow's first payload byte (on uploads, the
+origin's first non-zero progress confirmation) up to `--first-byte-timeout` (default 30 s, chosen above the
+longest observed lossy H2 queue-drain stall of about 12 s; `0` disables waiting) before opening `warmup`. The
+slowest flow's connect-to-first-byte latency is always recorded as `first_byte_ms` (omitted when `--first-byte-timeout
+0` leaves a flow without bytes) so startup or queue-drain stalls stay visible rather than being hidden by waiting;
+on uploads, rebuild any remote `concord-bench origin` from the same commit so it emits an immediate first-byte
+report instead of waiting up to 100 ms for the periodic tick. Records predating this wait (whose `results.json`
+lacks `plan.first_byte_timeout`) are not directly comparable on `gbps`, interval metrics or error rate on links
+where the first byte arrives noticeably after connect; pass `--first-byte-timeout 0` to reproduce the older
+behavior. A first-byte timeout error reports `connect_ms`, ready flow count and `bytes`; an empty-window
+(`no bytes moved`) error reports `connect_ms`, `first_byte_ms`, `warmup_ms`, `warmup_bytes` and `window_ms`. When
+probing a broken core or case that accepts connections without moving payload bytes, each trial (including the
+warmup trial) waits up to `--first-byte-timeout`; lower the flag or pass `0` to keep full runs short. Background
+loads under `--background` run with `first_byte_timeout = 0` so a stalled background load still fails the trial.
 
 The `mitm-*` cases are tiers of Concord's MITM, all DIRECT, for Concord cores only (mihomo has no MITM): `mitm-off`
 (no section), `mitm-pass` (on, the origin not listed), `mitm` (the origin decrypted, no rule acting on requests),
@@ -304,8 +332,9 @@ windows. `full` covers every case and workload, 5 rounds of 5 s windows. The lis
 the same tier always measures the same thing.
 `--crr-conns N` replaces the tier's `tcp-crr` connection count (1500 quick, 3000 full) for a run that needs a long
 connection series. `--origin-rate M` caps each download flow the origin serves at M Mbit/s, so cores are compared at one
-rate (the server's CPU per GB at the slower core's rate, say); the origin paces in bursts of about a millisecond, and
-uploads are not capped. `--background W` runs workload `W` through the same core for the whole of every trial of the
+rate (the server's CPU per GB at the slower core's rate, say); the origin paces in bursts of about a millisecond.
+`--client-rate M` paces each upload flow the client sends the same way; without it the client writes as fast as the
+core takes the data. `--background W` runs workload `W` through the same core for the whole of every trial of the
 others, to read one flow's latency while another loads the core (`--workloads tcp-rr --background udp-stream`); its
 figures are kept with a `bg_` prefix, and the core's CPU figures then cover both loads.
 
@@ -350,13 +379,16 @@ Two counters on Linux serve the mechanism-count and targeted-signal layers of `p
 `--count-syscalls` (Linux, as root) adds system call counts for the core and the server, read per thread from the
 `syscalls:sys_enter_*` and `raw_syscalls:sys_enter` tracepoints with `perf_event_open` in counting mode, so the
 binaries are unchanged: `syscalls_per_mb` (all calls), `sys_<name>_per_mb` for the read, write, recv, send, splice,
-`epoll_pwait` and `futex` families, `recv_calls_per_mb` and `send_calls_per_mb`, `socket_bytes_per_recv_call` and
+`epoll_pwait`, `epoll_pwait2` and `futex` families (on Linux 5.11+, Concord's timed waits count under
+`sys_epoll_pwait2_*` while untimed waits and Go's poller count under `sys_epoll_pwait_*`, so sum the two when comparing
+total epoll waits across cores), `recv_calls_per_mb` and `send_calls_per_mb`, `socket_bytes_per_recv_call` and
 `socket_bytes_per_send_call` (the core's TCP bytes from the socket counters divided by those calls; left out when
 the core called `splice`, since those bytes pass through neither), and the same with a `server_` prefix. `tcp-rr`
 and `tcp-crr` report the call counts per transaction and per connection instead (`syscalls_per_conn`,
-`sys_<name>_per_conn`, `recv_calls_per_conn`, and `_per_tx` likewise). Threads started after a window opens are not
-counted. While any syscall tracepoint is on, every system call on the machine takes the kernel's slow entry path, so
-CPU and rates from such a run are not comparable with a run without it; use it for the counts only.
+`sys_<name>_per_conn`, `recv_calls_per_conn`, and `_per_tx` likewise), and `quiet` reports `_per_min`. Threads started
+after a window opens are not counted. While any syscall tracepoint is on, every system call on the machine takes the
+kernel's slow entry path, so CPU and rates from such a run are not comparable with a run without it; use it for the
+counts only.
 
 `--net-counters` (Linux) is a diagnostic for the bulk TCP workloads that reads kernel state at the two edges of each
 window and never inside it, at the instants the socket counters above are already read:
@@ -523,6 +555,8 @@ concord-bench origin --bind 172.20.10.2 --base-port 47000
   --load-uid pkg:com.google.android.inputmethod.latin
 ```
 
+Build the remote `concord-bench origin` from the same commit as the harness: upload progress reports carry a format header (`origin::SINK_MAGIC`) and a mismatched remote origin is rejected.
+
 Four things have to line up, and the run checks the first before it starts:
 
 - Android routes into a VPN by the socket's uid, and never the shell's or root's. `--load-uid` creates the load's
@@ -568,6 +602,16 @@ Its interop test is `gost_relay::gost_relay_round_trips_with_upstream_gost`; it 
 forward mode, TLS, smux, TCP and destination-bound UDP against upstream gost v3.
 CI's interop job runs both tests against gost v2.12.0 and v3.3.3, the releases they were written against
 (`.github/actions/gost`).
+
+## OpenVPN peers
+
+The `openvpn` (UDP) and `openvpn-tcp` cases run a real OpenVPN 2.6 server (`--openvpn` or `CONCORD_OPENVPN`, the `openvpn`
+binary) with tls-crypt, certificate authentication and AES-256-GCM, in the server's CPU and network placement; its
+CPU counts as the server's. The PKI and tls-crypt key are generated per run under `server/certs/`. The tunnel ends in
+the far namespace, so the load reaches the origin's own address through it: both cases need `--link` and root, and
+refuse loopback. The server is single-threaded, so when `server_cores` reaches one CPU for both arms, throughput is
+the server's limit and the comparison rests on core CPU and memory. Both cases are excluded from both tiers; select
+them with `--only openvpn,openvpn-tcp`.
 
 ## Group faults
 

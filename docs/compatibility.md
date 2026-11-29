@@ -10,7 +10,7 @@ deliberate differences, what is left out, and what is supported only in part.
 | The profile is rejected, and the built-in empty config runs instead, routing everything direct | The profile is wrong: an unknown or malformed rule, an illegal field, a reference to something that does not exist |
 | The node is set aside with a warning | The node uses something Concord does not support, or its options cannot be built into a working node (a certificate that cannot be read, a malformed fingerprint pin, REALITY over `ws`). A group left empty by this, or whose selected node was set aside, refuses connections instead of falling back to another member; `empty-fallback` applies when given |
 | The key is ignored with a warning | It does not change where traffic goes |
-| The key is accepted with no effect and no warning | It changes nothing mihomo's results depend on either, or the host owns it: `geodata-loader` (how much of a `.dat` file mihomo keeps in memory while reading it) and `profile.store-selected` (see Not Supported) |
+| The key is accepted with no effect and no warning | It only picks how mihomo does something that Concord does its own way, such as `geodata-mode`, `geox-url.geoip`, `geodata-loader`, `geosite-matcher`, `etag-support`, `tun.stack` and the TUN's `gso-max-size`, `recvmsgx`, `sendmsgx` and `processors-per-channel`, or the host owns it, such as `profile.store-selected` (see Not Supported) |
 
 A key that a node's type does not have in mihomo, such as `reality-opts` on `hysteria2` or `alpn` on `socks5`, is
 ignored with a warning, as is a `smux` that is not a map. A number mihomo keeps without checking its range, such as
@@ -32,12 +32,27 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | Behaviour | mihomo | Concord |
 |---|---|---|
 | A node of an unsupported type, or one whose options cannot be built | The whole profile fails, or, for options checked when connecting, the node's connections fail | The node is set aside with a warning |
-| `listeners`, `tunnels`, `external-controller-tls`, `-unix`, `-pipe`, `external-ui` and `external-doh-server` | Opened | Never opened; the host opens listeners through the API |
+| `listeners`, `tunnels`, `ss-config`, `vmess-config` and `tuic-server` | Opened when the profile loads | Opened when the host starts the listeners, as with the ports, and closed when it stops them; `concord run` starts them at once. See Partial Support for what they serve |
+| `external-controller-tls`, `-unix`, `-pipe`, `external-ui` and `external-doh-server` | Opened | Never opened; the host opens listeners through the API |
 | `external-controller`, `secret` and `external-controller-cors` | Read from the profile | Read from the profile when Concord runs on its own (`concord run`). An app that embeds Concord sets them itself, and the profile's values are ignored with a warning |
 | Dashboard changes in an app that embeds Concord | mihomo's embedded builds refuse `PUT`/`PATCH /configs` and the geo update | Allowed, except `PUT /configs` and `tun` in `PATCH /configs`, which belong to the app; the app is told of every change so it stays in step |
 | Dial retries | Up to 10 per connection within 5 s | None: one dial per connection, as sing-box does; a failed dial fails the connection. A smart group is the exception: after a node-level failure it redials up to two more of its members within the same 5 s, unless a selection holds it on one member |
 | UDP routing | The first packet from a source decides the route for all its destinations | Each destination is routed by the rules; flows that reach one outbound share its session, so the external mapping stays endpoint-independent. Single-destination protocols such as plain VMess are the exception |
-| `GEOIP` | Reads the mmdb or `GeoIP.dat` | Reads the mmdb only; `geodata-mode: true` and `geox-url.geoip` are ignored with a warning, and a code that only a custom `GeoIP.dat` held does not match. `GEOIP,!cn` negates against the mmdb |
+| Streams a client holds open on a `tuic` or `hysteria2` listener | No limit | 1024 in each direction at once; only streams open at the same time count, so a client that closes its streams opens any number over time |
+| The certificate a `tuic` or `hysteria2` listener with neither `certificate` nor `private-key` signs for itself | A new one each time the listener is built, so a reload changes it | Kept across reloads under the listener's name, so a client that pinned it still connects |
+| A name under a `hysteria2` `masquerade` directory that passes through a symlink, or a directory outside the home directory | Served: Go's `http.Dir` follows symlinks and opens any directory | 404 for the name, as a provider path through a symlink is refused; a directory outside the home directory skips the listener |
+| A name like `CON.txt` under a `hysteria2` `masquerade` directory on Windows | Served on Windows 11, where it names a file, and refused before it | 404 on every Windows, as a name without the extension is in both |
+| A `hysteria2` `masquerade` directory asked for several byte ranges at once | A 206 `multipart/byteranges` answer | The whole file with 200, as when the ranges overlap the file; a single range is still answered with 206 |
+| The `Content-Type` of a file under a `hysteria2` `masquerade` directory | From the extension, by Go's built-in table and the system's `mime.types`, else sniffed by `http.DetectContentType` | From the extension by Go 1.27.3's built-in table only, else sniffed for HTML, XML, PDF, PNG, JPEG, GIF, WebP, gzip and zip, then plain text or `application/octet-stream` |
+| A client of a v2 or v3 `shadow-tls` listener that sends no ClientHello | Waited for | Closed 15 s after it connected, the bound every listener puts on a handshake. Once the hello is in, a client stays with the handshake server as long as it likes, as in mihomo |
+| A `shadow-tls` handshake that comes back to the same server | Relayed on, one hop after another, since the handshake flow has no source for the loopback check | Refused at the second hop: the handshake flow carries the client's address, so `SRC-IP` rules match it too |
+| UDP carried over a TCP server connection (`vmess`, `vless`, `trojan`, `anytls`, and `shadowsocks` over UoT or mux) routed `DIRECT` | Checked against the `DIRECT` UDP loopback port table by the client's TCP source port, so a local client whose TCP port equals an active `DIRECT` UDP port is rejected | Checked against the TCP loopback table instead; only true TCP loops are rejected |
+| A server name that is an IP literal under `wildcard-sni` | Dialed on port 443 | The default `handshake`, as for a name the wildcard does not take; RFC 6066 §3 keeps literals out of server names |
+| A `hysteria2` `masquerade` reverse proxy's connections | Kept idle and reused, up to 100 for 90 s | A new connection for each request |
+| Requests on a `hysteria2` connection that has not authenticated | Answered at the same time | Answered one at a time, so a client that has not authenticated holds one header block and one masquerade request at most |
+| A `CONNECT` to a `hysteria2` `masquerade` reverse proxy | Forwarded upstream as `CONNECT /`, and the upstream's answer relayed | 502 without dialling: a request that has not authenticated opens nothing upstream, and a browser sends no `CONNECT` to the site |
+| A `hysteria2` `masquerade` reverse proxy's protocol to the upstream | HTTP/2 where an `https://` upstream offers it (`ForceAttemptHTTP2`), else HTTP/1.1 | HTTP/1.1 only: a prober does not see the upstream's protocol, and an upstream that speaks only HTTP/2 answers 502 |
+| `GEOIP` | Reads the mmdb or `GeoIP.dat` | Reads the mmdb only; `geodata-mode` and `geox-url.geoip` are ignored, and a code that only a custom `GeoIP.dat` held does not match. `GEOIP,!cn` negates against the mmdb |
 | `IP-ASN` and `SRC-IP-ASN` without `ASN.mmdb` | The apply downloads the file and fails if the download does | The apply goes ahead; the rules match nothing until the file, fetched in the background and retried, loads, and a `NOT` around one does not turn that into a match |
 | `dns.fake-ip-filter` left out | `dns.msftnsci.com`, `www.msftnsci.com` and `www.msftconnecttest.com`; the first two misspell the domain of Windows' connectivity check, so they never match it | `dns.msftncsi.com`, `www.msftncsi.com` and `www.msftconnecttest.com`, so the check gets a real address |
 | `dns.fallback-filter` left out | `geoip: true`, `geoip-code: CN` | `geoip: false` and no code, so no region is singled out; `geoip: true` without a `geoip-code` skips the GeoIP filter with a warning |
@@ -47,6 +62,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | A provider `path` outside the home directory, or one that passes through a symlink | Read when `SAFE_PATHS` lists the directory; a symlink is followed | Refused: the apply fails, naming the provider and the path |
 | A `hosts` entry that maps a name to itself, such as `a.example: a.example` | Loaded; an address lookup of the name never returns, nor does loading a later entry that points at the name | Loaded; the entry is skipped with a warning and the name is resolved by DNS. A cycle through two or more entries is refused, as in mihomo |
 | A regular expression with .NET-only syntax, such as `\p{IsCJKUnifiedIdeographs}`, in a group `filter`, `DOMAIN-REGEX`, `PROCESS-NAME-REGEX` or `override.proxy-name` | Accepted | Refused when loading |
+| An OpenVPN node without `ping` or `ping-restart` whose server pushes them | The pushed values are ignored, so a tunnel left idle past the server's timeout is not noticed and the next dial waits for its timeout | The pushed values apply where the node sets none, as in OpenVPN 2.6 |
 | A number too wide for its field in a rule or group, such as `DST-PORT,70000`, `DSCP,300` or `tolerance: -1` | Cut to the field's width without a warning | Refused when loading |
 | The replacement text of `override.proxy-name` | .NET rules: `$1x` is group 1 followed by `x` | Rust `regex` rules: `$1x` names a group called `1x`, so write `${1}x` |
 | The TUN keys that choose what is captured: `route-address-set`, `route-exclude-address-set`, `include-uid-range`, `exclude-uid-range`, `exclude-src-port-range`, `exclude-dst-port-range`, `include-android-user`, `include-package`, `exclude-package`, `include-mac-address` and `exclude-mac-address` | Applied | Ignored with a warning that the TUN captures other traffic than the profile says; an app that embeds Concord picks the apps itself |
@@ -139,16 +155,17 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 - `/version` reports Concord's version with `meta: true`. Dashboards compare it with mihomo's releases, so they may
   offer a core update; the update itself answers 501.
 - `/rules` has no hit counters (`extra`), and `size` is always -1.
-- The `tun` object of `GET /configs` carries `enable`, `device`, `stack`, `dns-hijack`, `auto-route`,
-  `auto-detect-interface` and `mtu`; settings Concord does not have keep mihomo's zero values, and mihomo's defaults
-  for the TUN addresses, `recvmsgx` and `processors-per-channel` are not reported.
+- The `tun` object of `GET /configs` carries `enable`, `device`, `dns-hijack`, `auto-route`,
+  `auto-detect-interface` and `mtu`, and no `stack`, since Concord has one TUN stack (see TUN below); a
+  `PATCH /configs` ignores any `tun.stack`. Settings Concord does not have keep mihomo's
+  zero values, and mihomo's defaults for the TUN addresses are not reported.
 - An empty list is `[]` where mihomo writes `null` (`authentication`, `skip-auth-prefixes`, `lan-disallowed-ips`,
   `dns-hijack`, and `connections` with none open).
 
 ## Not Supported
 
-- Outbound types, networks, TLS options and Shadowsocks plugins outside Concord's scope (among them tailscale,
-  easytier, zerotier, openvpn, sudoku, kcp, restls and kcptun): the node is set aside with a warning,
+- Outbound types, networks, TLS options and Shadowsocks plugins outside Concord's scope (among them easytier,
+  zerotier, sudoku, kcp, restls and kcptun): the node is set aside with a warning,
   also when the TLS option is given in xhttp `download-settings`. The full lists are the `T2_*` constants in
   `crates/config/src/proxy/parse.rs`.
 - A provider's `override.override-expr`: the provider gets no proxies and a warning, because its nodes must not run
@@ -181,6 +198,38 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 
 ## Partial Support
 
+- **Inbound servers** (`listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server`): the `http`, `socks`,
+  `mixed`, `redir`, `tproxy`, `tunnel`, `shadowsocks`, `vmess`, `vless`, `trojan`, `tuic`, `hysteria2` and `anytls` types are served, with `users`, `rule`, `proxy`,
+  `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ws-path` and `grpc-service-name`.
+  `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
+  that asks for something not served (`reality-config`, `res-tls`, `jls`, `tlsmirror-config`,
+  `mkcp-config`, `mekya-config`, `kcp-tun`, `ech-key`, `xhttp-config`, VLESS `decryption`, Trojan `ss-option`,
+  Shadowsocks `simple-obfs`, TLS on `http`, `socks` or `mixed`), stays closed with a `listener_skipped` warning while
+  the rest of the profile loads. `shadow-tls` in front of `shadowsocks`, `vmess`, `vless`, `trojan` and `anytls`
+  is served in v1, v2 and v3 as in mihomo, with `handshake-for-server-name`, `strict-mode` and `wildcard-sni` (`all` lets anyone have the server relay them to port 443 of any host, as in mihomo, so `authed` is the one to use); on
+  `shadowsocks` the v3 user names the flow unless the listener's own `users` name it, and the listener's UDP has no
+  ShadowTLS in front. Over v2, session tickets a TLS 1.3 handshake server sends that reach the client after its
+  handshake are taken by the client as data, by mihomo's client as by Concord's: v2 has nothing to tell them apart
+  by, so a v2 listener is best given a handshake server that speaks TLS 1.2 or sends no tickets. sing-mux (smux, yamux and h2mux, with `mux-option` padding and Brutal) and Mux.Cool,
+  its TCP sessions and XUDP alike, are served as in mihomo. A sing-mux stream whose destination cannot be reached
+  closes without the error status mihomo writes first. Brutal is set only on Linux and Android, where the tcp-brutal
+  module must be loaded, and only for a session on the accepted TCP connection itself: elsewhere a listener that
+  enables it is skipped, and a session inside TLS, a carrier, QUIC or another mux has its exchange refused, as in
+  mihomo; one past `shadow-tls` runs it, as in mihomo. A VLESS user with the `xtls-rprx-vision` flow is served over the listener's own TLS when nothing is carried
+  over it: as in mihomo, a request without a flow is still taken from that user, a Vision request needs TLS 1.3 and
+  TCP or Mux.Cool, and past an inner TLS 1.3 handshake both directions go to the socket, unless the inner suite is
+  `TLS_AES_128_CCM_8_SHA256`. An `anytls` listener takes `users` and `padding-scheme` and needs TLS or
+  `allow-insecure`; a password it does not know closes the connection, as in mihomo. VMess takes AEAD requests only,
+  so a client with `alterId`
+  above 0 cannot connect; mihomo also takes the legacy header. A Trojan request with an unknown key is closed, with no
+  fallback, and one with the trojan-go mux command (`0x7f`) is closed too. A Shadowsocks server takes the ciphers its
+  node does: `aes-192-gcm`, which mihomo's server also takes, is not served. A `hysteria2` listener serves
+  Salamander but not Gecko obfuscation nor `realm-opts`, which skip it. A request other than a client's authentication
+  gets the `masquerade`, as in mihomo: a 404 without one, the files under the directory of a `file://` URL inside the
+  home directory, or a reverse proxy to an `http://` or `https://` URL, dialled through the rules as mihomo's inner
+  connections are; another scheme skips the listener. A certificate, key or client CA is the PEM text itself or a file
+  inside the home directory. A listener that cannot bind is logged and retried on the next reload; unlike the ports,
+  it is not reported to the host.
 - **MASQUE:** Cloudflare WARP CONNECT-IP over H3 and H2 capsules, and TCP-only `h3-l4proxy`, with
   ECDSA client authentication and endpoint SPKI pinning. H3 IP advertises the 10 MiB header limit and both
   standard and legacy datagram settings; L4 advertises only the header limit. Grease and disabled extension
@@ -190,10 +239,40 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   a live WARP enrollment is not part of those tests. `remote-dns-resolve` currently accepts literal UDP/TCP
   nameservers (L4 requires `tcp://`); encrypted or hostname nameservers are rejected when building the node.
   The native IP stack implements Cubic, Reno and BBR (BBR v1 with pacing, as in the TUN); `bbr3` selects Cubic
-  with a warning, and stack mode names use the same native stack. The IP stack keeps the configured MTU; each H3 packet is checked against the current
+  with a warning. `ip-stack.mode`, which picks one of mihomo's Go stacks, is ignored without a warning, whatever
+  its value, as is WireGuard's `workers`, the goroutine count of wireguard-go; WireGuard runs on the same native
+  stack. The IP stack keeps the configured MTU; each H3 packet is checked against the current
   QUIC datagram capacity and oversized packets are dropped without retiring the tunnel or returning PMTU ICMP.
   H2 drops received capsules larger than the configured MTU. The `masque-l4` benchmark uses a local H3
   CONNECT peer and covers TCP.
+- **OpenVPN:** a client for OpenVPN 2.6 servers over UDP or TCP: key method 2 over TLS 1.2 or 1.3, `tls-auth`,
+  `tls-crypt` or `tls-crypt-v2`, a client certificate and/or `username` and `password` (a pushed `auth-token`
+  replaces the password), AEAD (`AES-128/192/256-GCM`, `CHACHA20-POLY1305`) and CBC (`AES-128/192/256-CBC` with
+  `auth`) data channels, cipher negotiation over `data-ciphers`, rekeys the server starts, `ping`, `ping-restart` and
+  `comp-lzo`, which takes LZO-compressed packets in and sends packets uncompressed. As in mihomo, the server
+  certificate is checked against `ca` alone, with no host name and no SNI; the client starts no rekey of its own;
+  pushed routes, `redirect-gateway` and DNS servers are not applied, since the rules decide what the tunnel
+  carries and `dns` with `remote-dns-resolve` resolves through it; `ca`, `cert`, `key` and the static keys are
+  inline PEM. The tunnel runs on the native IP stack with an MTU of 1500 unless `mtu` says otherwise, kept within
+  1280–65495 as for WireGuard, and `ip-stack.mode` is ignored as it is there.
+- **Tailscale:** the node is tsnet from the same metacubex/tailscale module mihomo uses, built as a separate library
+  (`libconcord_tsnet.so`, `libconcord_tsnet.dylib` or `concord_tsnet.dll`) that Concord loads on the first dial of a
+  tailscale node, so a profile without one never loads it; without the library such a dial fails and says where the
+  library belongs. Its connections run on Concord's own IP stack, as WireGuard's do, which answers a peer's ping of
+  the node. `ts://<node>` and `tailscale://<node>` DNS servers ask the node's resolver: MagicDNS, then the tailnet's
+  DNS settings; a percent-encoded host that decodes to invalid UTF-8 is rejected when loading, where mihomo loads it
+  and fails on query because no YAML node name can match. A node with no `auth-key` and no saved login fails its dials
+  at once with the login URL, logs it at warning level and sends a `nodeLogin` event, where mihomo logs it at info
+  level and its dials fail without it; in an app, the URL shows as the failed connection's reason. When the device's network changes or the TUN comes up,
+  the node keeps its login and address, as in mihomo, and opens its UDP sockets again on the network now in use; its
+  control and DERP connections carry on until they fail. A node without `hostname` presents its own name, where
+  mihomo presents the program's name, which in an app is the app process and tells the tailnet nothing. Several nodes
+  need their own `state-dir` each, as in mihomo. A `dialer-proxy` carries all of the node's own traffic — control,
+  DERP and WireGuard's UDP, rebuilding a dropped UDP association with backoff — including through outbounds such as
+  SOCKS5, Shadowsocks, Trojan, VMess, VLESS, Hysteria2 and TUIC, where mihomo fails to open a UDP listener. A UDP
+  packet over 4096 bytes on that path is dropped. A build that pins the
+  library's SHA-256 refuses any other library, so a library swapped in beside a core started with privileges does
+  not run in it.
 - **mieru:** both transports work against mihomo's mieru listener; the UDP transport with a `dialer-proxy` is
   rejected when the node is built, and padding statistics are approximated.
 - **Hysteria2 `realm-opts`:** works against mihomo's `hysteria2-realm` listener, including through two NATs; it speaks
@@ -221,17 +300,18 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   the device supports it, whatever `tun.gso` says (mihomo uses it only with `gso: true`); `gso: false` gets a warning
   that offload stays on. Other platforms have no offload in either core. `tun.congestion-controller` takes `cubic`
   (the default), `reno` and `bbr`; `bbr` is BBR v1 with pacing, ported from sing-tun's Go stack as that ports Linux
-  `tcp_bbr.c`. `bbr3` runs as CUBIC with a warning. On Windows
+  `tcp_bbr.c`. `bbr3` runs as CUBIC with a warning. `tun.stack` is ignored without a warning, whatever its
+  value: Concord has one TUN stack, its own userspace stack. On Windows
   the interface's forwarding, router-discovery, DAD and DNS-registration options are not set. `tun.dns-mode` is not
   read: with `auto-route` the TUN becomes the system resolver on every desktop platform, macOS included, where mihomo
   leaves it off unless `dns-mode` asks; the macOS entry lives in the dynamic store and goes away with the process.
   The keys that narrow what the TUN captures by package, Android user, uid range, port range, MAC address or route
   set are ignored, so the TUN captures other traffic than they say; the warning says so. An app that embeds Concord
   picks the apps that go through its TUN itself.
-- **DNS:** a `dhcp://<interface>` upstream runs as `system://` with a warning. A `ts://`, `tailscale://`, `et://` or
-  `easytier://` server is skipped with a warning, as its tailscale or easytier node is set aside; a list, such as one
-  `nameserver-policy` entry, left with no other server answers REFUSED, so those names do not go to another resolver.
-- **Accepted without effect:** `skip-auth-prefixes` and `inbound-tfo` (a non-empty value gets a warning).
+- **DNS:** a `dhcp://<interface>` upstream runs as `system://` with a warning. An `et://` or `easytier://` server is
+  skipped with a warning, as its easytier node is set aside; a list, such as one `nameserver-policy` entry, left with
+  no other server answers REFUSED, so those names do not go to another resolver.
+- **Accepted without effect:** `inbound-tfo` (a non-empty value gets a warning).
 - **Deprecated fingerprint names:** `chrome_psk`, the other `chrome_*` variants and `randomized` are read as `chrome`
   and `random` with a warning.
 - **TProxy UDP** does not carry DSCP.
@@ -360,3 +440,30 @@ Shadowsocks supports `gost-plugin` in WebSocket mode, including TLS and its defa
 Gost relay supports TCP, destination-bound UDP, forward mode, TLS and per-connection smux v1.
 As with mihomo, its relay server needs `nodelay: true` so CONNECT is answered before application data,
 and `mux.version: 1` when multiplexing is enabled.
+
+## Outbounds mihomo Does Not Have
+
+### NaiveProxy (`type: naive`)
+
+The options are sing-box's `naive` outbound under kebab-case keys: `username`, `password`, `quic`,
+`insecure-concurrency`, `headers` (sing-box `extra_headers`), `udp-over-tcp` and `udp-over-tcp-version`,
+`stream-receive-window`, `quic-session-receive-window`, `quic-congestion-control` (`bbr`, `cubic` or `reno`), `sni`,
+`skip-cert-verify`, `fingerprint` and `ech-opts`. Share links are DuckSoft's `naive+https://` and `naive+quic://`.
+The wire follows naiveproxy, the protocol's owner; where sing-box's client, cronet-go, differs, Concord does what
+naiveproxy does:
+
+| Behaviour | sing-box (cronet-go) | Concord |
+|---|---|---|
+| Padding | Always Variant1; the request carries `Padding` of 30 to 61 characters and no `padding-type-request` | Negotiated as naiveproxy does: `padding` of 16 to 32 characters and `padding-type-request: 1, 0`, then the server's `padding-type-reply` (or, without one, its `padding` header) decides, so a server without padding gets plain bytes |
+| The first connection to a node | Writes before the server answers | Waits for the answer, one round trip, while the node's padding is unknown; afterwards writes go out with the request, as cronet-go's do |
+| Padding of the first eight writes | 0 to 255 bytes | naiveproxy's shape: a write under 100 bytes pads to at least 255 - its length, and a frame of 201 to 1023 bytes goes out in pieces of 100 to 200 bytes |
+| `stream-receive-window` left out on iOS | 4 MiB | 128 MiB, as on every other platform |
+| A server that offers only HTTP/1.1 | Chromium falls back to it | The dial fails; every naive server offers h2 |
+| `tls.certificate` (a custom root) | Accepted | Not supported; pin the server with `fingerprint` or use `skip-cert-verify` |
+| `skip-cert-verify` | Refused | Accepted |
+| The QUIC handshake | Chromium's BoringSSL QUIC hello | quinn and rustls, as for Concord's other QUIC outbounds |
+
+UDP needs `udp-over-tcp`, as in sing-box; without it the node does not offer UDP. naiveproxy's preamble (a few
+requests on a new connection before the tunnels) and its tunnel rotation are not done; cronet-go does neither. When
+the network changes, the node drops its HTTP/2 connections without a GOAWAY frame, where Chromium sends one first;
+HTTP/3 connections are closed with a CONNECTION_CLOSE.

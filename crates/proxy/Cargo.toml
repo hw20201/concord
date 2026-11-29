@@ -8,6 +8,9 @@ publish.workspace = true
 description = "Outbound proxy protocols for Concord"
 repository.workspace = true
 
+[features]
+server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:percent-encoding"]
+
 [lib]
 doctest = false
 
@@ -21,7 +24,8 @@ concord-transport = { workspace = true }
 concord-quic = { workspace = true }
 concord-netstack = { workspace = true }
 nowhere = { workspace = true }
-tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
+concord-tsnet = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
@@ -35,12 +39,17 @@ h3-quinn = { workspace = true }
 rustls = { workspace = true }
 http = { workspace = true }
 h2 = { workspace = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 rcgen = { workspace = true }
 x509-parser = { workspace = true }
 time = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
-sha3 = { workspace = true }
+shake = { workspace = true }
 md-5 = { workspace = true }
 hmac = { workspace = true }
 blake2 = { workspace = true }
@@ -61,6 +70,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 indexmap = { workspace = true }
 gotatun = { workspace = true }
+lzokay-native = { workspace = true }
 ipnetwork = { workspace = true }
 argon2 = { workspace = true }
 russh = { workspace = true }
@@ -70,7 +80,7 @@ url = { workspace = true }
 
 [dev-dependencies]
 h2 = { workspace = true }
-concord-test-support = { workspace = true }
+concord-test-support = { workspace = true, features = ["tls"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 concord-dns = { workspace = true }
 tempfile = { workspace = true }

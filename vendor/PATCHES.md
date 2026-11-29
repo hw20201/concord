@@ -30,21 +30,45 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | boring | Read-only `SslRef` record-layer accessors | None | None planned: the change stays in the vendored copy |
 | h3 | Bound frame and DATA read-ahead | hyperium/h3#344, `c916ed5a` (frame headers); #328 and #386 are related | Backport #344; propose the DATA-body extension to hyperium/h3 |
 | h3 | Opt-in draft-00 datagram SETTINGS for WARP | None | Propose the default-off client builder switch to hyperium/h3 |
-| h3 | Allow warnings in the manifest | None | None planned: it gives the path dependency a crates.io dependency's lint cap |
+| h3 | Discard unknown frames as they arrive; bound HEADERS and SETTINGS before buffering | None; quic-go bounds both (`http3/frames.go:134`, `:182`) | Propose to hyperium/h3 with the decoder tests |
+| h3 | Fix 0.0.8 rustc warnings under current toolchains | hyperium/h3#318, `18df8ceb` (on master, unreleased) | Backport #318; drop once upgrading past a release that includes it |
+| h3 | QPACK Huffman-codes a string only when that is shorter | None as of 0.0.8 | PR to hyperium/h3 citing Chromium's QPACK encoder and quic-go's, which both choose so |
+| h3 | `client::Builder::open_qpack_streams`, `grease_control_only`, `priority_update` | None | None planned: only the NaiveProxy outbound's fingerprint uses them |
+| h3 | `quic::SendStream::poll_acked` and `RequestStream::poll_acked` | None | Propose with the quinn change, as a way to reset a request without losing its last writes |
+| h3-quinn | Public `SendStream::new` and `RecvStream::new` | None | Propose to hyperium/h3 |
+| h3-quinn | `SendStream::poll_acked` over quinn's | None | With the h3 change |
+| h3-quinn | `RecvStream` keeps its quinn stream while a read waits, so `stop_sending` and `recv_id` do not panic | None | Issue and PR to hyperium/h3 with the NaiveProxy stop-while-reading test |
+| gotatun | Deliver already-ready encrypted IP packets to the bounded UDP queue together | None yet | Propose the batch handoff to mullvad/gotatun |
 | h2 | Ignore DATA and HEADERS on forgotten client streams | None as of 0.4.20 | Issue and PR to hyperium/h2 with the delayed-DATA-after-reset transport test |
+| h2 | Opt-in split-I/O client direct DATA writes | None as of 0.4.20 | Propose split-transport client API to hyperium/h2 once framing and multi-stream contracts settle |
+| h2 | `SendStream::poll_drained` before a reset | None as of 0.4.20 | Propose to hyperium/h2 with the NaiveProxy tunnel-close transport test |
+| h2 | Request priority through `ext::StreamPriority` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
+| h2 | Huffman-code a string only when that is shorter | None as of 0.4.20 | PR to hyperium/h2 citing Go's hpack, Chromium's encoder and nghttp2, which all choose so |
+| h2 | `client::Builder::index_pseudo_headers` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
+| h2 | `SendStream::send_reset_padded` | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | mio | High-resolution timed waits on Windows | None | PR to tokio-rs/mio, citing Go's default poller path |
+| mio | Nanosecond timed waits through `epoll_pwait2` on Linux | None | PR to tokio-rs/mio |
 | quinn | `MAX_TRANSMIT_DATAGRAMS` 80 (`MAX_TRANSMIT_SEGMENTS` back to upstream's 10) | n0-computer/noq#636 (noq) | The segment cap is upstream's again; propose only the datagram limit to quinn-rs/quinn |
 | quinn | Stamp each received batch with its own read time | None; quinn `main` `8fe66c3` passes one `now` | PR with `crates/proxy/tests/quinn_recv_time.rs` as the regression |
 | quinn | Lease receive scratch for a socket poll instead of an endpoint lifetime | None | Propose to quinn-rs/quinn with the endpoint sharing regression and receive-buffer lease contracts |
+| quinn | A connection whose driver has ended lets go of its socket | None | Propose to quinn-rs/quinn with the release contract of `crates/quic/src/release.rs` |
 | quinn | Hold one UDP_GRO socket for the process so per-connection sockets do not flip the kernel's encapsulation static keys | None | Propose to quinn-rs/quinn, or to quinn-udp where `UdpSocketState::new` sets UDP_GRO |
+| quinn | `SendStream::poll_acked` | None | Propose to quinn-rs/quinn with the quinn-proto change and the `quinn_pto.rs` contracts |
+| quinn | Public `RecvStream::poll_read_chunk` | None | Propose with the h3-quinn change; quinn's `read_chunk` future already wraps it |
 | quinn-proto | `send_quantum`, `on_packet_lost`, `min_pacing_delay` and explicit-rate pacing | quinn-rs/quinn#2481; merged as noq#611 | Follow #2481. `min_pacing_delay` is Concord's own addition and needs its own proposal; the pacer changes cannot move into `quic/src/congestion.rs` while the controller API lacks these hooks |
 | quinn-proto | Requeue unacknowledged STREAM data on a PTO; withdraw acknowledged copies | None; quinn `main` `765abecf` requeues only control frames | PR with the recovery contracts of `crates/proxy/tests/quinn_pto.rs` |
+| quinn-proto | `SendStream::wait_acked` and `StreamEvent::Acked` | None | With the quinn change |
 | quinn-proto | A DATAGRAM-only packet does not bundle a pending ACK | None | PR citing quic-go's default path and the `quinn_pto.rs` ACK contracts |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
 | shadowsocks | Send the first write over as many chunks as it needs | None | Bug-fix PR |
 | shadowsocks | AEAD-2022 padding of 1 to 900 bytes under 900-byte payloads | None | PR citing sing-shadowsocks |
 | shadowsocks | `set_clock`; split halves; owned in-place writes | None | Last, as one design discussion: the largest and most Concord-specific |
+| shadowsocks | Cache a UDP cipher by key bytes, and only after its packet opens | None | Bug-fix PR: unauthenticated datagrams fill the cache |
+| tokio | Notify peer workers only after `transition_from_parked` removes self from `idle.sleepers` | None | Bug-fix PR |
+| tokio | Check pending queues in `transition_worker_from_searching` before waking a parked worker | None | Bug-fix PR |
+| tokio | Notify peer workers on `yield_now` only when `should_notify_others()` is true | None | Bug-fix PR |
+| tokio | Fire traditional wheel timers at their nanosecond deadline instead of rounding up to the next millisecond | None | Propose to tokio-rs/tokio |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
 
 ## boring 5.4.0
@@ -57,6 +81,20 @@ The package archive checksum is `7227623e47342428b893b9401d85cae09c4656aecaae524
   connection, when a finished BoringSSL handshake hands its keys and sequence numbers to the directional record layer
   (`crates/tls/src/boring_backend.rs` `record_state`). The release wraps none of them on `SslRef` (`get_shutdown` is
   on `SslStream` and takes `&mut self`), so tls otherwise needs `boring-sys` and `unsafe`. No upstream PR is planned.
+
+## gotatun 0.10.2
+
+The package archive checksum is `5e37c2134d46523ed5b3c4bbdb578225e2e7379d03aea65baef41584725b1991`.
+
+- `src/device/mod.rs`, `src/udp/buffer.rs`: the outgoing task encrypts the group its IP device already returned and
+  publishes each contiguous group of same-family packets to the existing UDP queue. Each group stops at the smaller of
+  the transport batch limit and the channel capacity. Reserving one channel slot per packet keeps backpressure in packet
+  units. The producer fills these slots without awaiting between sends. The UDP task can still drain concurrently.
+  An isolated IP packet, a transport that sends one packet at a time, and packets from timers or the receive task use
+  the usual single enqueue. This follows wireguard-go's batch handoff between the device reader, encryption and sender
+  (`device/send.go` in metacubex/wireguard-go `a6cecdd7`). Upstream gotatun queues each packet as it encrypts it.
+- `Cargo.toml`, `benches/`, `tests/`: the `[[test]]` and `[[bench]]` targets are removed with their sources.
+- `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
 ## h2 0.4.20
 
@@ -71,10 +109,59 @@ The package archive checksum is `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c
   Workspace transport tests cover delayed DATA after cancellation beyond the reset-history bound, connection
   flow-control refunds, connection reuse, unsolicited DATA and the empty-frame guard. Upstream h2 has no
   equivalent as of 0.4.20.
+- `src/share.rs`, `src/proto/streams/streams.rs`, `src/proto/streams/prioritize.rs`: `SendStream::poll_drained` is
+  ready once none of the stream's queued DATA waits for the connection (`buffered_send_data` is 0) or the stream is
+  closed; `Prioritize::pop_frame` wakes the stream's send task when it takes the last queued bytes. Upstream's
+  `send_reset` and the reset a dropped stream schedules both discard queued DATA, so a caller that ends a stream
+  with RST_STREAM instead of END_STREAM has no way to send its last writes first. `h2io::H2Body::without_half_close`
+  waits on it before its reset; on a split-I/O connection, which the NaiveProxy outbound now uses, direct writes
+  queue no DATA and it is ready at once, so it only matters for such a tunnel on a plain connection, which no
+  outbound opens today. `crates/transport` tests check that every byte written before the shutdown reaches the
+  server ahead of the reset on both connections, and that a peer granting no window gets the reset after the drain
+  limit. A direct write the peer grants no window waits in `poll_write_direct`, as a queued write waits for
+  capacity: nothing bounds it short of the connection closing or failing `h2io`'s liveness check, which runs only
+  ahead of a new stream and passes while the peer keeps sending.
+- `src/client.rs`, `src/share.rs`, `src/codec/mod.rs`, `src/codec/framed_write.rs`, `src/proto/mod.rs`, `src/proto/direct_writer.rs`, `src/proto/connection.rs`, `src/proto/go_away.rs`, `src/proto/ping_pong.rs`, `src/proto/settings.rs`, `src/proto/streams/mod.rs`, `src/proto/streams/streams.rs`, `src/proto/streams/send.rs`, `src/proto/streams/prioritize.rs`, `src/proto/streams/recv.rs`: opt-in client split-I/O handshake (`client::Builder::handshake_split(read, write)`) and synchronous direct DATA write (`SendStream::poll_write_direct` / `poll_flush_direct`; 15 files, +1,643/-226 lines against `h2 0.4.20`, including the one-write handshake below). Existing `client::handshake`, `server`, and `SendStream::send_data` paths behave as before. `proto::Connection` and `SplitConnection` share `ConnectionInner` for what does not depend on I/O (its construction, the window and settings accessors, the closing error and the dispatch of a received frame; both deref to it), and `client::Builder` builds the `proto::Config` and applies the receive limits for both handshakes, so the two connections differ only in `poll` and their write paths. `SplitConnection` keeps `FramedRead<R>` exclusively on the connection task (so incoming WINDOW_UPDATE/DATA/control frames are never blocked by outbound backpressure), while `FramedWrite<W>` is shared through `DirectWriter` under a short mutex guarding only non-blocking polls. Each direct write checks RFC 9113 stream-open/HEADERS order (HPACK encoding runs inside the writer lock) and peer stream+connection flow control, sends at most one DATA frame bounded by `min(len, peer_max_frame_size, peer_window)` directly to `W`, flushes before returning `Ready`, yields FIFO to waiting streams and prioritizes connection control frames. On `Poll::Pending` the in-flight owner keeps the writer slot (releasing the mutex) until flushed; dropping a stream that owns the writer marks the owner `Abandoned` so `SplitConnection` finishes and reclaims the frame in flight, including a queued frame the stream flushed on the connection path, and releases it before sending `RST_STREAM`; fatal write I/O errors mark the writer broken, record the error and wake all waiters to close the connection, and later direct writes fail at once. Liveness depends on callers: the stream that owns the writer holds it until it is polled again or dropped, so a caller that abandons a pending `poll_write_direct`/`poll_flush_direct` but keeps its `SendStream` stalls the connection's own frames and every other stream; a slot reserved for the next waiting stream (FIFO) holds back only the other streams, until the connection next takes the writer for its own frames. Upstream `hyperium/h2` 0.4.20 couples `FramedRead` and `FramedWrite` over a single `T: AsyncRead + AsyncWrite` driven only by `Connection::poll` through an in-memory `pending_send` buffer (`DEFAULT_MAX_SEND_BUFFER_SIZE = 400 KiB`), with no split-I/O or caller-driven direct write API (unlike Go's `x/net/http2` / `metacubex/http` `ClientConn.wmu`). Workspace `h2io` tests verify partial-write/WouldBlock framing, interleaved control frames, HPACK/HEADERS ordering, mid-frame drop/cancel, I/O error teardown, multi-stream fairness, RST_STREAM/GOAWAY/SETTINGS and connection close arriving while a direct frame is being flushed, and WINDOW_UPDATE parity with the plain client on download.
+- `src/client.rs`, `src/codec/mod.rs`, `src/codec/framed_write.rs`, `src/proto/streams/streams.rs`, `src/proto/streams/recv.rs`:
+  the split-I/O handshake buffers the client preface, SETTINGS and the connection WINDOW_UPDATE and sends them in
+  one write, as Go's HTTP/2 client does (`net/http/internal/http2/transport.go` in Go 1.27.3,
+  one `Flush` after the three) and as naiveproxy `v154.0.8037.49-5` and sing-box `v1.15.0-alpha.13`'s cronet client
+  were seen to (one TLS record, the first HEADERS in the next). Before, the preface went out on its own, SETTINGS in a second write and the
+  WINDOW_UPDATE with the first request; `client::handshake` still works that way, as upstream does.
+  `h2io::tests::split_handshake_writes_preface_settings_and_window_update_at_once` checks the one write.
+- `src/ext.rs`, `src/client.rs`, `src/proto/streams/streams.rs`, `src/frame/headers.rs`, `src/frame/priority.rs`:
+  a client request may carry an `ext::StreamPriority { dependency, weight, exclusive }` extension; its HEADERS frame
+  then sets PRIORITY and carries the five priority octets (RFC 9113 §6.2), as Chromium's requests do. Upstream sends
+  no priority on requests and `Streams::send_request` clears every extension, so the priority is taken out before the
+  clear. A request without the extension is encoded as before. `h2io::tests::a_request_carries_its_priority_and_raw_values_where_huffman_is_longer`
+  checks the octets; the NaiveProxy outbound chains the dependency as Chromium's `Http2PriorityDependencies` does.
+- `src/hpack/encoder.rs`: a string literal is Huffman-coded only when that is shorter than the raw octets, as Go's
+  hpack and Chromium's HPACK encoder decide; upstream always Huffman-codes. This changes every h2 outbound and the
+  server's responses, but only the bytes of values whose Huffman form is not shorter (such as `CONNECT`, or values of
+  characters the code spends 8 bits or more on), which now go out raw; a decoder reads both. `h2io` tests check a
+  raw value; the transport's gun, xhttp and h2mux interop tests run against it.
+- `src/hpack/encoder.rs`, `src/hpack/table.rs`, `src/codec/mod.rs`, `src/codec/framed_write.rs`, `src/client.rs`:
+  `client::Builder::index_pseudo_headers(false)` keeps pseudo-headers other than `:authority` out of the HPACK
+  dynamic table (sent from the static table or as literals without indexing), as Chromium's encoder does (quiche
+  `HpackEncoder::DefaultPolicy`). The default, `true`, indexes them as upstream does.
+  `h2io::tests::pseudo_headers_other_than_authority_can_stay_out_of_the_dynamic_table` checks both.
+- `src/share.rs`, `src/proto/streams/streams.rs`, `src/proto/streams/send.rs`, `src/proto/streams/prioritize.rs`, `src/proto/streams/stream.rs`, `src/frame/reset.rs`:
+  `SendStream::send_reset_padded(reason, padding)` resets a stream as `send_reset` does, first writing an empty DATA
+  frame with END_STREAM and PADDED whose payload is `padding` octets (the pad-length octet included), when both
+  flow-control windows hold it and the connection window holds at least 72 octets; the padding counts against both
+  windows. This is how Chromium cancels a stream (`SpdySession::EnqueueResetStreamFrame`, naiveproxy
+  `v154.0.8037.49-5`), except that Chromium checks and charges only the connection window; padding counts against
+  the stream's window too (RFC 9113 §6.9.1), so a stream without room for it gets only the reset. The DATA rides in
+  the queued `Reset` frame so the two go out together. `send_reset` is unchanged. `h2io` tests check the frame, the 72-octet floor and the reset that follows.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
 ## mio 1.2.4
 
+- `src/sys/unix/selector/epoll.rs`: on Linux (excluding Android), a timed `select` invokes `epoll_pwait2` with a
+  nanosecond `__kernel_timespec` (`{ i64, i64 }`), falling back permanently to `epoll_wait` after `ENOSYS` or `EPERM`.
+  Android keeps `epoll_wait` because app seccomp policies can kill a process with `SIGSYS` on syscalls bionic does not
+  expose; Linux environments whose seccomp filter kills with `SIGSYS` instead of returning `EPERM` (such as OHOS) are
+  outside the supported scope. Regression contract: `crates/platform/tests/timer_deadline.rs`.
 - `Cargo.lock`: registry lockfile omitted; the workspace uses its root lockfile.
 - `src/sys/windows/hires_timer.rs`, `selector.rs`, `mod.rs`, `overlapped.rs`, `Cargo.toml`: a timed `select` arms a
   high-resolution waitable timer and associates it with the completion port through `NtAssociateWaitCompletionPacket`,
@@ -133,6 +220,23 @@ The package archive checksum is `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c
   GRO socket is open the count stays above zero and the per-connection change is an atomic increment. The keys gate
   a per-packet encapsulation check that any open QUIC socket already enables. Contract:
   `crates/proxy/tests/quinn_gro_key.rs`.
+- `src/connection.rs`: when a connection's driver ends, however it ends, its state puts a socket that never
+  sends or receives in place of the endpoint's. Upstream keeps the socket and its poller in the connection state
+  until the last `Connection`, stream or datagram handle goes, and a server hands such handles to work that outlives
+  the connection: a UDP session's reply sits in the tunnel's NAT for its idle time, and a TCP relay the client half
+  closed runs until the destination closes. Until then a listener stopped by a reload could not free its port for
+  the listener built in its place. The endpoint itself is released by `crates/quic/src/release.rs`; its contract
+  `a_drained_connection_kept_by_a_handle_frees_the_port` holds a server handle past the drain.
+- `src/send_stream.rs`, `src/connection.rs`: `SendStream::poll_acked` completes once every byte written is
+  acknowledged, with the peer's code if it stopped the stream first; a reset or forgotten stream has nothing to wait
+  for, while a finished one waits for its FIN to be acknowledged too. It registers a waker in `State::acked`, woken
+  by `StreamEvent::Acked`, by the stream's `Stopped` event, by a rejected 0-RTT and by the connection's end, and
+  removed when the stream drops. The other quinn users (Hysteria 2, TUIC, MASQUE, xhttp over HTTP/3, the QUIC
+  listeners) never call it, so their streams take the old path: no event, no waker, no allocation. `naive::h3_tests`
+  checks the stop and close wake-ups. The NaiveProxy outbound uses it to cancel a tunnel as Chromium does, with
+  RESET_STREAM, without abandoning bytes in flight. Withdraw with the h3, h3-quinn and quinn-proto changes.
+- `src/recv_stream.rs`: `RecvStream::poll_read_chunk` is public, unchanged otherwise; the vendored h3-quinn reads
+  through it so its `RecvStream` never gives up the stream while a read waits.
 - `Cargo.toml`, `benches/`, `examples/`, `tests/`: the `[[example]]`, `[[test]]` and `[[bench]]` targets are removed
   with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
@@ -187,6 +291,14 @@ The package archive checksum is the original Cargo.lock checksum
 - Recovery contracts in `crates/proxy/tests/quinn_pto.rs` run real QUIC endpoints on a virtual link, including
   delivery before any new ACK, both ACK orders, pending-probe cancellation, repeated probes, FIN/reset, exhausted
   flow credit, new-data priority and control-only probes.
+- `src/connection/streams/mod.rs`, `src/connection/streams/send.rs`, `src/connection/streams/state.rs`:
+  `SendStream::wait_acked` reports whether every byte written so far, retransmissions included, is acknowledged
+  (`SendBuffer::is_fully_acked`), or the stream is reset, stopped or forgotten; otherwise it marks the stream, and
+  the acknowledgement that leaves none of its bytes unacknowledged raises `StreamEvent::Acked` once and clears the
+  mark. A stream never marked keeps the old path: one `bool` per stream and no event.
+  Contracts in `crates/proxy/tests/quinn_pto.rs`: not acknowledged before the ACK, acknowledged after it, after a
+  lost packet's retransmission, no event for a stream nobody waits on, nothing to wait for after a reset. Withdraw
+  with the quinn change.
 - `src/connection/mod.rs`: a 1-RTT packet that carries DATAGRAM frames and nothing else no longer bundles a pending
   ACK at the end of `populate_packet`; it carries one only when an ACK is already due (`PendingAcks::can_send`, the
   ACK branch at the top of the packet), and otherwise the `MaxAckDelay` timer sends it alone. A datagram exchange
@@ -208,6 +320,12 @@ still queues only control retransmits in `maybe_queue_probe`, with no equivalent
 bookkeeping. The independent upstream DATAGRAM-ready guard is outside this patch.
 
 Upgrade `quinn`, `quinn-proto` and `quinn-udp` together; replay these changes and the quinn changes above.
+
+Known failures of the crate's own tests, which the workspace does not run: `tests::ack_bundled_with_datagrams`
+expects an ACK in every datagram-only packet, the bundling the DATAGRAM ACK change above (`5694ec6e`) removes on
+purpose; `tests::blackhole_after_mtu_change_repairs_itself` expects at least three lost packets, and most likely the
+PTO requeue above (`b8b24977`), which does not report probes as congestion loss, lowers the count (inferred, not
+checked by withdrawing that change alone).
 
 ## rustls 0.23.46
 
@@ -239,7 +357,66 @@ Upgrade `quinn`, `quinn-proto` and `quinn-udp` together; replay these changes an
     each seals at most one chunk (`8f40a78`).
 - `src/relay/tcprelay/aead_2022.rs`, `src/relay/tcprelay/mod.rs`: `set_clock` replaces the system clock for AEAD-2022
   timestamps; `concord-proxy` points it at the engine's NTP-corrected clock (`f53191e`).
+- `src/relay/udprelay/aead_2022.rs`: the session ID is read with `u64::from_be_bytes` instead of through a `&[u64]`
+  made from a byte pointer, which is undefined behaviour when the datagram does not start 8-byte aligned; a
+  server's datagram, which follows its listener's headroom, does not.
+- `src/relay/udprelay/aead_2022.rs`, `src/relay/udprelay/crypto_io.rs`: the per-thread UDP cipher cache is keyed by a
+  hash of the key's bytes instead of its address, and a decrypted packet's cipher is cached only once the packet
+  opens, so datagrams that do not authenticate leave nothing behind (sing-shadowsocks drops the session of a first
+  packet that fails, `shadowaead_2022/service.go:429-445`). Upstream cached one cipher per random session id: 100,000
+  random packets grew a thread's heap by 15.5 MiB, of which 2.3 MiB is the cache's index allocated up front.
+  `crypto_io::cipher_cache_len` reads the cache's size for tests.
+- `src/relay/udprelay/aead_2022.rs`, `src/relay/tcprelay/aead_2022.rs`, `src/relay/tcprelay/mod.rs`: UDP timestamps
+  read the clock `set_clock` installs, as the TCP relay's do. The clock sits in an `ArcSwapOption`, which UDP reads
+  for every packet without a lock; `Cargo.toml` makes `arc-swap` a plain dependency for it instead of one
+  `hickory-dns` turns on.
 - `Cargo.toml`, `tests/`: the `[[test]]` targets, their sources and the `env_logger` dev-dependency are removed.
+- `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
+
+## tokio 1.54.1
+
+The package archive checksum is `b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3`.
+
+- `src/runtime/scheduler/multi_thread/worker.rs`, `src/runtime/scheduler/multi_thread/idle.rs`:
+  - Fix self-notification on driver wake: move `should_notify_others` -> `notify_parked_local` out of `park_internal`
+    into `Context::park` after `transition_from_parked` (and into `Context::park_yield`). Previously, a worker waking
+    from the I/O or timer driver with >=2 tasks was still in `idle.sleepers`, so `worker_to_notify` could pop and
+    unpark the waking worker itself, leaving its parker `NOTIFIED` (forcing a noop park on the next turn) and causing
+    `unpark_worker_by_id` to fail and mis-set `is_searching = true`.
+  - Fix spurious wakeup on empty queues: `Handle::transition_worker_from_searching` now calls `notify_if_work_pending`
+    (returning `bool`, reusing the same `SeqCst` RMW Dekker ordering as `transition_to_parked`) instead of
+    unconditionally calling `notify_parked_local` when no stealable or injected tasks exist. `TimerFlavor::Alternative`
+    retains the unconditional notify because `notify_if_work_pending` does not inspect `inject_timers`.
+  - Fix spurious wakeup on single-task `yield_now`: `Handle::schedule_local` splits `is_yield` from
+    `!core.lifo_enabled` and checks `core.should_notify_others()` (`!is_searching && lifo_slot.is_some() +
+    run_queue.len() > 1`) instead of unconditionally waking a parked worker when the yielded task is the only
+    runnable task on the worker. `Schedule::yield_now` is only called from `Harness::poll` after `poll_future`
+    has already returned `Pending`, so the current worker immediately returns to `Context::run` to poll the
+    task; waking a `PARKED_DRIVER` peer for a lone yielded task produced ~24 `eventfd` writes/MB on Linux TUN
+    UDP. Unlike earlier reverted TUN workarounds—arming the queue `AsyncFd` wait at park (`6997a798`, which
+    added `epoll_ctl` churn and park waits) and suppressing local driver wakes in `TxPool` (`6f4210f8`, which
+    regressed Shadowsocks download and multi-flow throughput)—this fixes the scheduler wakeup directly with no
+    extra `epoll_ctl` and still wakes a peer worker whenever >=2 local tasks are runnable.
+  - Unit tests (`concord_tests` in `worker.rs`, with `Idle::is_searching_any` test helper in `idle.rs`, plus workspace
+    stable-API regressions in `crates/platform/tests/tokio_scheduler.rs`) reproduce all three bugs before the fixes
+    and assert zero self-notify noop parks, zero mis-set `is_searching`, single-worker wakeup on single remote task
+    spawns and single-task self-yields, two-task LIFO+yield peer wakeups, and bounded I/O latency on a parked
+    driver worker while a peer self-yields.
+    Tokio's upstream `rt_metrics`, `rt_threaded`, `rt_unstable_metrics`, and `rt_unstable_eager_driver_handoff` suites
+    were also verified against the full upstream package before trimming `tests/`.
+- `src/runtime/driver.rs`, `src/runtime/mod.rs`, `src/runtime/time/entry.rs`, `src/runtime/time/mod.rs`, `src/runtime/time/source.rs`, `src/runtime/time/tests/mod.rs`, `src/runtime/time/wheel/level.rs`, `src/runtime/time/wheel/mod.rs`, `src/time/sleep.rs`, `src/util/linked_list.rs`:
+  - Fire traditional wheel timers at their nanosecond deadline instead of rounding each deadline up to the next
+    millisecond (`TimeSource::deadline_to_tick` added 999,999 ns and parked for whole milliseconds, adding ~1 ms of
+    overshoot to every sleep). `TimerShared.state` now stores the deadline in nanoseconds while `registered_when`
+    keeps the 1 ms wheel slot (`floor(deadline)`). Entries whose millisecond slot has been processed while their
+    nanosecond deadline lies later in that millisecond wait on a per-wheel `held` list (marked by `REGISTERED_HELD`
+    in `registered_when` for cancellation), because 1.54's `next_occupied_slot` skips the slot holding `elapsed`.
+    `Wheel::next_wake_nanos` scans the `held` list and the next level-0 slot for the earliest nanosecond deadline
+    so `Driver::park_internal` parks for the exact remaining duration. `Timer::new`/`init`/`reset` take `Instant`
+    directly (`TimerFlavor::Alternative` keeps millisecond ticks). A timer fires only when `deadline <= clock.now()`,
+    verified by `runtime::time::tests::concord_tests`, the upstream tokio 1.54.1 `time_*` and `rt_time_start_paused`
+    suites, and `crates/platform/tests/timer_deadline.rs`.
+- `Cargo.toml`, `tests/`: the `[[test]]` targets are removed with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
 ## tun-rs 2.8.16
@@ -278,10 +455,70 @@ The package archive checksum is `10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662
   setting as a receive-side alias.
 - `src/shared_state.rs`, `src/client/connection.rs`: a read-only poll for received peer datagram SETTINGS lets
   CONNECT-IP wait for and validate peer support without enabling h3's internal API feature.
-- `Cargo.toml`: `[lints.rust] warnings = "allow"`. A path dependency is built without the `--cap-lints` a
-  crates.io dependency gets, so 0.0.8's own warnings under the current toolchain (unused imports and variables
-  without the `tracing` feature, elided lifetimes) reached every workspace build and the editor. This also hides
-  warnings in the patches above: after changing one, run `cargo clippy` in `vendor/h3` with the line removed.
+- `src/proto/frame.rs`, `src/frame.rs`, `src/error/internal_error.rs`: the frame decoder discards an unknown
+  frame's payload as it arrives instead of waiting to buffer it whole, and decides on the others from the frame
+  header: a SETTINGS frame over 8 KiB is `Settings(Exceeded)`, a CANCEL_PUSH, GOAWAY or MAX_PUSH_ID longer than one
+  varint is malformed, and a HEADERS or PUSH_PROMISE frame over the stream's limit is refused before its payload
+  is read, as `H3_EXCESSIVE_LOAD` unless it is a request's first HEADERS frame. A stream that ends inside a
+  discarded frame is an unexpected end, as one that ends inside any other frame is. quic-go does the same
+  (`http3/frames.go:134`, `:182`, `server_conn.go:123-129`). Before this an unauthenticated peer could make a
+  Hysteria 2 listener buffer a frame as long as a varint allows. The limit defaults to `u64::MAX`, so a client
+  that sets no `max_field_section_size` decodes as before apart from the streamed discard and the SETTINGS cap.
+  The decoder tests are `unknown_frame_is_discarded_as_it_arrives`,
+  `a_long_headers_or_settings_frame_is_refused_from_its_header`, `a_long_push_promise_is_refused_by_its_type` and
+  `poll_next_unknown_frame_cut_by_the_end`; `crates/proxy/src/server/hysteria2/tests.rs` holds the listener's.
+- `src/server/connection.rs`, `src/connection.rs`: request streams and the peer's control stream take the
+  connection's `max_field_section_size` as their HEADERS limit.
+- `src/server/request.rs`, `src/tests/request.rs`: a request whose first HEADERS frame is refused that way gets
+  upstream's 431 and `HeaderTooBig`, with its receive side stopped with `H3_EXCESSIVE_LOAD`, and the connection
+  stays, as with quic-go. `header_too_big_response_from_server` now reports the encoded length the decoder saw,
+  not the decoded size, so it no longer pins `actual_size`.
+- `src/stream.rs`, `src/buf.rs`, `src/shared_state.rs`, `src/qpack/dynamic.rs`, `src/qpack/prefix_string/decode.rs`:
+  backport upstream [PR #318](https://github.com/hyperium/h3/pull/318), commit
+  [`18df8ceb`](https://github.com/hyperium/h3/commit/18df8ceb) (on master, unreleased; crates.io is still 0.0.8),
+  fixing the 0.0.8 rustc warnings (unused `Decode` import, unused `err` without `tracing`, unread `StreamEnd::Reset`
+  payload via `#[allow(dead_code)]`, and elided lifetime syntax) so `Cargo.toml` no longer needs
+  `[lints.rust] warnings = "allow"`. Drop once upgrading past a release that includes #318.
+
+- `src/qpack/prefix_string/mod.rs`: a QPACK string literal is Huffman-coded only when that is shorter than the raw
+  octets, as Chromium's QPACK encoder and quic-go's choose; upstream always Huffman-codes. This changes every HTTP/3
+  user, xhttp over HTTP/3, MASQUE, the NaiveProxy outbound and the HTTP/3 server's responses, but only the bytes of
+  values whose Huffman form is not shorter (such as NaiveProxy's `padding` value, or the empty string, now `0x00`),
+  which go out raw; a decoder reads both. `codec_8_empty` now expects the raw empty string;
+  `a_value_huffman_does_not_shorten_goes_raw` checks a raw value. Withdraw by restoring the unconditional Huffman
+  branch.
+- `src/config.rs`, `src/client/builder.rs`, `src/connection.rs`: `client::Builder::open_qpack_streams(false)` opens
+  no QPACK encoder or decoder stream, which RFC 9204 §4.2 lets an endpoint that uses no dynamic table skip; h3 never
+  uses one. Chromium's client opens only its control stream (naiveproxy `v154.0.8037.49-5`). The default, `true`,
+  opens both as upstream does. Withdraw by dropping the option.
+- `src/config.rs`, `src/client/builder.rs`, `src/connection.rs`, `src/proto/frame.rs`, `src/stream.rs`:
+  `client::Builder::grease_control_only(true)` greases as Chromium does (quiche `QuicSendControlStream::
+  MaybeSendSettingsFrame`, `HttpEncoder::SerializeGreasingFrame`): one reserved setting `0x1f * N + 0x21` for a
+  random 32-bit `N`, with a random 32-bit value, last in SETTINGS; then, in the same write
+  (`UniStreamHeader::GreasedControl`), one reserved frame whose type takes another such `N` and whose payload is
+  `N % 4` random octets; no grease stream and no grease frame on request streams. Chromium sorts SETTINGS by id,
+  so its grease setting goes before `0x33` when `N` is 0; Concord's always goes last. Upstream, with
+  `send_grease`, puts a zero-valued reserved setting first and greases with a stream and a request-stream frame;
+  that stays the default. Withdraw by dropping the option, `SettingId::chromium_grease`,
+  `encode_chromium_grease` and `UniStreamHeader::GreasedControl`.
+- `src/client/builder.rs`, `src/client/connection.rs`, `src/connection.rs`, `src/proto/frame.rs`:
+  `client::Builder::priority_update(Some(value))` writes an RFC 9218 PRIORITY_UPDATE for each request stream on the
+  control stream before the request's HEADERS, as Chromium does before every request. The control stream is shared
+  with `SendRequest` behind a `tokio::sync::Mutex` for this (`connection::write_shared`), for every user: a writer
+  holds it to the end of its write, since quinn keeps one waker per stream and writers taking turns between polls
+  could strand one, and flushes first what a writer dropped midway left queued, so the driver's SETTINGS and GOAWAY
+  go out as before. `naive::h3_tests` opens two tunnels at once on a connection out of flow credit. `client::new`
+  and `Builder::build` spell out `OpenStreams::SendStream = Connection::SendStream`, which `quic::Connection`
+  already implies. The default, `None`, sends none. Received PRIORITY_UPDATE frames stay unknown frames and are
+  ignored as before. Withdraw by dropping the option, the frame and the mutex.
+- `src/quic.rs`, `src/frame.rs`, `src/stream.rs`, `src/connection.rs`, `src/client/stream.rs`:
+  `quic::SendStream::poll_acked`, a provided method that does not wait, and `client::RequestStream::poll_acked`,
+  which forwards to it, so a client can reset a request once every byte it sent is acknowledged. Only the
+  NaiveProxy outbound calls it. Withdraw with the h3-quinn, quinn and quinn-proto changes below.
+- Contracts for the client options: `naive::h3_tests::quic_tunnels_open_and_end_as_naiveproxy_does`.
+- Known failure of the crate's own tests, which the workspace does not run: `frame::tests::poll_data_unexpected_end`
+  expects `UnexpectedEnd` while a truncated stream still holds a byte of DATA; with the `src/frame.rs` drain above
+  (`16e5722e`) `poll_data` hands that byte out first and reports the end on the next poll.
 
 ## nowhere 3.4.0
 
@@ -362,3 +599,19 @@ path dependency and the crate builds under the workspace's profiles.
   upstream Nowhere ships ring, and the provider is a Concord embedding choice.
 - `src/tests/common/tls_cert.rs`, `src/tests/common/tls_support.rs`, `src/tests/portal/conn/prehello/mod.rs`: the test support uses the same aws-lc-rs provider as the library code above.
 - `src/tests/portal/prehello.rs`, `src/tests/toolbox/fingerprint.rs`, `src/tests/vector/tls.rs`: the test support uses the same aws-lc-rs provider as the library code above.
+
+## h3-quinn 0.0.10
+
+- `src/lib.rs`: `SendStream::new` and `RecvStream::new` are public. The hysteria2 server reads the frame type a
+  bidirectional stream opens with before h3 sees it, since sing-quic routes TCP requests (`0x401`) away from
+  HTTP/3 that way (`hysteria2/service.go:337-355`), and hands h3 the other streams with those bytes in front.
+  The clients build their streams as before.
+- `src/lib.rs`: `RecvStream` holds its `quinn::RecvStream` and reads through `poll_read_chunk` instead of moving
+  the stream into a boxed `read_chunk` future. Upstream leaves `stream` empty while a read waits, so
+  `stop_sending` or `recv_id` on a stream whose read is pending unwraps `None` and panics; a NaiveProxy tunnel
+  that ends while its reader waits stops its stream that way. `read_chunk` is cancel-safe and the poll keeps no
+  state between calls, so a dropped read loses nothing; dropping `RecvStream` drops the quinn stream as before.
+  Contract: `naive::h3_tests::a_quic_tunnel_ended_while_its_reader_waits_stops_the_stream_cancelled`.
+- `src/lib.rs`: `SendStream` and `BidiStream` implement `poll_acked` through `quinn::SendStream::poll_acked`, a
+  peer's STOP_SENDING becoming `StreamTerminated` and a lost connection its connection error. Withdraw with the h3
+  change.

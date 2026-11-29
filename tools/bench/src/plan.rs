@@ -8,6 +8,10 @@ use serde::Serialize;
 use crate::cases::{self, Spec};
 use crate::load::Workload;
 
+/// Default wait for every bulk TCP flow's first payload byte before opening warmup: 30 s clears
+/// the longest observed lossy H2 queue-drain stall (~12 s) with headroom.
+pub const DEFAULT_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
@@ -25,12 +29,17 @@ pub struct Plan {
     pub workloads: Vec<Workload>,
     pub rounds: usize,
     pub warmup: Duration,
+    /// Maximum wait for every flow's first payload byte before opening `warmup` (0 disables waiting).
+    pub first_byte_timeout: Duration,
     pub duration: Duration,
     /// Pause after each trial, so one trial's TIME_WAIT and GC tail stay out of the next.
     pub gap: Duration,
     pub flows: usize,
     pub crr_conns: usize,
+    /// tcp-rr also reports `slow_pct`, the share of transactions slower than this.
+    pub rr_slow: Option<Duration>,
     pub crr_concurrency: usize,
+    pub page_conns: usize,
     pub udp_size: usize,
     pub udp_window: usize,
     pub idle_conns: usize,
@@ -51,6 +60,7 @@ pub struct Plan {
     pub count_syscalls: bool,
     pub net_counters: bool,
     pub origin_rate: Option<f64>,
+    pub client_rate: Option<f64>,
     /// A load that runs through the same core for the whole of every trial of the others.
     pub background: Option<Workload>,
 }
@@ -69,11 +79,14 @@ impl Plan {
                 workloads: vec![TcpDown, TcpUp, TcpRr, TcpCrr, UdpStream, Startup],
                 rounds: 5,
                 warmup: Duration::from_millis(700),
+                first_byte_timeout: DEFAULT_FIRST_BYTE_TIMEOUT,
                 duration: Duration::from_secs(3),
                 gap: Duration::from_millis(200),
                 flows: 4,
                 crr_conns: 1500,
+                rr_slow: None,
                 crr_concurrency: 16,
+                page_conns: 16,
                 udp_size: 1200,
                 udp_window: 64,
                 idle_conns: 500,
@@ -89,6 +102,7 @@ impl Plan {
                 count_syscalls: false,
                 net_counters: false,
                 origin_rate: None,
+                client_rate: None,
                 background: None,
             },
             Tier::Full => Plan {
@@ -96,21 +110,27 @@ impl Plan {
                 cases: cases::ALL
                     .iter()
                     .filter(|case| {
-                        !matches!(case.name, "ss-gost" | "gost-relay") && !cases::is_mitm(**case)
+                        !matches!(
+                            case.name,
+                            "ss-gost" | "gost-relay" | "openvpn" | "openvpn-tcp" | "tailscale"
+                        ) && !cases::is_mitm(**case)
                     })
                     .copied()
                     .collect(),
                 workloads: Workload::ALL
                     .into_iter()
-                    .filter(|w| !w.needs_mitm())
+                    .filter(|w| !w.needs_mitm() && *w != Workload::PageLoad)
                     .collect(),
                 rounds: 5,
                 warmup: Duration::from_secs(1),
+                first_byte_timeout: DEFAULT_FIRST_BYTE_TIMEOUT,
                 duration: Duration::from_secs(5),
                 gap: Duration::from_millis(300),
                 flows: 8,
                 crr_conns: 3000,
+                rr_slow: None,
                 crr_concurrency: 32,
+                page_conns: 16,
                 udp_size: 1200,
                 udp_window: 64,
                 idle_conns: 2000,
@@ -126,6 +146,7 @@ impl Plan {
                 count_syscalls: false,
                 net_counters: false,
                 origin_rate: None,
+                client_rate: None,
                 background: None,
             },
         }
@@ -139,8 +160,10 @@ impl Plan {
             let trial = match w {
                 Workload::Startup => Duration::from_secs(3),
                 Workload::Idle => Duration::from_secs(8),
+                Workload::Quiet => self.duration + Duration::from_secs(2),
                 Workload::Large => Duration::from_secs(15),
                 Workload::TcpCrr | Workload::MitmCrr => Duration::from_secs(3),
+                Workload::PageLoad => stream + Duration::from_secs(3),
                 _ => stream,
             };
             let warmups = match (w.fresh_core(), self.fresh_cores) {

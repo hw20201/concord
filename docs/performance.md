@@ -69,6 +69,34 @@ Higher is better for rates, lower for CPU, latency and memory. "tie" means no si
 
 `direct` has no proxy server, and `vmess-grpc-tls` has no UDP workload in this set.
 
+### OpenVPN
+
+The `openvpn` (UDP) and `openvpn-tcp` cases are measured on their own terms, so their figures are not comparable with
+the table above. The server is a real OpenVPN 2.6.19 rather than mihomo, with tls-crypt, certificate authentication,
+AES-256-GCM and data channel offload disabled. It runs in the far namespace of an unshaped veth link
+(`--link ts=usec`) with the same CPU pinning as above, and its tunnel ends there, so the load reaches the origin
+through the tunnel. Each workload runs eight rounds of 20 s, with fresh processes and alternating order. The OpenVPN
+server is single-threaded. Where both arms keep it at one full CPU, marked "server-bound", throughput shows the
+server's limit; where Concord still leads there, the server spends less CPU per byte on Concord's traffic.
+
+| Metric | `openvpn` | `openvpn-tcp` |
+|---|---|---|
+| Download, Gbit/s | +111% | +45.7% (server-bound) |
+| Download, CPU per GB | -67% | -49.0% |
+| Upload, Gbit/s | +72% | tie (+21.4%, server-bound) |
+| Upload, CPU per GB | -83% | -23.8% |
+| Several flows, Gbit/s | +100% | +29.6% (server-bound) |
+| Request/response, transactions/s | +15.4% | +14.7% |
+| Request/response, CPU per transaction | -58.6% | -54.2% |
+| Request/response, p99 latency | -35.3% | -23.0% |
+| New connections/s | +79.3% | +60.1% |
+| CPU per connection | -42.9% | -25.2% |
+| Connection p99 latency | -49.7% | tie (-45.2%) |
+| UDP, Mbit/s | +64.3% | +36.9% |
+| UDP, CPU per GB | -53.0% | -33.4% |
+| UDP, round-trip p99 | -53.7% | -45.0% |
+| Peak memory during download | -55% | -51.8% |
+
 ## macOS
 
 The last column is the resolution for `direct` and for the proxied cases (measured on `ss-aes128`). "not judged"
@@ -99,7 +127,7 @@ marks a metric whose run of Concord against itself varied too much between round
 
 ## Android
 
-Concord inside the FlClash Android app, against the same app on its Go core (a mihomo fork), on a Xiaomi Mi 11
+Concord inside an Android host app, against the same app on its Go core (a mihomo fork), on a Xiaomi Mi 11
 (Snapdragon 888, Android 14), with a later pre-release build of Concord. Each app carries the load through its own VPN
 (`VpnService`) with no proxy (`direct`) and its default TUN settings. The bench attaches to the running app
 (`concord-bench run --attach … --via tun`) and sends as another app's uid; the origin is another machine reached over
@@ -130,7 +158,7 @@ Flutter engine loaded; PSS is read from `smaps_rollup`, in two passes of opposit
 
 **A link that loads the core.** The Android emulator (arm64, API 34, 4 vCPUs, 4 GiB, on an Apple M4 Pro) runs the
 origin and a SOCKS5 relay (the sing-box command-line client) inside itself, so no traffic leaves it and the apps,
-not a link, set the rate. Concord's FlClash app is compared with SFA, the sing-box app, on its default TUN stack
+not a link, set the rate. The host app on Concord is compared with SFA, the sing-box app, on its default TUN stack
 (sing-tun's Go stack). Each app sends the bench's load to the relay through its own VPN at the same MTU, one flow per
 workload and four for "four flows". Each app ran five rounds of 10 s, each in a fresh process with the order rotating,
 in one emulator session per MTU. CPU is the app process's own CPU time; figures are judged as on Linux.
@@ -152,7 +180,7 @@ each segment, Concord's upload at MTU 1500 was 17% below SFA's at 29% more CPU p
 ## Not Covered Yet
 
 - Windows.
-- TUN, which is being worked on; these results are through the SOCKS5 port only.
+- TUN on Linux and macOS: their results are through the SOCKS5 port; only Android's go through a TUN.
 - The other protocols and workloads (several flows at once, idle connections, large profiles), and links with added
   delay or loss.
 - On Android: proxy protocols and new connections, and a link that loads the core on a phone rather than in the
