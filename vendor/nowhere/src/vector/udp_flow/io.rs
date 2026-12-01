@@ -89,6 +89,11 @@ impl ReceivedUdpPacket {
         }
     }
 
+    // Concord: pairs the public packet length API with an emptiness query.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     // Concord: public so Concord's proxy crate can read a received UDP packet's payload.
     pub fn payload<'a>(&'a self, buffer: &'a [u8]) -> &'a [u8] {
         match self {
@@ -101,3 +106,33 @@ impl ReceivedUdpPacket {
 #[cfg(test)]
 #[path = "../../tests/vector/udp_flow/io.rs"]
 mod tests;
+
+// Concord: covers the public emptiness query for both packet ownership forms.
+#[cfg(test)]
+mod packet_api_tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use tokio::sync::Semaphore;
+
+    use super::*;
+
+    #[test]
+    fn buffered_packets_report_empty_and_nonempty_payloads() {
+        assert!(ReceivedUdpPacket::Buffered(3..3).is_empty());
+        assert!(!ReceivedUdpPacket::Buffered(3..4).is_empty());
+    }
+
+    #[test]
+    fn owned_packets_report_empty_and_nonempty_payloads() {
+        let budget = Arc::new(Semaphore::new(7));
+        for (payload, empty) in [
+            (Bytes::new(), true),
+            (Bytes::from_static(b"payload"), false),
+        ] {
+            let permit = crate::common::reserve_udp_budget(budget.clone(), payload.len()).unwrap();
+            let packet = ReceivedUdpPacket::Owned(BudgetedDatagram::new(payload, permit));
+            assert_eq!(packet.is_empty(), empty);
+        }
+    }
+}

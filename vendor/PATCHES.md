@@ -671,7 +671,7 @@ path dependency and the crate builds under the workspace's profiles.
   targets.
 - `src/transport/morph/policy.rs`: `PreludePolicy` gains `parse_name` and
   `from_url_or_env`, so a URL query value wins over the process environment.
-- `src/transport/morph.rs`, `src/transport/morph/tcp.rs`, `src/transport/morph/udp.rs`: `MorphKeys` carries the TCP and UDP prelude policies
+- `src/transport/mod.rs`, `src/transport/morph.rs`, `src/transport/morph/tcp.rs`, `src/transport/morph/udp.rs`: `MorphKeys` carries the TCP and UDP prelude policies
   from the URL (falling back to the environment, then fade) and exposes them to
   the transports; `tcp.rs` and `udp.rs` write the prelude from the keys instead
   of reading the environment at connect time. Client configuration uses
@@ -696,6 +696,8 @@ path dependency and the crate builds under the workspace's profiles.
   crate-visible.
 - `src/vector/udp_flow/io.rs`: `ReceivedUdpPacket`, `UdpTunnelSender::send`,
   `UdpTunnelReceiver::recv_into` and `ReceivedUdpPacket::len`/`payload` become public.
+  `ReceivedUdpPacket::is_empty` pairs with the public length query; focused tests cover
+  empty and nonempty buffered and owned packets.
 - `src/protocol/mod.rs`: `Credentials`, `Target`, `Carrier`, `FlowKind` and `SetupResult` are
   re-exported with `pub use` (`ALPN` was already public); the other codecs and helpers stay
   crate-visible.
