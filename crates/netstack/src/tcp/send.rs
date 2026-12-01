@@ -1,5 +1,6 @@
 use std::io::IoSlice;
 
+use crate::buffer::CHUNK;
 use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{
@@ -10,9 +11,8 @@ use crate::wire::{
 use super::{Egress, Phase, Sent, State, Tcb, mss_for};
 
 /// The most payload slices one [`Egress::send_in_place`] is handed.
-pub const PAYLOAD_SLICES: usize = 8;
+pub const PAYLOAD_SLICES: usize = (u16::MAX as usize).div_ceil(CHUNK) + 1;
 const MAX_HEAD: usize = IPV6_HEADER + TCP_HEADER + 40;
-const MIN_SEND_BUFFER: usize = 64 * 1024;
 
 /// Whether a turn ran out of egress room, and whether it used any before then.
 pub(crate) enum Output {
@@ -22,19 +22,6 @@ pub(crate) enum Output {
 }
 
 impl Tcb {
-    pub(super) fn update_send_cap(&mut self, state: &mut SharedState) {
-        let want = (self.cc.cwnd as usize)
-            .max(self.snd_wnd as usize)
-            .saturating_mul(2)
-            .clamp(
-                MIN_SEND_BUFFER,
-                self.config.send_buffer_max.max(MIN_SEND_BUFFER),
-            );
-        if want > state.send_cap {
-            state.send_cap = want;
-        }
-    }
-
     fn segment_options(&mut self, now: u64, syn: bool, payload: usize) -> TcpOptions {
         let mut options = TcpOptions::default();
         if syn {
@@ -146,8 +133,13 @@ impl Tcb {
             self.after_send(flags, now);
             return true;
         }
+        let emit_checksum = if segment.is_some() {
+            egress.gso_checksum()
+        } else {
+            checksum
+        };
         let mut build = |buf: &mut [u8]| {
-            emit_tcp(buf, &header, &options, payload, checksum, |body| {
+            emit_tcp(buf, &header, &options, payload, emit_checksum, |body| {
                 if payload == 0 {
                     return Some(());
                 }
@@ -321,7 +313,11 @@ impl Tcb {
         room: u32,
         on_full: &mut Output,
     ) -> bool {
-        let frame = (egress.segment_limit() as u32 / room).max(1) * room;
+        let by_bytes = (egress.segment_limit() as u32 / room).max(1);
+        let by_segments = u32::try_from(egress.max_segments())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let frame = by_bytes.min(by_segments) * room;
         let frame = self.frame_cap(frame, room);
         loop {
             let queued_end = self.send_base + state.send.len() as u32;
@@ -339,7 +335,7 @@ impl Tcb {
             let mut len = unsent.min(frame).min(by_window);
             if unsent > 0 && len == 0 {
                 if self.snd_una == self.snd_nxt && self.persist_at.is_none() {
-                    self.persist_at = Some(now + self.rto().max(200_000));
+                    self.persist_at = Some(now + self.rto());
                 }
                 break;
             }

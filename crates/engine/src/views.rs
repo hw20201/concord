@@ -51,7 +51,6 @@ pub struct Selected {
 pub struct TunView {
     pub enable: bool,
     pub device: String,
-    pub stack: String,
     pub auto_route: bool,
     pub auto_detect_interface: bool,
     pub dns_hijack: Vec<String>,
@@ -91,6 +90,7 @@ pub struct GeneralView {
     pub geox_url: Vec<(&'static str, String)>,
     pub tun: TunView,
     pub selections: Vec<(String, String)>,
+    pub fell_back: bool,
 }
 
 /// One rule of the route program in force, in match order.
@@ -99,6 +99,11 @@ pub struct RuleView {
     pub kind: String,
     pub payload: String,
     pub target: String,
+    pub disabled: bool,
+    pub hit_count: u64,
+    pub hit_at: i64,
+    pub miss_count: u64,
+    pub miss_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]

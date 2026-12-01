@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicU16;
+
 use concord_common::ResourceKind;
 use concord_config::mitm::modules::{RESOURCES_DIR, stored_name};
 use concord_engine::mitm_types::{FailureReason, ModuleStatus, ResourceState};
@@ -112,15 +114,22 @@ async fn module(rig: &Rig) -> ModuleStatus {
 
 /// Waits until the module's file reaches `state`.
 async fn until(rig: &Rig, state: ResourceState) -> ModuleStatus {
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let status = module(rig).await;
-        if status.resources[0].state == state {
-            return status;
-        }
-        assert!(Instant::now() < deadline, "never {state:?}: {status:?}");
-        sleep(Duration::from_millis(20)).await;
-    }
+    let ok = rig
+        .events
+        .wait_for(PATIENCE, || {
+            rig.engine
+                .mitm()
+                .module_status()
+                .unwrap()
+                .remove(0)
+                .resources[0]
+                .state
+                == state
+        })
+        .await;
+    let status = module(rig).await;
+    assert!(ok, "never {state:?}: {status:?}");
+    status
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -394,20 +403,21 @@ async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
 
     rig.apply(&modules_config(&texts, a_port)).await.unwrap();
     rig.engine.start_listeners().await;
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let status = rig.engine.mitm().module_status().unwrap();
-        let fetched = status
-            .iter()
-            .flat_map(|module| &module.resources)
-            .all(|resource| resource.state == ResourceState::Ok);
-        if fetched {
-            assert_eq!(status[0].resources.len(), 7, "{status:?}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "never fetched: {status:?}");
-        sleep(Duration::from_millis(20)).await;
-    }
+    let fetched = rig
+        .events
+        .wait_for(PATIENCE, || {
+            rig.engine
+                .mitm()
+                .module_status()
+                .unwrap()
+                .iter()
+                .flat_map(|module| &module.resources)
+                .all(|resource| resource.state == ResourceState::Ok)
+        })
+        .await;
+    let status = rig.engine.mitm().module_status().unwrap();
+    assert!(fetched, "never fetched: {status:?}");
+    assert_eq!(status[0].resources.len(), 7, "{status:?}");
     for (text, scripts) in texts.iter().zip([7, 1]) {
         let view = rig
             .engine
@@ -428,5 +438,94 @@ async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
             assert!(Instant::now() < deadline, "{path}: {answer:?}");
             sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_module_resource_fetches_once_per_batch_and_retries_next_batch() {
+    let origin = plain_echo_server().await.port();
+    let files = file_server(404).await;
+    let (a_port, _) = upstream_socks().await;
+    let text = format!(
+        "#!name=Shared\n\
+         [Map Local]\n\
+         ^http://localhost:\\d+/local data-type=file data=\"http://127.0.0.1:{}/shared.json\"\n\
+         [MITM]\n\
+         hostname = %APPEND% localhost:{origin}\n",
+        files.port
+    );
+    let texts = [text.clone(), text];
+    let rig = Rig::new();
+    rig.apply(&modules_config(&texts, a_port)).await.unwrap();
+    rig.engine.start_listeners().await;
+
+    let phases_of = |name: &str| -> Vec<ResourcePhase> {
+        lock(&rig.events.seen)
+            .iter()
+            .filter_map(|event| match event {
+                CoreEvent::Resource(update)
+                    if update.kind == ResourceKind::MitmModule && &*update.name == name =>
+                {
+                    Some(update.phase.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 2
+                && phases_of("m1").len() >= 2)
+            .await,
+        "initial failed batch did not finish"
+    );
+    assert_eq!(files.asked.load(Ordering::SeqCst), 1);
+    for name in ["m0", "m1"] {
+        let phases = phases_of(name);
+        assert!(
+            matches!(
+                phases.as_slice(),
+                [ResourcePhase::Updating, ResourcePhase::Failed(_)]
+            ),
+            "{name}: {phases:?}"
+        );
+    }
+
+    files.status.store(200, Ordering::SeqCst);
+    rig.engine.mitm().fetch_module(None).unwrap();
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 4
+                && phases_of("m1").len() >= 4)
+            .await,
+        "retry batch did not finish"
+    );
+    assert_eq!(files.asked.load(Ordering::SeqCst), 2);
+    for name in ["m0", "m1"] {
+        let phases = phases_of(name);
+        assert_eq!(
+            &phases[2..4],
+            &[ResourcePhase::Updating, ResourcePhase::Updated],
+            "{name}: {phases:?}"
+        );
+    }
+
+    rig.engine.mitm().fetch_module(None).unwrap();
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || phases_of("m0").len() >= 6
+                && phases_of("m1").len() >= 6)
+            .await,
+        "unchanged batch did not finish"
+    );
+    assert_eq!(files.asked.load(Ordering::SeqCst), 3);
+    for name in ["m0", "m1"] {
+        let phases = phases_of(name);
+        assert_eq!(
+            &phases[4..6],
+            &[ResourcePhase::Updating, ResourcePhase::Unchanged],
+            "{name}: {phases:?}"
+        );
     }
 }

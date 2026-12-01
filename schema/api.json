@@ -1656,12 +1656,6 @@
             "null"
           ]
         },
-        "stack": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "autoRoute": {
           "type": [
             "boolean",
@@ -1835,6 +1829,10 @@
             "type": "string"
           },
           "description": "The pick of each group that has one."
+        },
+        "fellBack": {
+          "type": "boolean",
+          "description": "True while the built-in empty fallback is in force after a rejected apply."
         }
       },
       "required": [
@@ -1880,9 +1878,6 @@
         "device": {
           "type": "string"
         },
-        "stack": {
-          "type": "string"
-        },
         "autoRoute": {
           "type": "boolean"
         },
@@ -1904,7 +1899,6 @@
       "required": [
         "enable",
         "device",
-        "stack",
         "autoRoute",
         "autoDetectInterface",
         "dnsHijack",
@@ -3094,6 +3088,11 @@
           "type": "boolean",
           "default": false
         },
+        "changesOnly": {
+          "type": "boolean",
+          "description": "Send a sample only when it differs from the last one sent, the\nsnapshot included; sampling still runs on the interval. Default\nfalse: one sample per interval, as a running clock needs.",
+          "default": false
+        },
         "credit": {
           "type": [
             "integer",
@@ -3875,6 +3874,11 @@
           ],
           "description": "Entries below this level are left out of this subscription."
         },
+        "ignoreLogLevel": {
+          "type": "boolean",
+          "description": "Deliver entries below the profile's `log-level` too, so `level` alone filters this\nsubscription, as mihomo's `/logs` does. Default false: entries stop at the higher of\n`level` and `log-level`.",
+          "default": false
+        },
         "credit": {
           "type": [
             "integer",
@@ -4161,6 +4165,27 @@
             "type",
             "name"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "nodeLogin"
+            },
+            "name": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "url"
+          ],
+          "description": "The node of that name can carry nothing until its user logs in at `url`: a tailscale\nnode with no auth key and no saved login. Sent each time the node asks, which is on\nits first dial and again if the login expires."
         },
         {
           "type": "object",
@@ -4478,12 +4503,6 @@
             "null"
           ]
         },
-        "tunStack": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "tunAutoRoute": {
           "type": [
             "boolean",
@@ -4531,12 +4550,6 @@
       "properties": {
         "source": {
           "$ref": "#/$defs/TunSource"
-        },
-        "stack": {
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "mtu": {
           "type": [
@@ -5419,7 +5432,7 @@
       "properties": {
         "host": {
           "type": "string",
-          "description": "Lower case, without a trailing dot or IPv6 brackets; may hold `*` and `?`."
+          "description": "Lower case, without a trailing dot or IPv6 brackets; may hold `*` and `?`. An item\nthat could not be read is as written, without its leading `-`."
         },
         "port": {
           "type": [
@@ -5433,6 +5446,13 @@
         },
         "exclude": {
           "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the item could not be read, without the item itself."
         }
       },
       "required": [
@@ -5453,7 +5473,7 @@
       "required": [
         "entries"
       ],
-      "description": "The entries of a line in force, without those that could not be read."
+      "description": "Each item of a line in the order written; one that could not be read has a `reason` and\nis not in force."
     },
     "MitmSourceEntry": {
       "type": "object",

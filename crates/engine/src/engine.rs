@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use concord_common::mesh::MeshClaims;
 use concord_common::sync::lock;
 use concord_common::{
     Change, ClockOffset, CoreEvent, CoreOptions, EventSink, Origin, RouteStamp, RouteView,
@@ -22,12 +23,12 @@ use concord_platform::{HomeDir, Platform, mmap};
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
 use concord_tun::{Prefix, TunRunner};
-use concord_tunnel::{ConnTable, LiveOptions, Tunnel, TunnelStatus};
+use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
-use crate::apply::{self, Applied, Options, Shared, TunnelUpstream};
+use crate::apply::{self, Applied, Options, Shared};
 use crate::dns_server::DnsServer;
 use crate::error::Failure;
 use crate::fake_ip_store;
@@ -44,13 +45,20 @@ use crate::views::*;
 
 mod connections;
 #[cfg(test)]
+mod dns_reload_tests;
+#[cfg(test)]
+mod fetch_tests;
+#[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod mesh_tests;
 #[cfg_attr(not(feature = "mitm"), path = "engine/mitm_disabled.rs")]
 mod mitm;
 mod providers;
 mod proxies;
 mod reconcile;
 mod resource_ops;
+mod selected_file;
 #[cfg(test)]
 mod tests;
 mod tun;
@@ -79,7 +87,6 @@ pub struct SetupRequest {
 pub struct TunPatch {
     pub enable: bool,
     pub device: Option<String>,
-    pub stack: Option<String>,
     pub auto_route: Option<bool>,
 }
 
@@ -138,6 +145,10 @@ pub struct Engine {
     /// Whether the profile's `external-controller` and `secret` count, as they do
     /// when the core runs on its own; a host sets them through `config.patch`.
     profile_controller: AtomicBool,
+    /// True while the external controller is configured; gates per-rule stats allocation
+    /// and serializes controller toggles against `tunnel.install` during reload.
+    rule_stats_enabled: StdMutex<bool>,
+    selected_file: selected_file::SelectedFile,
     /// The credential the host's own requests carry through the proxy listeners. A host
     /// sets it through `config.patch` and an apply keeps it, as with the controller.
     host_credential: StdMutex<Option<(String, String)>>,
@@ -155,10 +166,34 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 impl Engine {
     /// Call inside the runtime that should carry the flows.
     pub fn new(config: EngineConfig) -> Arc<Self> {
+        let loopback_enabled = !config.android;
+        Self::build(config, loopback_enabled, None)
+    }
+
+    /// For integration tests only: like [`Engine::new`], with the loopback guard off for
+    /// localhost harness setups where unrelated local sockets share a port number with DIRECT.
+    #[doc(hidden)]
+    pub fn without_loopback_guard(config: EngineConfig) -> Arc<Self> {
+        Self::build(config, false, None)
+    }
+
+    /// For integration tests only: like [`Engine::new`], joined to a network whose claims the
+    /// test writes.
+    #[doc(hidden)]
+    pub fn with_mesh(config: EngineConfig, mesh: Arc<dyn MeshClaims>) -> Arc<Self> {
+        let loopback_enabled = !config.android;
+        Self::build(config, loopback_enabled, Some(mesh))
+    }
+
+    fn build(
+        config: EngineConfig,
+        loopback_enabled: bool,
+        mesh: Option<Arc<dyn MeshClaims>>,
+    ) -> Arc<Self> {
         let events = config.sink;
         let route = Arc::new(RouteCounters::new(events.clone()));
-        let loopback_guard = LoopbackGuard::new(!config.android);
-        let loopback = (!config.android).then(|| loopback_guard.clone());
+        let loopback_guard = LoopbackGuard::new(loopback_enabled);
+        let loopback = loopback_enabled.then(|| loopback_guard.clone());
         let sockets = Arc::new(Sockets::new(config.platform.clone()));
         let tasks = TaskTracker::new();
         let own = Tasks::current(tasks.clone(), CancellationToken::new());
@@ -187,9 +222,6 @@ impl Engine {
             platform: config.platform,
             sockets,
             loopback,
-            upstream: Arc::new(TunnelUpstream {
-                tunnel: tunnel.clone(),
-            }),
             tunnel,
             route: route.clone(),
             options: Arc::new(Options {
@@ -206,6 +238,8 @@ impl Engine {
             android: config.android,
             proxy_tasks,
             scripts: Arc::default(),
+            carried: Arc::default(),
+            mesh,
         };
         Arc::new(Engine {
             home: ArcSwapOption::empty(),
@@ -230,6 +264,8 @@ impl Engine {
             tasks,
             intent: Arc::new(AsyncMutex::new(0)),
             profile_controller: AtomicBool::new(false),
+            rule_stats_enabled: StdMutex::new(false),
+            selected_file: Default::default(),
             host_credential: StdMutex::new(None),
             answered: StdMutex::new(released()),
         })
@@ -252,8 +288,17 @@ impl Engine {
     }
 
     pub fn init(&self, home_dir: &str, sdk_version: i32) -> Result<(), Failure> {
+        #[cfg(windows)]
+        if self.profile_controller.load(Ordering::Relaxed) {
+            return self.init_with_home(HomeDir::unprivileged(home_dir), sdk_version);
+        }
+        self.init_with_home(HomeDir::new(home_dir), sdk_version)
+    }
+
+    pub fn init_with_home(&self, mut home: HomeDir, sdk_version: i32) -> Result<(), Failure> {
+        home.validate_root()?;
+        let home = Arc::new(home);
         self.sdk_version.store(sdk_version, Ordering::SeqCst);
-        let home = Arc::new(HomeDir::new(home_dir));
         self.shared.geo.set_home(home.clone());
         self.shared.geo.reopen();
         self.shared.geo.store.set_dir(home.root());
@@ -364,7 +409,10 @@ impl Engine {
         self.ensure_bootstrap(&home).await?;
 
         let selections = Arc::new(SelectionStore::new());
-        selections.replace_all(request.selected);
+        let standalone = self.profile_controller.load(Ordering::Relaxed);
+        if !standalone {
+            selections.replace_all(request.selected);
+        }
         let built = match apply::load_profile(&self.shared, &home, request.base).await {
             Ok(profile) => apply::build(&self.shared, &home, profile, selections.clone()).await,
             Err(err) => Err(err),
@@ -382,7 +430,13 @@ impl Engine {
             trust,
             globals,
         } = built;
-        if !self.profile_controller.load(Ordering::Relaxed) {
+        applied.fell_back = rejected.is_some();
+        let selected_file = if standalone && applied.store_selected && rejected.is_none() {
+            self.selected_file.open(&home).await
+        } else {
+            None
+        };
+        if !standalone {
             host_owns_controller(&mut applied.general, &mut warnings);
         }
 
@@ -391,11 +445,6 @@ impl Engine {
         }
         globals.put_in_force(&self.shared);
         self.warnings.store(Arc::new(warnings));
-        self.shared.tunnel.set_live(LiveOptions {
-            mode: applied.general.mode,
-            find_process_mode: applied.general.find_process_mode,
-            ..LiveOptions::default()
-        });
         let resolver = runtime.dns.clone();
         let system_dns = lock(&self.system_dns).clone();
         if let Some(servers) = system_dns {
@@ -403,7 +452,11 @@ impl Engine {
         }
         {
             let mut seq = self.intent.lock().await;
-            self.shared.tunnel.install(runtime);
+            self.selected_file.install(selected_file, &outbounds);
+            let stats_enabled = lock(&self.rule_stats_enabled);
+            self.shared.tunnel.install(runtime.clone());
+            runtime.program.set_stats_enabled(*stats_enabled);
+            drop(stats_enabled);
             self.publish_change(&mut seq, origin, Change::Applied);
         }
         self.shared.tunnel.set_status(TunnelStatus::Running);
@@ -422,7 +475,7 @@ impl Engine {
         self.start_ntp(&applied, &outbounds);
         let answered = lock(&self.answered).clone();
         outbounds.start_background(applied.stop.clone(), answered.clone());
-        self.own.spawn_to_end(report_revoked(
+        self.own.spawn_to_end(proxies::report_selection_changes(
             selections,
             self.intent.clone(),
             self.shared.events.clone(),
@@ -611,8 +664,11 @@ impl Engine {
         }
     }
 
+    /// A DNS connection opened over the network the device left may stay open and never answer,
+    /// so the upstream connections go with the cached answers.
     pub fn network_changed(&self) {
         self.shared.platform.network_changed();
+        self.reset_resolver_connections();
         self.clear_dns_cache();
         self.mitm.network_changed();
         if let Some(outbounds) = self.outbounds() {
@@ -627,6 +683,7 @@ impl Engine {
         self.network_changed();
         if let Some(outbounds) = self.outbounds() {
             outbounds.reset_sessions();
+            outbounds.link_changed();
         }
         self.route.reset(self.is_running());
     }
@@ -667,7 +724,9 @@ impl Engine {
             let mut slot = self.tun.lock().await;
             self.close_tun(&mut slot).await;
         }
-        *self.dns_server.lock().await = None;
+        if let Some(stopped) = self.dns_server.lock().await.take() {
+            stopped.stop().await;
+        }
         self.shared.geo.close();
         self.shared.rule_providers.store(None);
         if let Some(applied) = state.take() {
@@ -676,7 +735,11 @@ impl Engine {
         self.shared.proxy_tasks.stop();
         self.table.close_all();
         self.shared.tunnel.set_status(TunnelStatus::Suspended);
-        self.shared.tunnel.clear();
+        {
+            let _seq = self.intent.lock().await;
+            self.shared.tunnel.clear();
+        }
+        self.selected_file.close().await;
         self.tasks.close();
         if tokio::time::timeout(SHUTDOWN_GRACE, self.tasks.wait())
             .await
@@ -727,32 +790,6 @@ fn publish_change(events: &dyn EventSink, seq: &mut u64, origin: Origin, change:
             origin,
             change,
         }));
-    }
-}
-
-/// Reports each pick a fallback group dropped because its node died. A pick
-/// set again before the report is taken was already reported by its caller.
-async fn report_revoked(
-    selections: Arc<SelectionStore>,
-    intent: Arc<AsyncMutex<u64>>,
-    events: Arc<dyn EventSink>,
-    stop: CancellationToken,
-) {
-    loop {
-        let groups = tokio::select! {
-            () = stop.cancelled() => return,
-            groups = selections.take_revoked() => groups,
-        };
-        let mut seq = intent.lock().await;
-        for group in groups {
-            if selections.get(&group).is_none() {
-                let change = Change::Selected {
-                    group: group.to_string(),
-                    proxy: String::new(),
-                };
-                publish_change(&*events, &mut seq, Origin::Core, change);
-            }
-        }
     }
 }
 

@@ -200,9 +200,41 @@ impl NodeDialer for Nodes {
         &self,
         name: &str,
         _cx: &DialCx<'_>,
-        _hint: &Address,
+        hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
+        lock(&self.dialed).push(format!("{name} udp {hint}"));
         Err(CoreError::UnknownNode(name.to_string()).into())
+    }
+}
+
+pub(crate) fn joined_env(nodes: Arc<dyn NodeDialer>) -> DialEnv {
+    struct Tailnet;
+
+    #[async_trait]
+    impl concord_common::mesh::MeshClaims for Tailnet {
+        fn name(&self, _host: &str) -> concord_common::mesh::NameClaim {
+            concord_common::mesh::NameClaim::No
+        }
+
+        fn addr(&self, ip: std::net::IpAddr) -> Option<Arc<str>> {
+            let held = matches!(ip, std::net::IpAddr::V4(ip) if ip.octets()[..3] == [100, 64, 0]);
+            held.then(|| Arc::from("peer"))
+        }
+
+        fn has_subnets(&self) -> bool {
+            false
+        }
+
+        async fn exchange(&self, _query: &[u8]) -> io::Result<Vec<u8>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        async fn settled(&self) {}
+    }
+
+    DialEnv {
+        mesh: Some(Arc::new(Tailnet)),
+        ..test_env_with(nodes)
     }
 }
 
@@ -328,6 +360,7 @@ pub(crate) fn test_env_with(nodes: Arc<dyn NodeDialer>) -> DialEnv {
         sock_opts: SockOpts::default(),
         tcp_concurrent: false,
         ipv6: true,
+        mesh: None,
     }
 }
 
@@ -337,26 +370,27 @@ pub(crate) fn quic_server(
     alpn: &[u8],
     wrap: impl FnOnce(Arc<dyn quinn::AsyncUdpSocket>) -> Arc<dyn quinn::AsyncUdpSocket>,
 ) -> (quinn::Endpoint, u16) {
+    quic_server_tuned(alpn, wrap, |_| {})
+}
+
+/// `quic_server` with `tune` applied to its transport settings.
+pub(crate) fn quic_server_tuned(
+    alpn: &[u8],
+    wrap: impl FnOnce(Arc<dyn quinn::AsyncUdpSocket>) -> Arc<dyn quinn::AsyncUdpSocket>,
+    tune: impl FnOnce(&mut quinn::TransportConfig),
+) -> (quinn::Endpoint, u16) {
     use quinn::Runtime;
 
     #[allow(clippy::unwrap_used, reason = "test helper")]
     {
-        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![made.cert.der().clone()], key.into())
-        .unwrap();
+        let (mut tls, _) = concord_test_support::localhost_tls(&[&rustls::version::TLS13]);
         tls.alpn_protocols = vec![alpn.to_vec()];
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls)).unwrap(),
         ));
         let mut transport = quinn::TransportConfig::default();
         transport.datagram_receive_buffer_size(Some(1 << 20));
+        tune(&mut transport);
         config.transport_config(Arc::new(transport));
         let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = std_socket.local_addr().unwrap().port();
@@ -370,4 +404,122 @@ pub(crate) fn quic_server(
         .unwrap();
         (endpoint, port)
     }
+}
+
+/// Matching IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) QUIC servers on one port, paired with a
+/// [`DialEnv`] whose resolver returns both loopback families for any host.
+pub(crate) fn dual_stack_quic_servers(
+    alpn: &[u8],
+) -> (quinn::Endpoint, quinn::Endpoint, u16, DialEnv) {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use quinn::Runtime;
+
+    struct DualLoopback;
+
+    #[async_trait]
+    impl HostResolver for DualLoopback {
+        async fn lookup(
+            &self,
+            _host: &str,
+            _version: IpVersion,
+            _initiator: Initiator,
+        ) -> io::Result<LookupIps> {
+            Ok(LookupIps {
+                v4: vec![Ipv4Addr::LOCALHOST.into()],
+                v6: vec![Ipv6Addr::LOCALHOST.into()],
+            })
+        }
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
+    {
+        let (v4_sock, v6_sock, port) = (0..16)
+            .find_map(|_| {
+                let v4 = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let port = v4.local_addr().ok()?.port();
+                let v6 = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).ok()?;
+                Some((v4, v6, port))
+            })
+            .expect("bind matching IPv4 and IPv6 loopback UDP ports");
+        let make = |std_sock: std::net::UdpSocket| {
+            let (mut tls, _) = concord_test_support::localhost_tls(&[&rustls::version::TLS13]);
+            tls.alpn_protocols = vec![alpn.to_vec()];
+            let config = quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls)).unwrap(),
+            ));
+            let socket = quinn::TokioRuntime.wrap_udp_socket(std_sock).unwrap();
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap()
+        };
+        let env = DialEnv {
+            resolver: Arc::new(DualLoopback),
+            ..test_env()
+        };
+        (make(v4_sock), make(v6_sock), port, env)
+    }
+}
+
+#[derive(Default)]
+struct MessageVisitor(String);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        if field.name() == "message" {
+            let _ = write!(self.0, "{value:?}");
+        } else {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        if field.name() == "message" {
+            self.0.push_str(value);
+        } else {
+            let _ = write!(self.0, " {}={value}", field.name());
+        }
+    }
+}
+
+struct ErrorCapture(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for ErrorCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::ERROR
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::ERROR {
+            return;
+        }
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+        lock(&self.0).push(visitor.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Captures `ERROR`-level tracing events on the current thread until the guard drops.
+pub(crate) fn capture_errors() -> (Arc<Mutex<Vec<String>>>, tracing::subscriber::DefaultGuard) {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let guard = tracing::subscriber::set_default(ErrorCapture(errors.clone()));
+    (errors, guard)
 }

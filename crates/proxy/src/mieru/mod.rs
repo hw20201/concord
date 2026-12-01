@@ -1,14 +1,14 @@
-mod cipher;
+pub(crate) mod cipher;
 mod congestion;
-mod frame;
-mod meta;
-mod packet;
-mod padding;
-mod pattern;
-mod session;
+pub(crate) mod frame;
+pub(crate) mod meta;
+pub(crate) mod packet;
+pub(crate) mod padding;
+pub(crate) mod pattern;
+pub(crate) mod session;
 mod stream;
-mod udp;
-mod underlay;
+pub(crate) mod udp;
+pub(crate) mod underlay;
 
 #[cfg(test)]
 mod packet_tests;
@@ -23,7 +23,7 @@ use concord_common::{
     Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, Tasks,
 };
 use concord_config::proxy::{MieruOpts, ProxyDef};
-use rand::Rng;
+use rand::RngExt;
 
 use self::packet::{Carrier, PacketUnderlay};
 use self::pattern::Pattern;
@@ -36,9 +36,9 @@ use crate::node::{Egress, info_for, resolve_server};
 use crate::session_slot::{Resets, Ticket, overtaken};
 use crate::util::lock;
 
-const CONNECT: u8 = 1;
-const UDP_ASSOCIATE: u8 = 3;
-const MTU: usize = 1400;
+pub(crate) const CONNECT: u8 = 1;
+pub(crate) const UDP_ASSOCIATE: u8 = 3;
+pub(crate) const MTU: usize = 1400;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handshake {
@@ -148,12 +148,8 @@ impl Mieru {
         let target = Address::new(&self.server, port);
         let underlay: Arc<dyn Wire> = if self.datagram {
             let server = resolve_server(cx, &target, self.egress.version()).await?;
-            let carrier = match self.egress.via() {
-                Some(via) => {
-                    let inner = cx.enter(self.egress.name())?;
-                    let hint = Address::from(server);
-                    Carrier::Session(cx.env.nodes.associate_via(via, &inner, &hint).await?)
-                }
+            let carrier = match self.egress.carrier(cx, server).await? {
+                Some(session) => Carrier::Session(session),
                 None => Carrier::Socket(
                     cx.env
                         .sockets
@@ -267,7 +263,7 @@ impl Outbound for Mieru {
 }
 
 /// mieru's `MaxUserNameLen`, which also bounds the password.
-const MAX_CREDENTIAL: usize = 64;
+pub(crate) const MAX_CREDENTIAL: usize = 64;
 
 fn port_range(text: &str) -> Result<(u16, u16), BuildError> {
     let invalid = || BuildError::invalid("mieru: invalid port-range format");

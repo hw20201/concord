@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use super::reality_server::{Fault, MockReality};
@@ -92,7 +92,7 @@ async fn round_trips_for_every_fingerprint_and_key_exchange() {
             };
             let (_, got) = tokio::join!(writing, reading);
             assert_eq!(got, payload, "{fp}");
-            if let TlsConn::Reality(inner) = &conn {
+            if let TlsConn::Tls13(inner) = &conn {
                 let offered = fp.resolve_random().spec().is_none_or(|s| s.offers_mlkem());
                 let expect_hybrid = client_mlkem && server_hybrid && offered;
                 if fp != ClientFingerprint::Random {

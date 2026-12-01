@@ -1,11 +1,16 @@
 //! Helpers that several crates' tests share. A dev-dependency only.
 
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::thread;
+use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+pub mod tap;
 
 /// A loopback TCP port that was free a moment ago.
 pub fn free_port() -> u16 {
@@ -19,21 +24,56 @@ pub fn free_port() -> u16 {
 /// A loopback port, free for TCP and UDP, for a listener the code under test binds only later.
 /// It lies below the range the OS hands out to `bind(0)` and to outgoing connections (from 32768
 /// on Linux, 49152 on macOS), where [`free_port`]'s come from and where any socket the run opens
-/// meanwhile could take it. Each call in a process gets a different port.
+/// meanwhile could take it. Concurrent test processes coordinate through a locked cursor file in
+/// the temp directory so two runs do not pick the same port while it sits unbound.
 #[expect(
     clippy::disallowed_methods,
     reason = "a loopback probe is never protected"
 )]
 pub fn port_to_bind_later() -> u16 {
+    const BASE: u16 = 20_000;
+    const SPAN: u16 = 12_000;
+    let is_free = |port: u16| {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            && std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    };
+    if let Some(port) = next_port_with_cursor(BASE, SPAN, is_free) {
+        return port;
+    }
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let first = 20_000 + u16::try_from(std::process::id() % 4_000).unwrap_or_default();
-    (0..8_000)
-        .map(|_| first + NEXT.fetch_add(1, Ordering::Relaxed) % 8_000)
-        .find(|&port| {
-            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-                && std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-        })
+    let first =
+        BASE + u16::try_from(u64::from(std::process::id()) * 397 % u64::from(SPAN)).unwrap_or(0);
+    (0..SPAN)
+        .map(|_| BASE + (first - BASE + NEXT.fetch_add(1, Ordering::Relaxed)) % SPAN)
+        .find(|&port| is_free(port))
         .expect("no loopback port free below the ephemeral range")
+}
+
+fn next_port_with_cursor(base: u16, span: u16, is_free: impl Fn(u16) -> bool) -> Option<u16> {
+    let cursor_path = std::env::temp_dir().join("concord-test-port-cursor");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cursor_path)
+        .ok()?;
+    file.lock().ok()?;
+    let mut text = String::new();
+    let _ = file.read_to_string(&mut text);
+    let start = text.trim().parse::<u16>().unwrap_or(0) % span;
+    for step in 0..span {
+        let offset = (start + step) % span;
+        let port = base + offset;
+        if is_free(port) {
+            let next = (offset + 1) % span;
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.set_len(0);
+            let _ = write!(file, "{next}");
+            return Some(port);
+        }
+    }
+    None
 }
 
 /// A connected loopback TCP pair: the dialing end, then the accepted end.
@@ -105,6 +145,64 @@ pub async fn udp_echo() -> SocketAddr {
         }
     });
     addr
+}
+
+/// Whether `check` holds within about five seconds, polling every 25 ms.
+pub async fn eventually(mut check: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    check()
+}
+
+/// Waits until `ready` holds or `limit` elapses, waking on `notify` without missing notifications
+/// raised after a check returns `false`.
+pub async fn notified_until(
+    notify: &tokio::sync::Notify,
+    limit: Duration,
+    mut ready: impl FnMut() -> bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if ready() {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return ready();
+        }
+    }
+}
+
+/// A rustls server for `localhost` on a fresh self-signed certificate, and a client that trusts
+/// that certificate alone, both on `versions`: `rustls::DEFAULT_VERSIONS`, or TLS 1.3 for QUIC.
+#[cfg(feature = "tls")]
+pub fn localhost_tls(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> (rustls::ServerConfig, rustls::ClientConfig) {
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = made.cert.der().clone();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key.into())
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (server, client)
 }
 
 /// Poisons `mutex` as a task that panics while holding it does.

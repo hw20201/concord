@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
-use super::support::{Ca, Leaf, ServerSpec, connect_whole, server_config};
+use super::support::{Ca, Leaf, Sealer, ServerSpec, connect_whole, server_config};
 use crate::{ClientFingerprint, TlsConnector, TlsOptions};
 
 const TOTAL: usize = 4 << 20;
@@ -541,7 +541,7 @@ impl AsyncWrite for SplitObserved {
 impl concord_common::Stream for SplitObserved {
     concord_common::stream_policy!(own: into_split;
         default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
-            raw_socket, tcp, peer_addr, needs_handshake, direct, into_tcp);
+            tcp, peer_addr, needs_handshake, direct, into_tcp);
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         self.splits.fetch_add(1, Ordering::Relaxed);
         let (read, write) = self.io.into_split();
@@ -623,24 +623,6 @@ async fn a_native_write_half_refuses_data_after_close_notify() {
     let mut sent = Vec::new();
     server.read_to_end(&mut sent).await.unwrap();
     assert_eq!(sent, b"last");
-}
-
-struct Sealer {
-    encrypter: Box<dyn rustls::crypto::cipher::MessageEncrypter>,
-    seq: u64,
-}
-
-impl Sealer {
-    fn seal(&mut self, typ: rustls::ContentType, payload: &[u8]) -> Vec<u8> {
-        let message = rustls::crypto::cipher::OutboundPlainMessage {
-            typ,
-            version: rustls::ProtocolVersion::TLSv1_2,
-            payload: rustls::crypto::cipher::OutboundChunks::Single(payload),
-        };
-        let sealed = self.encrypter.encrypt(message, self.seq).unwrap().encode();
-        self.seq += 1;
-        sealed
-    }
 }
 
 async fn tls12_read_half_and_server_records() -> (BoxRead, BoxWrite, TcpStream, Sealer) {
@@ -946,8 +928,9 @@ async fn reality_record_owner_keeps_cached_plaintext_and_key_update_on_late_spli
     let crate::TlsConn::Record(record) = client else {
         panic!("aligned TLS must own its records");
     };
-    let mut client =
-        crate::TlsConn::Reality(Box::new(crate::reality::RealityStream::new(*record, 29)));
+    let mut client = crate::TlsConn::Tls13(Box::new(crate::tls13::stream::Tls13Stream::new(
+        *record, 29,
+    )));
     server.get_mut().1.refresh_traffic_keys().unwrap();
     let expected = vec![43; 32768];
     server.write_all(&expected).await.unwrap();

@@ -14,6 +14,7 @@ use crate::DialFn;
 use crate::http1::{HeadReader, ResponseHead, invalid};
 
 const MAX_LINE: usize = 4096;
+pub(crate) const MAX_TRAILER_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
 enum Framing {
@@ -64,7 +65,7 @@ enum ChunkState {
     Size,
     Data(u64),
     DataEnd,
-    Trailer,
+    Trailer(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +74,13 @@ enum Kind {
     Chunked(ChunkState),
     UntilClose,
     Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestFraming {
+    Empty,
+    Length(u64),
+    Chunked,
 }
 
 /// A response body as `net/http` frames it: by length, chunked, or until the
@@ -85,6 +93,31 @@ pub(crate) struct H1Body<R> {
 }
 
 impl<R: AsyncRead + Unpin> H1Body<R> {
+    pub(crate) fn for_request(io: R, rest: Vec<u8>, framing: RequestFraming) -> H1Body<R> {
+        let kind = match framing {
+            RequestFraming::Empty | RequestFraming::Length(0) => Kind::Done,
+            RequestFraming::Length(n) => Kind::Length(n),
+            RequestFraming::Chunked => Kind::Chunked(ChunkState::Size),
+        };
+        H1Body {
+            io,
+            inbuf: rest,
+            pos: 0,
+            kind,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> Option<(R, Vec<u8>)> {
+        (self.kind == Kind::Done).then(|| {
+            let rest = self.inbuf.get(self.pos..).unwrap_or_default().to_vec();
+            (self.io, rest)
+        })
+    }
+
+    pub(crate) fn into_inner(self) -> R {
+        self.io
+    }
+
     fn new(io: R, rest: Vec<u8>, head: &ResponseHead) -> H1Body<R> {
         let chunked = head
             .header("Transfer-Encoding")
@@ -113,9 +146,19 @@ impl<R: AsyncRead + Unpin> H1Body<R> {
         self.inbuf.get(self.pos..).unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn inbuf_capacity(&self) -> usize {
+        self.inbuf.capacity()
+    }
+
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if self.pos >= self.inbuf.len() {
             self.inbuf.clear();
+            self.pos = 0;
+        } else if self.pos > 0 {
+            let remaining = self.inbuf.len() - self.pos;
+            self.inbuf.copy_within(self.pos.., 0);
+            self.inbuf.truncate(remaining);
             self.pos = 0;
         }
         let mut chunk = [0u8; 4096];
@@ -203,10 +246,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1Body<R> {
                     let line = ready!(this.poll_line(cx))?;
                     let text = String::from_utf8_lossy(&line);
                     let digits = text.split(';').next().unwrap_or_default().trim();
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Poll::Ready(Err(invalid("invalid chunk size")));
+                    }
                     let size = u64::from_str_radix(digits, 16)
                         .map_err(|_| invalid("invalid chunk size"))?;
                     this.kind = Kind::Chunked(if size == 0 {
-                        ChunkState::Trailer
+                        ChunkState::Trailer(0)
                     } else {
                         ChunkState::Data(size)
                     });
@@ -231,10 +277,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1Body<R> {
                     }
                     this.kind = Kind::Chunked(ChunkState::Size);
                 }
-                Kind::Chunked(ChunkState::Trailer) => {
+                Kind::Chunked(ChunkState::Trailer(bytes)) => {
                     let line = ready!(this.poll_line(cx))?;
+                    let next_bytes = bytes.saturating_add(line.len().saturating_add(2));
+                    if next_bytes > MAX_TRAILER_BYTES {
+                        return Poll::Ready(Err(invalid("chunked trailer too large")));
+                    }
                     if line.is_empty() {
                         this.kind = Kind::Done;
+                    } else {
+                        this.kind = Kind::Chunked(ChunkState::Trailer(next_bytes));
                     }
                 }
             }
@@ -242,15 +294,27 @@ impl<R: AsyncRead + Unpin> AsyncRead for H1Body<R> {
     }
 }
 
-struct Chunked<W> {
+pub(crate) struct Chunked<W> {
     inner: W,
     out: Vec<u8>,
     out_off: usize,
     inflight: Option<usize>,
     finished: bool,
+    flush_each: bool,
 }
 
 impl<W: AsyncWrite + Unpin> Chunked<W> {
+    pub(crate) fn new(inner: W, flush_each: bool) -> Self {
+        Chunked {
+            inner,
+            out: Vec::new(),
+            out_off: 0,
+            inflight: None,
+            finished: false,
+            flush_each,
+        }
+    }
+
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while let Some(pending) = self.out.get(self.out_off..) {
             if pending.is_empty() {
@@ -277,24 +341,29 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Chunked<W> {
         let this = self.get_mut();
         if let Some(done) = this.inflight {
             ready!(this.poll_drain(cx))?;
+            if this.flush_each {
+                ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+            }
             this.inflight = None;
             return Poll::Ready(Ok(done));
         }
         if this.finished {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let take = data.len().min(64 * 1024);
-        let Some(chunk) = data.get(..take).filter(|c| !c.is_empty()) else {
+        if data.is_empty() {
             return Poll::Ready(Ok(0));
-        };
+        }
         this.out
-            .extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
-        this.out.extend_from_slice(chunk);
+            .extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+        this.out.extend_from_slice(data);
         this.out.extend_from_slice(b"\r\n");
-        this.inflight = Some(take);
+        this.inflight = Some(data.len());
         ready!(this.poll_drain(cx))?;
+        if this.flush_each {
+            ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        }
         this.inflight = None;
-        Poll::Ready(Ok(take))
+        Poll::Ready(Ok(data.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -417,13 +486,7 @@ impl H1Transport {
             let body: BoxRead = Box::new(H1Body::new(read, reader.into_rest(), &head));
             Ok((status, body))
         });
-        let writer: BoxWrite = Box::new(Chunked {
-            inner: write,
-            out: Vec::new(),
-            out_off: 0,
-            inflight: None,
-            finished: false,
-        });
+        let writer: BoxWrite = Box::new(Chunked::new(write, false));
         Ok((writer, response))
     }
 }
@@ -572,6 +635,19 @@ mod tests {
         ));
         assert_eq!(seen[0].1, b"one");
         assert_eq!(seen[1].1, b"two!");
+    }
+
+    #[tokio::test]
+    async fn a_large_write_is_one_chunk() {
+        let (near, mut far) = duplex(1 << 18);
+        let mut chunked = Chunked::new(near, false);
+        let payload = vec![9u8; 100_000];
+        assert_eq!(chunked.write(&payload).await.unwrap(), payload.len());
+        let mut wire = vec![0u8; 7 + payload.len() + 2];
+        far.read_exact(&mut wire).await.unwrap();
+        assert_eq!(&wire[..7], b"186a0\r\n");
+        assert_eq!(&wire[7..7 + payload.len()], &payload[..]);
+        assert_eq!(&wire[7 + payload.len()..], b"\r\n");
     }
 
     #[tokio::test]

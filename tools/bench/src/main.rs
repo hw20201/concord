@@ -15,6 +15,7 @@ mod cases;
 mod control;
 mod core;
 mod env;
+mod fresh;
 mod gost;
 #[cfg(target_os = "linux")]
 mod groupfault;
@@ -23,7 +24,9 @@ mod load;
 mod masque;
 mod mitm;
 mod netstat;
+mod openvpn;
 mod origin;
+mod pace;
 mod plan;
 mod probe;
 mod report;
@@ -32,7 +35,9 @@ mod runner;
 mod sockets;
 mod socks;
 mod stats;
+mod stream;
 mod syscalls;
+mod tailscale;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -104,7 +109,7 @@ struct RunArgs {
     #[arg(long, value_enum, default_value = "quick")]
     tier: Tier,
     #[arg(
-        help = "`NAME=concord:PATH`, `NAME=mihomo:PATH`, `NAME=singbox:PATH` (the direct, trojan-tls and plain Shadowsocks cases), `NAME=ssrust:PATH` (sslocal), or `NAME=rev:GITREV`, repeatable. The first is the subject; the others are what it is compared with. Defaults to `concord=concord:target/release/concord` and, with --mihomo, `go=mihomo:<that binary>`."
+        help = "`NAME=concord:PATH`, `NAME=mihomo:PATH`, `NAME=singbox:PATH` (the direct, trojan-tls, plain Shadowsocks and naive cases), `NAME=ssrust:PATH` (sslocal), or `NAME=rev:GITREV`, repeatable. The first is the subject; the others are what it is compared with. Defaults to `concord=concord:target/release/concord` and, with --mihomo, `go=mihomo:<that binary>`."
     )]
     #[arg(long = "core")]
     cores: Vec<String>,
@@ -115,9 +120,27 @@ struct RunArgs {
     mihomo: Option<PathBuf>,
     #[arg(
         long,
-        help = "sing-box with QUIC support, serving the Hysteria v1 Brutal case."
+        help = "sing-box with QUIC support, serving the Hysteria v1 Brutal and naive cases."
     )]
     sing_box: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "CONCORD_OPENVPN",
+        help = "OpenVPN 2.6 `openvpn` binary, serving the openvpn and openvpn-tcp cases."
+    )]
+    openvpn: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "CONCORD_TAILSCALE",
+        help = "Directory with headscale, tailscale and tailscaled, serving the tailscale case."
+    )]
+    tailscale: Option<PathBuf>,
+    #[arg(
+        long,
+        default_value = "error",
+        help = "Log level of a Concord core run embedded; its log is the core's file under logs/."
+    )]
+    core_log: String,
     #[arg(help = "Comma-separated case names; replaces the tier's list.")]
     #[arg(long, value_delimiter = ',')]
     cases: Vec<String>,
@@ -132,6 +155,11 @@ struct RunArgs {
     #[arg(help = "Seconds of traffic before each window opens.")]
     #[arg(long)]
     warmup: Option<f64>,
+    #[arg(
+        help = "Seconds to wait for every flow's first payload byte before opening warmup; 0 disables waiting. Defaults to 30 s."
+    )]
+    #[arg(long)]
+    first_byte_timeout: Option<f64>,
     #[arg(help = "Connections each tcp-crr window opens, in place of the tier's count.")]
     #[arg(long)]
     crr_conns: Option<usize>,
@@ -191,10 +219,15 @@ struct RunArgs {
     #[arg(long)]
     count_syscalls: bool,
     #[arg(
-        help = "Cap each download flow the origin serves at this many Mbit/s, to compare cores at one rate. Uploads are not capped."
+        help = "Cap each download flow the origin serves at this many Mbit/s, to compare cores at one rate. `--client-rate` caps uploads."
     )]
     #[arg(long)]
     origin_rate: Option<f64>,
+    #[arg(
+        help = "Cap each upload flow the client sends at this many Mbit/s, to compare cores at one rate. `--origin-rate` caps downloads."
+    )]
+    #[arg(long)]
+    client_rate: Option<f64>,
     #[arg(
         help = "Run this workload through the same core for the whole of every trial of the others (tcp and udp workloads only), to read one flow's latency while another loads the core. Its figures are kept with a `bg_` prefix; the core's CPU figures then cover both loads."
     )]
@@ -255,7 +288,10 @@ struct CompareArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Run(args) => run(*args),
+        Command::Run(args) => {
+            env::arm_sigterm();
+            run(*args)
+        }
         #[cfg(target_os = "linux")]
         Command::GroupFaults(args) => groupfault::run(*args),
         Command::MasqueServer { listen } => masque::serve(listen),
@@ -322,12 +358,12 @@ fn list() {
     }
 }
 
-fn positive_rate(flag: &str, rate: Option<f64>) -> Result<(), String> {
+fn positive_rate(flag: &str, rate: Option<f64>) -> Result<Option<f64>, String> {
     match rate {
         Some(rate) if !(rate.is_finite() && rate > 0.0) => {
             Err(format!("{flag} takes a positive rate in Mbit/s"))
         }
-        _ => Ok(()),
+        _ => Ok(rate),
     }
 }
 
@@ -435,6 +471,37 @@ fn seconds(value: f64) -> Duration {
     Duration::from_secs_f64(value.max(0.0))
 }
 
+fn apply_plan_options(plan: &mut Plan, args: &RunArgs) {
+    if let Some(rounds) = args.rounds {
+        plan.rounds = rounds.max(1);
+    }
+    if let Some(d) = args.duration {
+        plan.duration = seconds(d);
+    }
+    if let Some(w) = args.warmup {
+        plan.warmup = seconds(w);
+    }
+    if let Some(t) = args.first_byte_timeout {
+        plan.first_byte_timeout = seconds(t);
+    }
+    if let Some(ms) = args.rr_slow_ms {
+        plan.rr_slow = Some(seconds(ms / 1e3));
+    }
+    if let Some(count) = args.mitm_rules {
+        plan.mitm_rules = count;
+    }
+    if let Some(bytes) = args.mitm_resource_bytes {
+        plan.mitm_resource_bytes = bytes;
+    }
+    plan.tun = args.tun;
+    plan.tun_stack = args.tun_stack.clone();
+    plan.tun_mtu = args.tun_mtu;
+    plan.tun_congestion = args.tun_congestion.clone();
+    plan.fresh_cores = args.fresh_cores;
+    plan.count_syscalls = args.count_syscalls;
+    plan.net_counters = args.net_counters;
+}
+
 fn run(args: RunArgs) -> Result<bool, String> {
     let mut plan = Plan::tier(args.tier);
     if !args.cases.is_empty() {
@@ -453,23 +520,12 @@ fn run(args: RunArgs) -> Result<bool, String> {
             })
             .collect::<Result<_, _>>()?;
     }
-    if let Some(rounds) = args.rounds {
-        plan.rounds = rounds.max(1);
-    }
-    if let Some(d) = args.duration {
-        plan.duration = seconds(d);
-    }
-    if let Some(w) = args.warmup {
-        plan.warmup = seconds(w);
-    }
+    apply_plan_options(&mut plan, &args);
     if let Some(count) = args.crr_conns {
         if count == 0 {
             return Err("--crr-conns must be positive".into());
         }
         plan.crr_conns = count;
-    }
-    if let Some(ms) = args.rr_slow_ms {
-        plan.rr_slow = Some(seconds(ms / 1e3));
     }
     if let Some(count) = args.page_conns {
         if count == 0 {
@@ -477,27 +533,14 @@ fn run(args: RunArgs) -> Result<bool, String> {
         }
         plan.page_conns = count;
     }
-    if let Some(count) = args.mitm_rules {
-        plan.mitm_rules = count;
-    }
-    if let Some(bytes) = args.mitm_resource_bytes {
-        plan.mitm_resource_bytes = bytes;
-    }
-    plan.tun = args.tun;
-    plan.tun_stack = args.tun_stack.clone();
-    plan.tun_mtu = args.tun_mtu;
-    plan.tun_congestion = args.tun_congestion.clone();
-    plan.fresh_cores = args.fresh_cores;
     if args.count_syscalls {
         syscalls::enable()?;
     }
-    plan.count_syscalls = args.count_syscalls;
-    plan.net_counters = args.net_counters;
-    positive_rate("--origin-rate", args.origin_rate)?;
+    plan.origin_rate = positive_rate("--origin-rate", args.origin_rate)?;
     if args.origin_rate.is_some() && args.origin.is_some() {
         return Err("--origin-rate: start the remote origin with --rate-mbit instead".into());
     }
-    plan.origin_rate = args.origin_rate;
+    plan.client_rate = positive_rate("--client-rate", args.client_rate)?;
     if let Some(name) = &args.background {
         let background = Workload::parse(name)
             .filter(|workload| !workload.fresh_core())
@@ -561,18 +604,12 @@ fn run(args: RunArgs) -> Result<bool, String> {
         return Err("two cores share a name".into());
     }
     if attached.is_empty()
-        && plan.cases.iter().any(|c| c.name == "hysteria-brutal")
+        && plan.cases.iter().any(|c| cases::needs_singbox(*c))
         && args.sing_box.is_none()
     {
-        return Err("hysteria-brutal needs --sing-box with QUIC support".into());
+        return Err("hysteria-brutal and the naive cases need --sing-box with QUIC support".into());
     }
-    let needs_server = attached.is_empty()
-        && plan.cases.iter().any(|c| {
-            !matches!(
-                c.name,
-                "direct" | "rematch" | "hysteria-brutal" | "masque-l4"
-            ) && !cases::is_mitm(*c)
-        });
+    let needs_server = attached.is_empty() && plan.cases.iter().any(|c| cases::needs_mihomo(*c));
     let mihomo = match mihomo {
         Some(m) => m,
         None if !needs_server => cores
@@ -708,6 +745,9 @@ fn run(args: RunArgs) -> Result<bool, String> {
         cores,
         mihomo,
         sing_box: args.sing_box,
+        openvpn: args.openvpn,
+        tailscale: args.tailscale,
+        core_log: args.core_log,
         cpus,
         netns,
         dir: out.clone(),
@@ -720,7 +760,7 @@ fn run(args: RunArgs) -> Result<bool, String> {
                     None => rig.run(&mut results, &out).await,
                 }
             } => r,
-            _ = tokio::signal::ctrl_c() => Err("interrupted; partial results kept".to_string()),
+            reason = env::shutdown_signal() => Err(reason.to_string()),
         }
     });
     if let Some(awake) = awake {

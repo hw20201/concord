@@ -48,6 +48,35 @@ fn write_file(rig: &Rig, text: &str) {
 }
 
 #[tokio::test]
+async fn restoring_a_file_member_waits_for_the_provider_and_yields_to_a_new_pick() {
+    for (saved, override_pick, expected) in [
+        ("n2", false, "n2"),
+        ("gone", false, "n1"),
+        ("n2", true, "n1"),
+    ] {
+        let rig = Rig::new(FILE_PROVIDER);
+        rig.out.restore_selections([("g".into(), saved.into())]);
+        assert!(rig.out.selections().is_empty());
+        if override_pick {
+            rig.out.select("g", "").await.unwrap();
+        }
+        write_file(&rig, &list(&["n1", "n2"]));
+        let provider = rig.out.provider("p").unwrap();
+        provider.initial().await.unwrap();
+        let _members = names(&rig, "g");
+        assert_eq!(rig.leaf("g"), expected);
+        if override_pick {
+            assert!(rig.out.selections().is_empty());
+        }
+        if saved == "gone" {
+            write_file(&rig, &list(&["n1", "gone"]));
+            provider.update().await.unwrap();
+            assert_eq!(rig.leaf("g"), "n1");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_file_provider_loads_from_the_home_directory() {
     let rig = Rig::new(FILE_PROVIDER);
     write_file(&rig, &list(&["n1", "n2"]));
@@ -377,7 +406,7 @@ async fn an_unsupported_node_in_a_provider_is_listed_nowhere_but_still_named() {
     type: inline
     payload:
       - {name: ok, type: direct}
-      - {name: ghost, type: tailscale}
+      - {name: ghost, type: easytier}
 proxy-groups:
   - {name: g, type: select, use: [p]}
 ",
@@ -419,4 +448,29 @@ async fn a_provider_s_task_ends_when_the_engine_stops() {
     assert!(!tracker.is_empty());
     engine_stop.cancel();
     assert!(ended_within(&tracker, Duration::from_secs(1)).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_written_as_initial_load_reports_failure_is_still_noticed() {
+    let rig = Rig::new(FILE_PROVIDER);
+    let path = rig.out.provider("p").unwrap().path();
+    let content = list(&["n1"]);
+    rig.events.on_publish(move |event| {
+        if matches!(
+            event,
+            CoreEvent::Resource(update) if matches!(update.phase, ResourcePhase::Failed(_))
+        ) {
+            let _ = std::fs::write(&path, &content);
+        }
+    });
+    let stop = CancellationToken::new();
+    rig.out.start_background(stop.clone(), answered());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(names(&rig, "g"), ["n1"]);
+    assert!(
+        phases(&rig).contains(&ResourcePhase::Updated),
+        "phases: {:?}",
+        phases(&rig)
+    );
+    stop.cancel();
 }

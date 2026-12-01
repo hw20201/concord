@@ -5,7 +5,7 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, ReadBuf};
 
 const MAX_HEAD: usize = 10 << 20;
-const READ_CHUNK: usize = 4096;
+pub(crate) const READ_CHUNK: usize = 4096;
 
 pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -139,28 +139,70 @@ impl ResponseHead {
     }
 }
 
+pub(crate) trait HeadLineCheck: Send {
+    fn on_line(&mut self, line_index: usize, line: &[u8]) -> io::Result<()>;
+
+    fn on_next_byte(&mut self, _byte: u8) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn reset(&mut self);
+}
+
 /// Reads up to the blank line that ends an HTTP head and keeps whatever was read
 /// past it, so a stream can carry on from there.
-#[derive(Default)]
 pub(crate) struct HeadReader {
     buf: Vec<u8>,
     scan: HeadScan,
+    limit: usize,
+    line_check: Option<Box<dyn HeadLineCheck>>,
+}
+
+impl Default for HeadReader {
+    fn default() -> Self {
+        HeadReader::with_limit(MAX_HEAD)
+    }
 }
 
 impl HeadReader {
+    pub fn with_limit(limit: usize) -> Self {
+        HeadReader {
+            buf: Vec::new(),
+            scan: HeadScan::default(),
+            limit,
+            line_check: None,
+        }
+    }
+
+    pub fn with_initial(mut self, rest: Vec<u8>) -> Self {
+        self.buf = rest;
+        self
+    }
+
+    pub fn with_line_check(mut self, check: impl HeadLineCheck + 'static) -> Self {
+        self.line_check = Some(Box::new(check));
+        self
+    }
+
     pub fn poll_head<S: AsyncRead + Unpin + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut S,
     ) -> Poll<io::Result<Vec<u8>>> {
         loop {
-            if let Some(end) = self.scan.advance(&self.buf) {
+            if let Some(end) = self
+                .scan
+                .advance(&self.buf, self.line_check.as_deref_mut())?
+            {
                 let rest = self.buf.split_off(end);
                 let head = std::mem::replace(&mut self.buf, rest);
                 self.scan = HeadScan::default();
+                if let Some(check) = self.line_check.as_deref_mut() {
+                    check.reset();
+                }
                 return Poll::Ready(Ok(head));
             }
-            if self.buf.len() > MAX_HEAD {
+            if self.buf.len() > self.limit {
                 return Poll::Ready(Err(invalid("HTTP head too large")));
             }
             let mut chunk = [0u8; READ_CHUNK];
@@ -185,41 +227,52 @@ impl HeadReader {
 
 #[cfg(test)]
 fn find_head_end(buf: &[u8]) -> Option<usize> {
-    HeadScan::default().advance(buf)
+    HeadScan::default().advance(buf, None).ok().flatten()
 }
 
 /// Where a head scan stopped, so a head that arrives over many reads is scanned once.
+#[derive(Default)]
 struct HeadScan {
     line_start: usize,
-    first: bool,
-}
-
-impl Default for HeadScan {
-    fn default() -> Self {
-        HeadScan {
-            line_start: 0,
-            first: true,
-        }
-    }
+    line_index: usize,
 }
 
 impl HeadScan {
-    fn advance(&mut self, buf: &[u8]) -> Option<usize> {
+    fn advance(
+        &mut self,
+        buf: &[u8],
+        mut check: Option<&mut (dyn HeadLineCheck + 'static)>,
+    ) -> io::Result<Option<usize>> {
         let from = self.line_start;
-        for (offset, byte) in buf.get(from..)?.iter().enumerate() {
+        let Some(slice) = buf.get(from..) else {
+            return Ok(None);
+        };
+        for (offset, byte) in slice.iter().enumerate() {
             if *byte != b'\n' {
                 continue;
             }
             let idx = from + offset;
-            let line = buf.get(self.line_start..idx)?;
-            let blank = line.is_empty() || line == b"\r";
-            if blank && !self.first {
-                return Some(idx + 1);
+            let raw = buf.get(self.line_start..idx).unwrap_or_default();
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if line.is_empty() && self.line_index > 0 {
+                if let Some(check) = check.as_deref_mut() {
+                    check.on_next_byte(b'\n')?;
+                }
+                return Ok(Some(idx + 1));
             }
-            self.first = false;
+            if let Some(check) = check.as_deref_mut() {
+                check.on_line(self.line_index, line)?;
+            }
+            self.line_index += 1;
             self.line_start = idx + 1;
         }
-        None
+        if self.line_index >= 2
+            && let Some(&next) = buf.get(self.line_start)
+            && let Some(check) = check
+        {
+            check.on_next_byte(next)?;
+        }
+        Ok(None)
     }
 }
 

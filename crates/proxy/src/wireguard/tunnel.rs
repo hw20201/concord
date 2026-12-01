@@ -8,13 +8,12 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
 use concord_common::{
-    Address, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps, SockOpts,
-    Tasks,
+    CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps, PacketSession,
+    SockOpts, Tasks,
 };
 use gotatun::device::{Device, DeviceBuilder, Peer};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use ipnetwork::IpNetwork;
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +22,7 @@ use super::config::{PeerConfig, WgConfig};
 use super::dns::RemoteDns;
 use super::transport::{Breaker, Carrier, Reserved, WireFactory};
 use crate::node::{Egress, resolve_server};
-use crate::stack::{Stack, StackConfig, StackRecv, StackSend, TcpConn, UdpPort};
+use crate::stack::{Stack, StackConfig, StackDriver, StackRecv, StackSend, TcpConn, UdpPort};
 
 const IDLE_TICK: Duration = Duration::from_secs(90);
 
@@ -32,7 +31,7 @@ type WgDevice = Device<(WireFactory, StackSend, StackRecv)>;
 pub(super) struct Tunnel {
     pub(super) stack: Arc<Stack>,
     device: Option<WgDevice>,
-    driver: JoinHandle<()>,
+    driver: StackDriver,
     tasks: Tasks,
     dropped: CancellationToken,
     reserved: Arc<Reserved>,
@@ -41,6 +40,40 @@ pub(super) struct Tunnel {
     dns: Option<RemoteDns>,
     endpoints: Mutex<Endpoints>,
     epoch: AtomicU64,
+    reach: Reach,
+}
+
+/// Where the carrier a tunnel was built on can send, for as long as the tunnel lasts.
+enum Reach {
+    /// A session, which takes the endpoints that are carried.
+    Session,
+    /// The device's sockets, one for each address family an endpoint had.
+    Sockets { v4: bool, v6: bool },
+}
+
+impl Reach {
+    fn of(carrier: &Carrier, endpoints: &[SocketAddr]) -> Reach {
+        match carrier {
+            Carrier::Session(_) => Reach::Session,
+            Carrier::Sockets(_) => Reach::Sockets {
+                v4: endpoints.iter().any(SocketAddr::is_ipv4),
+                v6: endpoints.iter().any(SocketAddr::is_ipv6),
+            },
+        }
+    }
+
+    fn takes(&self, endpoint: SocketAddr, carried: bool) -> bool {
+        match *self {
+            Reach::Session => carried,
+            Reach::Sockets { v4, v6 } => {
+                !carried
+                    && match endpoint {
+                        SocketAddr::V4(_) => v4,
+                        SocketAddr::V6(_) => v6,
+                    }
+            }
+        }
+    }
 }
 
 struct Endpoints {
@@ -48,14 +81,17 @@ struct Endpoints {
     checked: Instant,
 }
 
-/// gotatun's own `Drop` stops the device on a task nothing waits for; `stop` lets the engine
-/// wait for it.
+/// Stops gotatun before the stack channels close; dropping the device closes both halves and ends
+/// the driver without gotatun observing EOF.
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        self.driver.abort();
         self.dropped.cancel();
-        if let Some(device) = self.device.take() {
-            self.tasks.spawn_to_end(device.stop());
+        let spawned = self
+            .device
+            .take()
+            .is_some_and(|device| self.tasks.spawn_to_end(device.stop()));
+        if !spawned {
+            self.driver.stop();
         }
     }
 }
@@ -98,6 +134,30 @@ fn reserved_map(config: &WgConfig, resolved: &[SocketAddr]) -> HashMap<SocketAdd
 }
 
 impl Tunnel {
+    /// The one session that carries every peer, or none when the device's sockets do. A
+    /// tunnel has one carrier, so peers that need different ones cannot share it: with a
+    /// `dialer-proxy` all go through it, and without one either every endpoint is the joined
+    /// network's or none is.
+    async fn session(
+        cx: &DialCx<'_>,
+        egress: &Egress,
+        endpoints: &[SocketAddr],
+    ) -> io::Result<Option<Arc<dyn PacketSession>>> {
+        let Some(first) = endpoints.first() else {
+            return Ok(None);
+        };
+        let carried = |endpoint: &SocketAddr| egress.is_carried(cx, *endpoint);
+        if endpoints
+            .iter()
+            .any(|other| carried(other) != carried(first))
+        {
+            return Err(io::Error::other(
+                "wireguard peers inside and outside the joined network cannot share a tunnel",
+            ));
+        }
+        egress.carrier(cx, *first).await
+    }
+
     pub(super) async fn build(
         cx: &DialCx<'_>,
         egress: &Egress,
@@ -108,18 +168,11 @@ impl Tunnel {
         for peer in &config.peers {
             resolved.push(resolve_server(cx, &peer.address(), egress.version()).await?);
         }
-        let carrier = match egress.via() {
-            Some(via) => {
-                let inner = cx.enter(egress.name())?;
-                let hint = resolved
-                    .first()
-                    .copied()
-                    .map(Address::from)
-                    .ok_or_else(|| io::Error::other("wireguard has no peer"))?;
-                Carrier::Session(cx.env.nodes.associate_via(via, &inner, &hint).await?)
-            }
+        let carrier = match Self::session(cx, egress, &resolved).await? {
+            Some(session) => Carrier::Session(session),
             None => Carrier::Sockets(bind_families(cx.env, egress, &resolved)?),
         };
+        let reach = Reach::of(&carrier, &resolved);
         let reserved = Arc::new(ArcSwap::from_pointee(reserved_map(config, &resolved)));
         let amnezia = config.amnezia.as_ref().map(|settings| {
             let own = PublicKey::from(&StaticSecret::from(config.private_key));
@@ -134,10 +187,11 @@ impl Tunnel {
             &StackConfig {
                 addrs: config.addrs.iter().map(|net| net.ip()).collect(),
                 mtu: config.mtu,
+                gso: false,
             },
             tasks,
         );
-        let broken = Arc::new(Breaker::new(stack.driver.abort_handle()));
+        let broken = Arc::new(Breaker::new(stack.driver.clone()));
         let factory = WireFactory::new(carrier, reserved.clone(), amnezia.clone(), broken.clone());
         let peers = config
             .peers
@@ -172,12 +226,18 @@ impl Tunnel {
                 checked: Instant::now(),
             }),
             epoch: AtomicU64::new(0),
+            reach,
         });
         Ok(tunnel)
     }
 
     pub(super) fn usable(&self) -> bool {
         !self.broken.tripped() && !self.driver.is_finished()
+    }
+
+    #[cfg(test)]
+    pub(super) fn abort_driver(&self) {
+        self.driver.stop();
     }
 
     pub(super) fn touch(&self) -> u64 {
@@ -245,6 +305,13 @@ impl Tunnel {
                 tracing::warn!("wireguard could not refresh the address of {}", peer.server);
                 continue;
             };
+            if !self.reach.takes(fresh, egress.is_carried(cx, fresh)) {
+                tracing::warn!(
+                    "wireguard keeps the address of {}: the tunnel was not built on what reaches {fresh}",
+                    peer.server
+                );
+                continue;
+            }
             let old = {
                 let mut endpoints = lock(&self.endpoints);
                 endpoints.resolved.insert(index, fresh)
@@ -305,4 +372,40 @@ where
     tunnel.tasks.spawn(async move {
         let _ = dropped.run_until_cancelled_owned(watch).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use concord_config::proxy::CommonOpts;
+
+    use super::*;
+    use crate::testing::{Nodes, joined_env};
+
+    #[tokio::test]
+    async fn peers_share_one_carrier_or_the_tunnel_is_refused() {
+        let nodes = Arc::new(Nodes::default());
+        let env = joined_env(nodes.clone());
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        let egress = Egress::new("wg", &CommonOpts::default());
+        let addr = |text: &str| -> SocketAddr { text.parse().unwrap() };
+        let (inside, also_inside) = (addr("100.64.0.2:51820"), addr("100.64.0.3:51820"));
+        let outside = addr("192.0.2.1:51820");
+
+        let plain = Tunnel::session(&cx, &egress, &[outside, outside]).await;
+        assert!(plain.is_ok_and(|session| session.is_none()));
+        for mixed in [[outside, inside], [inside, outside]] {
+            let Err(err) = Tunnel::session(&cx, &egress, &mixed).await else {
+                panic!("peers that need different carriers shared a tunnel");
+            };
+            assert!(err.to_string().contains("cannot share a tunnel"), "{err}");
+        }
+        assert!(lock(&nodes.dialed).is_empty());
+
+        assert!(
+            Tunnel::session(&cx, &egress, &[inside, also_inside])
+                .await
+                .is_err()
+        );
+        assert_eq!(*lock(&nodes.dialed), ["TAILSCALE udp 100.64.0.2:51820"]);
+    }
 }

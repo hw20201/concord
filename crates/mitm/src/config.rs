@@ -7,10 +7,11 @@ use concord_config::mitm::text::quote;
 use concord_config::mitm::{HostEntryDef, IssueKind, Items, LineError, MitmDef, MitmLine, Read};
 use serde::Serialize;
 
-use crate::hostlist::HostList;
+use crate::hostlist::{HostList, hosts_view};
 use crate::limits::{Limits, Resolve};
 use crate::rules::{
-    Rules, compile_body_rewrite, compile_header_rewrite, compile_map_local, compile_url_rewrite,
+    FileRecord, ResourceDir, Rules, compile_body_rewrite, compile_header_rewrite,
+    compile_map_local, compile_url_rewrite,
 };
 use crate::script::{ScriptHost, compile_script};
 use crate::sources::SourceList;
@@ -24,7 +25,7 @@ pub struct Issue {
 }
 
 pub struct ParseEnv {
-    pub resources: PathBuf,
+    pub resources: ResourceDir,
     pub scripts: Arc<ScriptHost>,
 }
 
@@ -43,7 +44,54 @@ pub struct Config {
     /// Plain HTTP on port 80 is read whatever its host while a rule can act on a request, as
     /// Surge's HTTP engine reads it without a hostname entry.
     pub(crate) plain_http: bool,
-    def: MitmDef,
+    def: Arc<MitmDef>,
+    resources: Arc<Resources>,
+}
+
+struct LineIssue {
+    text: String,
+    unread: bool,
+}
+
+/// What the files a section consulted in the resources directory held as compiling read them,
+/// and the script runtime generation that compiled its scripts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Resources {
+    dir: PathBuf,
+    runtime: u64,
+    files: Vec<FileRecord>,
+}
+
+/// The spelling, consulted resources and errors of the section currently in force.
+pub(crate) struct Applied {
+    def: Arc<MitmDef>,
+    resources: Arc<Resources>,
+    errors: Vec<LineIssue>,
+}
+
+impl Applied {
+    pub(crate) fn compiles_from(&self, def: &MitmDef, env: &ParseEnv) -> bool {
+        self.def.written_the_same(def) && self.resources.still_matches(env)
+    }
+
+    pub(crate) fn errors(&self, unread: bool) -> Vec<String> {
+        self.errors
+            .iter()
+            .filter(|issue| unread || !issue.unread)
+            .map(|issue| issue.text.clone())
+            .collect()
+    }
+}
+
+impl Resources {
+    pub(crate) fn still_matches(&self, env: &ParseEnv) -> bool {
+        self.dir == env.resources.path()
+            && self.runtime == env.scripts.generation()
+            && self
+                .files
+                .iter()
+                .all(|record| record.seen == record.file.live(&env.resources))
+    }
 }
 
 /// What a line put in force and what of it could not be read or compiled: a hostname or
@@ -101,10 +149,8 @@ fn each<T>(
 }
 
 fn read_hosts(list: &mut HostList, read: &Items<HostEntryDef>) -> LineRead {
-    let hosts = HostList::from(read.items.clone());
-    let view = hosts.view();
-    list.extend(hosts);
-    items(read, view)
+    list.extend_entries(&read.items);
+    items(read, hosts_view(read))
 }
 
 impl Config {
@@ -122,12 +168,14 @@ impl Config {
             limits: def.limits.resolve(),
             rules: Rules::default(),
             plain_http: false,
-            def: MitmDef::default(),
+            def: Arc::default(),
+            resources: Arc::default(),
         }
     }
 
     /// Puts each line of `def` in force, list by list, and hands it with how it read to `visit`.
-    fn add_lines(&mut self, def: &MitmDef, env: &ParseEnv, visit: &mut Visit<'_>) {
+    fn add_lines(&mut self, def: &MitmDef, env: &ParseEnv, visit: &mut Visit<'_>) -> Resources {
+        let runtime = env.scripts.generation();
         each("hostname", &def.hostname, visit, |read, _| {
             read_hosts(&mut self.hosts, read)
         });
@@ -136,10 +184,8 @@ impl Config {
             &def.hostname_disabled,
             visit,
             |read, _| {
-                let disabled = HostList::from(read.items.clone());
-                let view = disabled.view();
-                self.hosts.remove(&disabled);
-                items(read, view)
+                self.hosts.remove_entries(&read.items);
+                items(read, hosts_view(read))
             },
         );
         each(
@@ -159,7 +205,22 @@ impl Config {
                 items(read, view)
             },
         );
+        let files = self.add_rules(def, env, visit);
+        Resources {
+            dir: env.resources.path().to_path_buf(),
+            runtime,
+            files,
+        }
+    }
+
+    fn add_rules(
+        &mut self,
+        def: &MitmDef,
+        env: &ParseEnv,
+        visit: &mut Visit<'_>,
+    ) -> Vec<FileRecord> {
         let rules = &mut self.rules;
+        let mut files = Vec::new();
         each("url-rewrite", &def.url_rewrite, visit, |read, module| {
             compiled(read, compile_url_rewrite, |mut rule| {
                 rule.module = module.cloned();
@@ -182,38 +243,57 @@ impl Config {
             },
         );
         each("body-rewrite", &def.body_rewrite, visit, |read, module| {
-            let body = |def: &_| compile_body_rewrite(def, &env.resources);
-            compiled(read, body, |mut rule| {
-                rule.module = module.cloned();
-                let view = rule.view();
-                rules.body_rewrites.push(Arc::new(rule));
-                view
-            })
+            compiled(
+                read,
+                |def| compile_body_rewrite(def, &env.resources, &mut files),
+                |mut rule| {
+                    rule.module = module.cloned();
+                    let view = rule.view();
+                    rules.body_rewrites.push(Arc::new(rule));
+                    view
+                },
+            )
         });
-        let local = |def: &_| compile_map_local(def, &env.resources);
         each("map-local", &def.map_local, visit, |read, module| {
-            compiled(read, local, |(mut rule, view)| {
-                rule.module = module.cloned();
-                rules.map_locals.push(rule);
-                view
-            })
+            compiled(
+                read,
+                |def| compile_map_local(def, &env.resources, &mut files),
+                |(mut rule, view)| {
+                    rule.module = module.cloned();
+                    rules.map_locals.push(rule);
+                    view
+                },
+            )
         });
         each(
             "request-body-mock",
             &def.request_body_mock,
             visit,
             |read, module| {
-                compiled(read, local, |(mut rule, view)| {
-                    rule.module = module.cloned();
-                    rules.request_mocks.push(rule);
-                    view
-                })
+                compiled(
+                    read,
+                    |def| compile_map_local(def, &env.resources, &mut files),
+                    |(mut rule, view)| {
+                        rule.module = module.cloned();
+                        rules.request_mocks.push(rule);
+                        view
+                    },
+                )
             },
         );
+        let mut script_batch = None;
         each("script", &def.script, visit, |read, module| {
             compiled(
                 read,
-                |def| compile_script(def, &env.resources, &env.scripts),
+                |def| {
+                    compile_script(
+                        def,
+                        &env.resources,
+                        &env.scripts,
+                        &mut files,
+                        &mut script_batch,
+                    )
+                },
                 |mut script| {
                     script.module = module.cloned();
                     let view = script.view();
@@ -222,6 +302,7 @@ impl Config {
                 },
             )
         });
+        files
     }
 
     /// Lines that cannot be read are skipped and named in the errors.
@@ -229,31 +310,50 @@ impl Config {
         Config::compile(MitmDef::read(&raw), env, true)
     }
 
+    /// The section in force and the applied snapshot of its spelling, resources, and errors.
+    pub(crate) fn compile_applied(def: MitmDef, env: &ParseEnv) -> (Config, Applied) {
+        let mut config = Config::empty(&def);
+        let mut errors = Vec::new();
+        let resources = Arc::new(
+            config.add_lines(&def, env, &mut |key, _, text, origin, read| {
+                if let Some(err) = read.error {
+                    let line = format!("{key} {}: {err}", quote(text));
+                    errors.push(LineIssue {
+                        text: match origin {
+                            Some(module) => format!("module {module}: {line}"),
+                            None => line,
+                        },
+                        unread: read.unread,
+                    });
+                }
+            }),
+        );
+        let def = Arc::new(def);
+        config.resources = resources.clone();
+        config.def = def.clone();
+        env.scripts.keep(&config.rules.scripts);
+        config.hosts.index();
+        config.skip_verify_hosts.index();
+        config.rules.index();
+        config.plain_http = config.rules.acts_on_requests();
+        let applied = Applied {
+            def,
+            resources,
+            errors,
+        };
+        (config, applied)
+    }
+
     /// The section in force, and the lines that could not be compiled, with those that
     /// could not be read when `unread`.
     pub(crate) fn compile(def: MitmDef, env: &ParseEnv, unread: bool) -> (Config, Vec<String>) {
-        let mut config = Config::empty(&def);
-        let mut errors = Vec::new();
-        config.add_lines(&def, env, &mut |key, _, text, origin, read| {
-            if let Some(err) = read.error
-                && (unread || !read.unread)
-            {
-                let line = format!("{key} {}: {err}", quote(text));
-                errors.push(match origin {
-                    Some(module) => format!("module {module}: {line}"),
-                    None => line,
-                });
-            }
-        });
-        env.scripts.keep(&config.rules.scripts);
-        config.rules.index();
-        config.plain_http = config.rules.acts_on_requests();
-        config.def = def;
-        (config, errors)
+        let (config, applied) = Config::compile_applied(def, env);
+        (config, applied.errors(unread))
     }
 
+    /// Whether `other` puts the same section in force from the same resource contents.
     pub fn same(&self, other: &Config) -> bool {
-        self.def.reads_the_same(&other.def)
+        self.def.reads_the_same(&other.def) && self.resources == other.resources
     }
 
     pub fn script_names(&self) -> Vec<&str> {
@@ -339,7 +439,7 @@ mod tests {
     fn env() -> (tempfile::TempDir, ParseEnv) {
         let home = tempfile::tempdir().unwrap();
         let env = ParseEnv {
-            resources: home.path().join("resources"),
+            resources: ResourceDir::from_dir(home.path().join("resources")),
             scripts: Arc::new(ScriptHost::default()),
         };
         (home, env)
@@ -360,7 +460,7 @@ mod tests {
         let want = vec![Issue {
             index: 1,
             kind: IssueKind::Invalid,
-            message: "\"bad host\": unsupported character ' '".to_string(),
+            message: "\"bad host\": unsupported character U+0020".to_string(),
         }];
         assert_eq!(issues, BTreeMap::from([("hostname".to_string(), want)]));
     }
@@ -550,5 +650,99 @@ mod tests {
         assert_eq!(normalize_fingerprint("AA:BB:CC:DD"), "AA:BB:CC:DD");
         assert_eq!(normalize_fingerprint("abc"), "AB:C");
         assert_eq!(normalize_fingerprint(""), "");
+    }
+
+    #[test]
+    fn compile_records_resource_digests_from_read_bytes_and_not_read_scripts() {
+        use concord_config::mitm::{BodyActionDef, MapLocalBody};
+
+        let (_home, env) = env();
+        let res_dir = env.resources.path();
+        std::fs::create_dir_all(res_dir).unwrap();
+        let small = b"small-local";
+        let large = vec![b'x'; crate::rules::LOCAL_PIECE + 5];
+        let large_alt = vec![b'y'; crate::rules::LOCAL_PIECE + 9];
+        let b64_file = b"aGVsbG8=";
+        let jq_file = b".a";
+        std::fs::write(res_dir.join("small.txt"), small).unwrap();
+        std::fs::write(res_dir.join("large.bin"), &large).unwrap();
+        std::fs::write(res_dir.join("enc.b64"), b64_file).unwrap();
+        std::fs::write(res_dir.join("f.jq"), jq_file).unwrap();
+        std::fs::write(res_dir.join("bad_cron.js"), b"AA").unwrap();
+
+        let raw: RawConfig = serde_json::from_value(serde_json::json!({
+            "enable": true,
+            "body-rewrite": [r"http-request-jq ^https://a\.test/ '.'"],
+            "map-local": [
+                r#"^https://a\.test/s data-type=file data="small.txt""#,
+                r#"^https://a\.test/l data-type=file data="large.bin""#,
+                r#"^https://a\.test/b data-type=base64 data="aGVsbG8=""#,
+                r#"^https://a\.test/m data-type=file data="missing.txt""#,
+            ],
+            "script": [
+                r#"BadCron = type=cron,cronexp="0 9 * *",script-path=bad_cron.js"#,
+            ],
+        }))
+        .unwrap();
+        let mut def = MitmDef::read(&raw);
+        def.body_rewrite[0].read.as_mut().unwrap().action = BodyActionDef::JqFile("f.jq".into());
+        def.map_local[2].read.as_mut().unwrap().body = MapLocalBody::File { base64: true };
+        def.map_local[2].read.as_mut().unwrap().data = "enc.b64".into();
+
+        let (_, applied) = Config::compile_applied(def.clone(), &env);
+        let errors = applied.errors(true);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(applied.resources.files.len(), 5);
+        assert!(applied.compiles_from(&def, &env));
+
+        std::fs::write(res_dir.join("f.jq"), b".b").unwrap();
+        assert!(!applied.compiles_from(&def, &env));
+        std::fs::write(res_dir.join("f.jq"), jq_file).unwrap();
+        assert!(applied.compiles_from(&def, &env));
+
+        std::fs::write(res_dir.join("small.txt"), b"small-changed").unwrap();
+        assert!(!applied.compiles_from(&def, &env));
+        std::fs::write(res_dir.join("small.txt"), small).unwrap();
+        assert!(applied.compiles_from(&def, &env));
+
+        std::fs::write(res_dir.join("large.bin"), &large_alt).unwrap();
+        assert!(
+            applied.compiles_from(&def, &env),
+            "a large raw file read at answer stays matched when its content changes while staying large"
+        );
+        std::fs::write(res_dir.join("large.bin"), b"shrunk").unwrap();
+        assert!(
+            !applied.compiles_from(&def, &env),
+            "a large raw file that shrinks into the inline threshold must recompile"
+        );
+        std::fs::write(res_dir.join("large.bin"), &large).unwrap();
+        assert!(applied.compiles_from(&def, &env));
+
+        std::fs::write(res_dir.join("enc.b64"), b"d29ybGQ=").unwrap();
+        assert!(!applied.compiles_from(&def, &env));
+        std::fs::write(res_dir.join("enc.b64"), b64_file).unwrap();
+        assert!(applied.compiles_from(&def, &env));
+
+        std::fs::write(res_dir.join("missing.txt"), b"appeared").unwrap();
+        assert!(
+            !applied.compiles_from(&def, &env),
+            "a previously missing file appearing must recompile"
+        );
+        std::fs::remove_file(res_dir.join("missing.txt")).unwrap();
+        assert!(applied.compiles_from(&def, &env));
+
+        std::fs::write(res_dir.join("bad_cron.js"), b"CHANGED").unwrap();
+        assert!(
+            applied.compiles_from(&def, &env),
+            "a script that failed before reading its file stays matched"
+        );
+
+        let mut reordered = (*applied.resources).clone();
+        reordered.files.reverse();
+        assert!(reordered.still_matches(&env));
+        std::fs::write(res_dir.join("small.txt"), b"mutated").unwrap();
+        assert!(!reordered.still_matches(&env));
+        std::fs::write(res_dir.join("small.txt"), small).unwrap();
+        assert!(reordered.still_matches(&env));
     }
 }

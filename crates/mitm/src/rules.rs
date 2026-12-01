@@ -1,4 +1,6 @@
-use std::path::{Component, Path, PathBuf};
+use std::borrow::Cow;
+#[cfg(test)]
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -10,6 +12,8 @@ use concord_config::mitm::{
 };
 use http::StatusCode;
 use http::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+#[cfg(test)]
+use sha2::{Digest, Sha256};
 
 use crate::heads::{HeadConditions, Heads};
 use crate::jq::{Jq, JqOutcome};
@@ -20,31 +24,22 @@ use crate::view::{HeaderAction, LineView};
 pub(crate) use concord_config::mitm::UrlAction;
 
 mod index;
+mod resource;
 mod views;
 
-const TINY_GIF_BASE64: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+use resource::local_file;
+pub(crate) use resource::{
+    FileKind, FileRecord, FileRef, ResourceSeen, read_resource, read_resource_seen,
+};
+pub use resource::{LocalBody, ResourceDir};
+#[cfg(test)]
+pub(crate) use resource::{local_file_seen, resource_digest};
 
 /// The piece a map-local file is answered in. A file no larger than one piece stays in memory:
 /// answering it from disk would take its whole size per answer anyway.
 pub(crate) const LOCAL_PIECE: usize = 32 << 10;
 
-/// A `map-local` or `request-body-mock` body.
-#[derive(Debug, Clone)]
-pub enum LocalBody {
-    Bytes(Bytes),
-    /// A file in the resources directory larger than [LOCAL_PIECE], read at each answer.
-    File(PathBuf),
-}
-
-#[cfg(test)]
-impl LocalBody {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        match self {
-            LocalBody::Bytes(bytes) => bytes,
-            LocalBody::File(_) => &[],
-        }
-    }
-}
+const TINY_GIF_BASE64: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 #[derive(Debug)]
 pub struct UrlRewrite {
@@ -208,21 +203,30 @@ impl HeaderRewrite {
                 if !header.contains_key(name) {
                     return false;
                 }
-                let values: Vec<HeaderValue> = header
-                    .get_all(name)
-                    .iter()
-                    .map(|value| {
-                        value
-                            .to_str()
-                            .ok()
-                            .and_then(|text| regex.replace(text, replacement, true))
-                            .and_then(|text| HeaderValue::from_str(&text).ok())
-                            .unwrap_or_else(|| value.clone())
-                    })
-                    .collect();
-                header.remove(name);
-                for value in values {
-                    header.append(name.clone(), value);
+                let mut changed = false;
+                let mut values: Vec<HeaderValue> = Vec::new();
+                for (at, value) in header.get_all(name).iter().enumerate() {
+                    let next = value
+                        .to_str()
+                        .ok()
+                        .and_then(|text| regex.replace_if_matched(text, replacement, true))
+                        .flatten()
+                        .and_then(|text| HeaderValue::from_str(&text).ok());
+                    if let Some(next) = next {
+                        if !changed {
+                            values.extend(header.get_all(name).iter().take(at).cloned());
+                            changed = true;
+                        }
+                        values.push(next);
+                    } else if changed {
+                        values.push(value.clone());
+                    }
+                }
+                if changed {
+                    header.remove(name);
+                    for value in values {
+                        header.append(name.clone(), value);
+                    }
                 }
             }
             HeaderEdit::Text(..) => return false,
@@ -233,7 +237,8 @@ impl HeaderRewrite {
 
 pub(crate) fn compile_body_rewrite(
     def: &BodyRewriteDef,
-    resources: &Path,
+    resources: &ResourceDir,
+    files: &mut Vec<FileRecord>,
 ) -> Result<BodyRewrite, LineError> {
     let action = match &def.action {
         BodyActionDef::Replace(pairs) => BodyAction::Replace(
@@ -249,7 +254,23 @@ pub(crate) fn compile_body_rewrite(
         ),
         BodyActionDef::Jq(expression) => BodyAction::Jq(Jq::compile(expression)?),
         BodyActionDef::JqFile(name) => {
-            let code = read_resource(resources, "jq file", name)?;
+            let file = FileRef::new("jq file", name, FileKind::Whole);
+            let code = match read_resource_seen(resources, "jq file", name) {
+                Ok((bytes, digest)) => {
+                    files.push(FileRecord {
+                        file,
+                        seen: Ok(digest),
+                    });
+                    bytes
+                }
+                Err(err) => {
+                    files.push(FileRecord {
+                        file,
+                        seen: Err(err.clone()),
+                    });
+                    return Err(err);
+                }
+            };
             let code = String::from_utf8(code).map_err(|_| {
                 LineError::resource(format!("jq file {} is not UTF-8", quote(name)))
             })?;
@@ -266,18 +287,21 @@ pub(crate) fn compile_body_rewrite(
 }
 
 impl BodyRewrite {
-    pub(crate) fn apply(&self, body: String) -> String {
+    pub(crate) fn apply<'a>(&self, body: Cow<'a, str>) -> Cow<'a, str> {
         match &self.action {
             BodyAction::Replace(replacements) => {
                 replacements.iter().fold(body, |body, replacement| {
-                    replacement
+                    match replacement
                         .pattern
-                        .replace(&body, &replacement.with, true)
-                        .unwrap_or(body)
+                        .replace_if_matched(&body, &replacement.with, true)
+                    {
+                        Some(Some(replaced)) => Cow::Owned(replaced),
+                        Some(None) | None => body,
+                    }
                 })
             }
             BodyAction::Jq(jq) => match jq.run(&body) {
-                JqOutcome::Rewritten(rewritten) => rewritten,
+                JqOutcome::Rewritten(rewritten) => Cow::Owned(rewritten),
                 JqOutcome::NotJson => {
                     tracing::debug!("[MITM] jq rewrite skipped: the body is not JSON");
                     body
@@ -292,90 +316,54 @@ impl BodyRewrite {
     }
 }
 
-fn is_local(name: &str) -> bool {
-    if name.is_empty() || name.contains('\\') {
-        return false;
-    }
-    let mut depth: i32 = 0;
-    for component in Path::new(name).components() {
-        match component {
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            Component::CurDir => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-pub(crate) fn read_resource(dir: &Path, param: &str, name: &str) -> Result<Vec<u8>, LineError> {
-    let (path, _) = resource_file(dir, param, name)?;
-    std::fs::read(&path)
-        .map_err(|_| LineError::resource(format!("{param} {} cannot be read", quote(name))))
-}
-
-/// The path and length of a regular file in the resources directory.
-fn resource_file(dir: &Path, param: &str, name: &str) -> Result<(PathBuf, u64), LineError> {
-    if name.contains("://") {
-        return Err(LineError::resource(format!(
-            "{param} {} has not been downloaded",
-            quote(name)
-        )));
-    }
-    if !is_local(name) {
-        return Err(LineError::resource(format!(
-            "{param} {} is not a file in the resources directory",
-            quote(name)
-        )));
-    }
-    let path = dir.join(name);
-    let info = std::fs::symlink_metadata(&path).map_err(|err| {
-        let reason = match err.kind() {
-            std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
-            std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
-            _ => "cannot be read".to_string(),
-        };
-        LineError::resource(format!("{param} {}: {reason}", quote(name)))
-    })?;
-    if !info.file_type().is_file() {
-        return Err(LineError::resource(format!(
-            "{param} {} is not a regular file",
-            quote(name)
-        )));
-    }
-    Ok((path, info.len()))
-}
-
-fn local_file(dir: &Path, name: &str) -> Result<LocalBody, LineError> {
-    let (path, len) = resource_file(dir, "data", name)?;
-    let unreadable = |_| LineError::resource(format!("data {} cannot be read", quote(name)));
-    if len <= LOCAL_PIECE as u64 {
-        return std::fs::read(&path)
-            .map(|bytes| LocalBody::Bytes(bytes.into()))
-            .map_err(unreadable);
-    }
-    std::fs::File::open(&path).map_err(unreadable)?;
-    Ok(LocalBody::File(path))
-}
-
 /// A `map-local` or `request-body-mock` line's rule, its body read from the resources
 /// directory when the line names a file.
 pub(crate) fn compile_map_local(
     def: &MapLocalDef,
-    resources: &Path,
+    resources: &ResourceDir,
+    files: &mut Vec<FileRecord>,
 ) -> Result<(MapLocal, LineView), LineError> {
     let body = match &def.body {
         MapLocalBody::Text => LocalBody::Bytes(Bytes::copy_from_slice(def.data.as_bytes())),
         MapLocalBody::TinyGif => LocalBody::Bytes(tiny_gif().into()),
         MapLocalBody::Base64(bytes) => LocalBody::Bytes(bytes.clone().into()),
-        MapLocalBody::File { base64: false } => local_file(resources, &def.data)?,
+        MapLocalBody::File { base64: false } => {
+            let file = FileRef::new("data", &def.data, FileKind::LocalRaw);
+            match local_file(resources, &def.data) {
+                Ok((body, digest)) => {
+                    files.push(FileRecord {
+                        file,
+                        seen: Ok(digest),
+                    });
+                    body
+                }
+                Err(err) => {
+                    files.push(FileRecord {
+                        file,
+                        seen: Err(err.clone()),
+                    });
+                    return Err(err);
+                }
+            }
+        }
         MapLocalBody::File { base64: true } => {
-            let text = read_resource(resources, "data", &def.data)?;
+            let file = FileRef::new("data", &def.data, FileKind::Whole);
+            let text = match read_resource_seen(resources, "data", &def.data) {
+                Ok((bytes, digest)) => {
+                    files.push(FileRecord {
+                        file,
+                        seen: Ok(digest),
+                    });
+                    bytes
+                }
+                Err(err) => {
+                    files.push(FileRecord {
+                        file,
+                        seen: Err(err.clone()),
+                    });
+                    return Err(err);
+                }
+            };
             let text = String::from_utf8_lossy(&text);
             LocalBody::Bytes(
                 decode_base64(text.trim())
@@ -418,7 +406,8 @@ pub(crate) fn parse_header_rewrite(line: &str) -> Result<HeaderRewrite, LineErro
 pub(crate) fn parse_body_rewrite(line: &str) -> Result<BodyRewrite, LineError> {
     compile_body_rewrite(
         &concord_config::mitm::parse_body_rewrite(line)?,
-        Path::new(""),
+        &ResourceDir::from_dir(""),
+        &mut Vec::new(),
     )
 }
 
@@ -430,7 +419,8 @@ pub(crate) fn parse_map_local(
 ) -> Result<(MapLocal, LineView), LineError> {
     compile_map_local(
         &concord_config::mitm::parse_map_local(line, request)?,
-        resources,
+        &ResourceDir::from_dir(resources),
+        &mut Vec::new(),
     )
 }
 
@@ -441,6 +431,8 @@ fn first_local<'r>(
 ) -> Option<&'r MapLocal> {
     rules.find(|rule| rule.pattern.is_match(url) && heads.allow(&rule.conditions))
 }
+
+pub(crate) use index::{RequestScan, ResponsePlan};
 
 impl Rules {
     pub(crate) fn acts_on_requests(&self) -> bool {
@@ -457,12 +449,16 @@ impl Rules {
             })
     }
 
-    pub(crate) fn rewrite_url(
+    pub(crate) fn rewrite_url_from(
         &self,
+        scan: &RequestScan,
         url: &str,
         heads: &Heads<'_>,
     ) -> Option<(&UrlRewrite, String)> {
-        for rule in self.url_rewrite_candidates(url) {
+        for &idx in &scan.url_rewrites {
+            let Some(rule) = self.url_rewrites.get(idx as usize) else {
+                continue;
+            };
             if !rule.pattern.is_match(url) || !heads.request_allows(rule.head.as_ref()) {
                 continue;
             }
@@ -475,51 +471,186 @@ impl Rules {
         None
     }
 
-    pub(crate) fn map_local(&self, url: &str, heads: &Heads<'_>) -> Option<&MapLocal> {
-        first_local(self.map_local_candidates(url), url, heads)
+    pub(crate) fn map_local_from(
+        &self,
+        scan: &RequestScan,
+        url: &str,
+        heads: &Heads<'_>,
+    ) -> Option<&MapLocal> {
+        first_local(
+            scan.map_locals
+                .iter()
+                .filter_map(|&idx| self.map_locals.get(idx as usize)),
+            url,
+            heads,
+        )
     }
 
+    pub(crate) fn request_mock_from(
+        &self,
+        scan: &RequestScan,
+        url: &str,
+        heads: &Heads<'_>,
+    ) -> Option<&MapLocal> {
+        first_local(
+            scan.request_mocks
+                .iter()
+                .filter_map(|&idx| self.request_mocks.get(idx as usize)),
+            url,
+            heads,
+        )
+    }
+
+    pub(crate) fn request_header_rewrites_from(
+        &self,
+        scan: &RequestScan,
+        url: &str,
+        heads: &Heads<'_>,
+    ) -> Vec<&HeaderRewrite> {
+        scan.headers
+            .iter()
+            .filter_map(|&idx| self.header_rewrites.get(idx as usize))
+            .filter(|rule| rule.pattern.is_match(url) && heads.allow(&rule.conditions))
+            .collect()
+    }
+
+    pub(crate) fn request_body_rewrites_from(
+        &self,
+        scan: &RequestScan,
+        url: &str,
+        heads: &Heads<'_>,
+    ) -> Vec<Arc<BodyRewrite>> {
+        scan.bodies
+            .iter()
+            .filter_map(|&idx| self.body_rewrites.get(idx as usize))
+            .filter(|rule| rule.pattern.is_match(url) && heads.allow(&rule.conditions))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn request_script_from(
+        &self,
+        scan: &RequestScan,
+        url: &str,
+        heads: &Heads<'_>,
+    ) -> Option<&std::sync::Arc<Script>> {
+        scan.scripts
+            .iter()
+            .filter_map(|&idx| self.scripts.get(idx as usize))
+            .find(|script| script.matches_http(url, false) && heads.allow(&script.conditions))
+    }
+
+    pub(crate) fn response_plan_rewrites_body(&self, plan: &ResponsePlan) -> bool {
+        !plan.bodies.is_empty()
+            || plan.scripts.first().is_some_and(|&idx| {
+                self.scripts
+                    .get(idx as usize)
+                    .is_some_and(|script| script.requires_body)
+            })
+    }
+
+    pub(crate) fn response_rules_from(
+        &self,
+        plan: &ResponsePlan,
+        heads: &Heads<'_>,
+    ) -> (
+        Vec<&HeaderRewrite>,
+        Vec<Arc<BodyRewrite>>,
+        Option<&std::sync::Arc<Script>>,
+    ) {
+        let headers = plan
+            .headers
+            .iter()
+            .filter_map(|&idx| self.header_rewrites.get(idx as usize))
+            .filter(|rule| heads.allow(&rule.conditions))
+            .collect();
+        let bodies = plan
+            .bodies
+            .iter()
+            .filter_map(|&idx| self.body_rewrites.get(idx as usize))
+            .filter(|rule| heads.allow(&rule.conditions))
+            .cloned()
+            .collect();
+        let script = plan
+            .scripts
+            .iter()
+            .filter_map(|&idx| self.scripts.get(idx as usize))
+            .find(|script| heads.allow(&script.conditions));
+        (headers, bodies, script)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rewrite_url(
+        &self,
+        url: &str,
+        heads: &Heads<'_>,
+    ) -> Option<(&UrlRewrite, String)> {
+        let scan = self.scan_request(url);
+        self.rewrite_url_from(&scan, url, heads)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn map_local(&self, url: &str, heads: &Heads<'_>) -> Option<&MapLocal> {
+        let scan = self.scan_request(url);
+        self.map_local_from(&scan, url, heads)
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_mock(&self, url: &str, heads: &Heads<'_>) -> Option<&MapLocal> {
-        first_local(self.request_mock_candidates(url), url, heads)
+        let scan = self.scan_request(url);
+        self.request_mock_from(&scan, url, heads)
     }
 
     /// The header rewrites for an exchange, picked before any of them runs so that each
     /// condition reads the head as the phase began.
+    #[cfg(test)]
     pub(crate) fn header_rewrites_for(
         &self,
         url: &str,
         response: bool,
         heads: &Heads<'_>,
     ) -> Vec<&HeaderRewrite> {
-        self.header_rewrite_candidates(url)
-            .filter(|rule| rule.response == response && rule.pattern.is_match(url))
-            .filter(|rule| heads.allow(&rule.conditions))
-            .collect()
+        if response {
+            let plan = self.prepare_response(url);
+            self.response_rules_from(&plan, heads).0
+        } else {
+            let scan = self.scan_request(url);
+            self.request_header_rewrites_from(&scan, url, heads)
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn body_rewrites_for(
         &self,
         url: &str,
         response: bool,
         heads: &Heads<'_>,
     ) -> Vec<Arc<BodyRewrite>> {
-        self.body_rewrite_candidates(url)
-            .filter(|rule| rule.response == response && rule.pattern.is_match(url))
-            .filter(|rule| heads.allow(&rule.conditions))
-            .cloned()
-            .collect()
+        if response {
+            let plan = self.prepare_response(url);
+            self.response_rules_from(&plan, heads).1
+        } else {
+            let scan = self.scan_request(url);
+            self.request_body_rewrites_from(&scan, url, heads)
+        }
     }
 
     /// The first script whose URL and conditions match; one whose conditions do not
     /// leaves the turn to the next.
+    #[cfg(test)]
     pub(crate) fn script_for(
         &self,
         url: &str,
         response: bool,
         heads: &Heads<'_>,
     ) -> Option<&std::sync::Arc<Script>> {
-        self.script_candidates(url)
-            .find(|script| script.matches_http(url, response) && heads.allow(&script.conditions))
+        if response {
+            let plan = self.prepare_response(url);
+            self.response_rules_from(&plan, heads).2
+        } else {
+            let scan = self.scan_request(url);
+            self.request_script_from(&scan, url, heads)
+        }
     }
 }
 
@@ -823,7 +954,7 @@ mod tests {
         )
         .unwrap();
         assert!(jq.conditions.response.is_some() && jq.conditions.request.is_some());
-        assert_eq!(jq.apply(r#"{"ad":true}"#.to_string()), r#"{"ad":false}"#);
+        assert_eq!(jq.apply(Cow::Borrowed(r#"{"ad":true}"#)), r#"{"ad":false}"#);
         for line in [
             r"http-request ^a response-head x a b",
             r"http-response ^a request-head x",
@@ -884,7 +1015,7 @@ mod tests {
             r#"http-response ^https://a\.test "\"ad\":true" "\"ad\":false" ^line$ replaced"#,
         )
         .unwrap();
-        let got = rule.apply("{\"ad\":true}\nline\nkeep line".to_string());
+        let got = rule.apply(Cow::Borrowed("{\"ad\":true}\nline\nkeep line"));
         assert_eq!(got, "{\"ad\":false}\nreplaced\nkeep line");
         for line in [
             "http-response ^a only",
@@ -938,10 +1069,35 @@ mod tests {
         assert_eq!(small.body.bytes().len(), LOCAL_PIECE);
         let large = local(r#"^https://a\.test/x data="large""#, dir.path()).unwrap();
         assert!(
-            matches!(&large.body, LocalBody::File(path) if *path == dir.path().join("large")),
+            matches!(&large.body, LocalBody::File { path, .. } if *path == dir.path().join("large")),
             "{:?}",
             large.body
         );
+    }
+
+    #[test]
+    fn a_file_is_hashed_piece_by_piece_and_a_large_map_local_file_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = ResourceDir::from_dir(dir.path());
+        let content: Vec<u8> = (0..LOCAL_PIECE * 3 + 7)
+            .map(|at| (at % 251) as u8)
+            .collect();
+        std::fs::write(dir.path().join("large"), &content).unwrap();
+        std::fs::write(dir.path().join("small"), b"small").unwrap();
+        let whole: [u8; 32] = Sha256::digest(&content).into();
+        assert_eq!(
+            resource_digest(&res, "file", "large"),
+            Ok(ResourceSeen::Content(whole))
+        );
+        assert_eq!(
+            local_file_seen(&res, "large"),
+            Ok(ResourceSeen::ReadAtAnswer)
+        );
+        assert_eq!(
+            local_file_seen(&res, "small"),
+            Ok(ResourceSeen::Content(Sha256::digest(b"small").into()))
+        );
+        assert!(local_file_seen(&res, "gone").is_err());
     }
 
     #[test]
@@ -967,6 +1123,25 @@ mod tests {
         assert_eq!(rule.body.bytes(), b"raw");
         assert_eq!(rule.header.get("content-type").unwrap(), "text/x");
 
+        let via_parent = local(
+            r#"^https://a\.test/x data-type=file data="sub/../a.json""#,
+            &resources,
+        )
+        .unwrap();
+        assert_eq!(via_parent.body.bytes(), br#"{"ok":1}"#);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(resources.join("sub"), resources.join("dirlink")).unwrap();
+            assert!(
+                local(
+                    r#"^https://a\.test/x data-type=file data="dirlink/b""#,
+                    &resources,
+                )
+                .is_err()
+            );
+        }
+
         let secret = home.path().join("secret.txt").display().to_string();
         for data in [
             "../secret.txt",
@@ -989,5 +1164,108 @@ mod tests {
                 "{data}"
             );
         }
+    }
+
+    #[test]
+    fn header_replace_regex_keeps_values_on_zero_match_and_still_reports_presence() {
+        let rule = parse_header_rewrite(
+            r"http-response ^https://a\.test/ header-replace-regex X-Tag foo bar",
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        assert!(!rule.apply(&mut headers));
+        headers.append("X-Tag", HeaderValue::from_static("alpha"));
+        headers.append("X-Tag", HeaderValue::from_static("beta"));
+        assert!(rule.apply(&mut headers));
+        let vals: Vec<&str> = headers
+            .get_all("x-tag")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(vals, vec!["alpha", "beta"]);
+        headers.append("X-Tag", HeaderValue::from_static("foo-baz"));
+        assert!(rule.apply(&mut headers));
+        let vals: Vec<&str> = headers
+            .get_all("x-tag")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(vals, vec!["alpha", "beta", "bar-baz"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_mitm_resources_refuse_hard_links_and_symlink_parents() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        use concord_platform::HomeDir;
+
+        let home_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let res_path = home_dir.path().join("mitm/resources");
+        std::fs::create_dir_all(&res_path).unwrap();
+
+        std::fs::write(res_path.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(res_path.join("ok.b64"), b"aGVsbG8=").unwrap();
+        std::fs::write(res_path.join("ok.jq"), b".a = 1").unwrap();
+        std::fs::write(home_dir.path().join("secret.txt"), b"c2VjcmV0").unwrap();
+        std::fs::write(home_dir.path().join("secret.jq"), b".secret").unwrap();
+        std::fs::hard_link(
+            home_dir.path().join("secret.txt"),
+            res_path.join("hard.txt"),
+        )
+        .unwrap();
+        std::fs::hard_link(home_dir.path().join("secret.jq"), res_path.join("hard.jq")).unwrap();
+        std::fs::write(outside.path().join("ext.txt"), b"escaped").unwrap();
+        symlink(outside.path(), res_path.join("linkdir")).unwrap();
+
+        let meta = std::fs::metadata(home_dir.path()).unwrap();
+        let home = Arc::new(HomeDir::with_owner(home_dir.path(), meta.uid(), meta.gid()));
+        let res = ResourceDir::new(home, res_path);
+
+        let raw_ok = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="ok.txt""#,
+            false,
+        )
+        .unwrap();
+        assert!(compile_map_local(&raw_ok, &res, &mut Vec::new()).is_ok());
+
+        let raw_hard = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="hard.txt""#,
+            false,
+        )
+        .unwrap();
+        assert!(
+            compile_map_local(&raw_hard, &res, &mut Vec::new()).is_err(),
+            "hard-linked map-local file must be rejected when elevated"
+        );
+
+        let mut b64_hard = raw_hard.clone();
+        b64_hard.body = MapLocalBody::File { base64: true };
+        assert!(
+            compile_map_local(&b64_hard, &res, &mut Vec::new()).is_err(),
+            "hard-linked base64 map-local file must be rejected when elevated"
+        );
+
+        let raw_link_parent = concord_config::mitm::parse_map_local(
+            r#"^https://a\.test/x data-type=file data="linkdir/ext.txt""#,
+            false,
+        )
+        .unwrap();
+        assert!(compile_map_local(&raw_link_parent, &res, &mut Vec::new()).is_err());
+
+        let mut jq_def =
+            concord_config::mitm::parse_body_rewrite(r"http-response-jq ^https://a\.test/ '.'")
+                .unwrap();
+        jq_def.action = BodyActionDef::JqFile("ok.jq".into());
+        assert!(compile_body_rewrite(&jq_def, &res, &mut Vec::new()).is_ok());
+        jq_def.action = BodyActionDef::JqFile("hard.jq".into());
+        assert!(
+            compile_body_rewrite(&jq_def, &res, &mut Vec::new()).is_err(),
+            "hard-linked jq file must be rejected when elevated"
+        );
+
+        assert!(read_resource(&res, "script-path", "hard.txt").is_err());
+        assert!(read_resource(&res, "script-path", "linkdir/ext.txt").is_err());
     }
 }

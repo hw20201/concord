@@ -67,7 +67,9 @@ applies a profile with `config.apply`, and opens listeners and TUN with `engine.
 `connection`, `log`, `dns`, `route`, `events`, `proxy`) are opened with a `*.watch` call and paced by the host's credit;
 each declares one policy (`latest`, `drop_oldest`, `resync`) and never blocks core work. The `log` stream's lowest level
 is `debug`: release builds of `concord` and `libconcord.so` compile out `trace` records, Concord's and its dependencies'
-(`tracing` and `log` with `release_max_level_debug`), and other builds send them as `debug`. Engine state and the route
+(`tracing` and `log` with `release_max_level_debug`), and other builds send them as `debug`. A `log.watch` stops at
+the higher of its `level` and the profile's `log-level`, unless it sets `ignoreLogLevel`, as the controller's
+`/logs` does to match mihomo, whose subscribers get every entry. Engine state and the route
 counters are the Core's; the host keeps no shadow copy.
 
 ## External Controller And State Sync
@@ -87,6 +89,8 @@ that lets a dashboard in keeps its own copy in step:
 
 1. Open `events.watch` with `state: true`, then call `config.general`. Take its `selections` and settings as the
    current state and its `seq` as the last change they include; drop any `stateChanged` with a `seq` at or below it.
+   When `fellBack` is `true`, the built-in empty fallback is in force after a rejected apply: still advance the seen
+   `seq` to drop stale events, but do not adopt the fallback's general settings or selections over the host's own.
 2. Apply every later `stateChanged` in order, whatever its `origin`: a `selected` sets or clears one pick, a
    `general` sets the fields it carries, an `applied` means a `config.apply` replaced the picks with its `selection`.
    Changes the host made itself come back too, with `origin: host`. A fallback group that drops a pick because
@@ -125,7 +129,10 @@ events are gone, so the host change lands in the same commit as the core it embe
 | Variable | When | Effect |
 |---|---|---|
 | `CONCORD_PRODUCT_NAME` | Build | The name end users see: the generated MITM CA's subject and organisation (`<name> CA XXXXXXXX`) and the Android TUN device. Default `Concord`. Read with `option_env!`, so changing it rebuilds |
+| `CONCORD_TSNET_SHA256` | Build | Pins the Tailscale library (`crates/tsnet/go`) to this SHA-256. A host that starts the core with privileges sets it, as the library is loaded into that process: the core checks the bytes and loads them from an anonymous memfd on Linux, elsewhere from a directory it creates for itself (0700, or on Windows a protected DACL for SYSTEM, Administrators and the owner) and clears at the next start. That directory goes in the temporary directory (for the SYSTEM account a Windows Helper runs the core as, `C:\Windows\SystemTemp` whatever the environment says), except in a core running as root for another user (setuid root, FlClash's TUN mode on macOS), whose `TMPDIR` its caller chose: there it goes in root's own temporary directory (on macOS under `/var/folders`), the library does not load unless that directory and every one above it belong to root and nobody else may write them, and only the library beside the executable (on macOS also in `../Frameworks`) is a candidate, not `CONCORD_TSNET_LIB` or the bare name. Those can still be the caller's on macOS, through a writable bundle or a link to the core, so a candidate must be a regular file and a mismatch there does not report the hash found. A library that does not match fails every tailscale dial; no other candidate is tried. Unset, the library loads unchecked |
 | `CONCORD_DEBUG` | Run | Any value also writes errors to standard error |
+| `CONCORD_HOME_OWNER_SID` | Run (Windows) | Interactive user SID (`S-1-5-21-...` or Entra ID `S-1-12-1-...`, never a service or well-known privileged SID) of the host user when an elevated Windows service starts the core. With it set, `HomeDir::validate_root` accepts only a real directory owned by that SID (or owned by `BUILTIN\Administrators` with an explicit Allow ACE naming that SID with directory write and no matching Deny ACE) and refuses foreign-owned files for in-place modification |
+| `TOKIO_WORKER_THREADS` | Run | The desktop binary's runtime worker count; unset, it is the number of CPUs the process may run on |
 | `BORING_BSSL_RUST_CPPLIB=c++_static` | Android build | Links BoringSSL against the NDK's static C++ runtime |
 | `AWS_LC_SYS_NO_JITTER_ENTROPY` | Build | Workspace default `1` disables AWS-LC's optional CPU jitter entropy collector; `0` restores the dependency default |
 | `CFLAGS_<target>`, `CXXFLAGS_<target>` with `-DNDEBUG` | Release build | Compiles the C dependencies without their `assert`s |
@@ -142,4 +149,6 @@ Workspace builds use non-FIPS `aws-lc-sys`. Its OS entropy path avoids jitter co
 process's first random request, including the first TLS connection. This setting affects every AWS-LC caller;
 BoringSSL is separate. The DRBG is still seeded by the operating system and uses hardware randomness for
 personalization when available. Without it, the extra input also comes from the OS, so upstream's two independent
-entropy sources are no longer guaranteed. This is an entropy-source policy choice, not a FIPS configuration.
+entropy sources are no longer guaranteed. This is an entropy-source policy choice, not a FIPS configuration. With
+the collector on, TLS-based protocols took about 53 ms to start; with it off, about 16 ms (Go: 34 ms).
+Recheck that the setting still takes effect when `aws-lc-sys` is upgraded.

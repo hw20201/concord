@@ -1,13 +1,178 @@
+pub mod framed;
+mod string_map;
+pub use string_map::StringMapFile;
 #[cfg(unix)]
 mod reclaim;
 #[cfg(unix)]
 mod secure;
+#[cfg(any(windows, test))]
+mod win_policy;
+#[cfg(windows)]
+mod win_secure;
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Identifies whether a caller-supplied file path crosses an embedded host boundary or comes
+/// from a standalone CLI / direct library call.
+#[derive(Clone, Debug)]
+pub enum CallerScope {
+    /// Standalone CLI (`concord -t`, `concord run`) or direct library/test call without an
+    /// embedded host boundary: always uses ordinary filesystem reads.
+    Standalone,
+    /// Embedded host core (`Control::host_owned() == true`): if `Some(home)` and elevated,
+    /// confines strictly inside `home` via handle-relative `HomeDir` I/O; if `None` while
+    /// elevated (`elevated_uninit || HomeDir::process_is_elevated()`), fails closed with
+    /// `PermissionDenied`; when unprivileged, preserves ordinary reads (external paths and
+    /// shared-store symlinks).
+    Embedded {
+        home: Option<Arc<HomeDir>>,
+        elevated_uninit: bool,
+    },
+}
+
+enum ResolvedScope<'a> {
+    Confined(&'a HomeDir),
+    Plain,
+}
+
+impl CallerScope {
+    pub fn embedded(home: Option<Arc<HomeDir>>, elevated_uninit: bool) -> Self {
+        CallerScope::Embedded {
+            home,
+            elevated_uninit,
+        }
+    }
+
+    fn resolve(&self) -> io::Result<ResolvedScope<'_>> {
+        match self {
+            CallerScope::Standalone => Ok(ResolvedScope::Plain),
+            CallerScope::Embedded {
+                home: Some(home), ..
+            } if home.is_elevated() => Ok(ResolvedScope::Confined(home)),
+            CallerScope::Embedded { home: Some(_), .. } => Ok(ResolvedScope::Plain),
+            CallerScope::Embedded {
+                home: None,
+                elevated_uninit,
+            } if *elevated_uninit || HomeDir::process_is_elevated() => Err(invalid(
+                "elevated process requires an initialized home directory",
+            )),
+            CallerScope::Embedded { home: None, .. } => Ok(ResolvedScope::Plain),
+        }
+    }
+}
+
+/// A confined entry opened for reading via [`HomeDir::open_read_entry`].
+pub enum HomeEntry {
+    File { file: File, meta: Metadata },
+    Dir(HomeReadDir),
+}
+
+/// A confined directory opened for reading via [`HomeDir::open_read_entry`].
+///
+/// Listing directory children is deferred until [`Self::read_entries`] is called so callers that
+/// only need metadata (e.g. redirects, `index.html` checks, or `304 Not Modified`) avoid walking
+/// the directory.
+pub struct HomeReadDir {
+    meta: Metadata,
+    inner: HomeReadDirInner,
+}
+
+enum HomeReadDirInner {
+    Path(PathBuf),
+    #[cfg(unix)]
+    Unix(secure::DirStream),
+    #[cfg(windows)]
+    Windows(File),
+}
+
+impl HomeReadDir {
+    pub fn metadata(&self) -> &Metadata {
+        &self.meta
+    }
+
+    pub fn read_entries(self) -> io::Result<Vec<(String, bool)>> {
+        match self.inner {
+            HomeReadDirInner::Path(path) => {
+                let mut entries = Vec::new();
+                for entry in std::fs::read_dir(path)? {
+                    let entry = entry?;
+                    let is_dir = match entry.file_type() {
+                        Ok(ft) => ft.is_dir(),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    };
+                    entries.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
+                }
+                Ok(entries)
+            }
+            #[cfg(unix)]
+            HomeReadDirInner::Unix(stream) => Ok(stream
+                .list_entries()?
+                .into_iter()
+                .map(|(name, is_dir)| (name.to_string_lossy().into_owned(), is_dir))
+                .collect()),
+            #[cfg(windows)]
+            HomeReadDirInner::Windows(file) => Ok(win_secure::list_children_with_type(&file)?
+                .into_iter()
+                .map(|(name, is_dir)| (name.to_string_lossy().into_owned(), is_dir))
+                .collect()),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Backend {
+    Plain,
+    #[cfg(unix)]
+    Unix(secure::Owner),
+    #[cfg(windows)]
+    Windows(win_secure::Guard),
+}
+
+enum Resolved<'a> {
+    Plain(PathBuf),
+    #[cfg(unix)]
+    Unix {
+        base: PathBuf,
+        names: Vec<OsString>,
+        owner: &'a secure::Owner,
+    },
+    #[cfg(windows)]
+    Windows {
+        base: PathBuf,
+        names: Vec<OsString>,
+        guard: &'a win_secure::Guard,
+    },
+}
+
+impl Backend {
+    fn detect() -> Self {
+        #[cfg(unix)]
+        if let Some(owner) = secure::Owner::detect() {
+            return Self::Unix(owner);
+        }
+        #[cfg(windows)]
+        if let Some(guard) = win_secure::Guard::detect() {
+            return Self::Windows(guard);
+        }
+        Self::Plain
+    }
+
+    fn is_elevated(&self) -> bool {
+        match self {
+            Self::Plain => false,
+            #[cfg(unix)]
+            Self::Unix(_) => true,
+            #[cfg(windows)]
+            Self::Windows(_) => true,
+        }
+    }
+}
 
 /// Every file the core writes goes through here, so a core running with elevated
 /// privileges cannot be steered by a symlink or hard link planted in the home
@@ -15,9 +180,64 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug)]
 pub struct HomeDir {
     root: PathBuf,
-    #[cfg(unix)]
-    owner: Option<secure::Owner>,
+    alias: Option<PathBuf>,
+    backend: Backend,
     counter: AtomicU64,
+}
+
+#[cfg(unix)]
+pub(super) fn is_unsupported_dir_sync(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) || err.raw_os_error() == Some(libc::EINVAL)
+        || err.raw_os_error() == Some(libc::ENOTSUP)
+        || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> io::Result<()> {
+    match File::open(parent)?.sync_all() {
+        Err(err) if is_unsupported_dir_sync(&err) => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Why an atomic write failed, by whether it replaced the file.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplaceError {
+    #[error("the file was not replaced")]
+    Kept(#[source] io::Error),
+    /// A power loss may undo the replacement.
+    #[error("the file was replaced, but its directory was not synced")]
+    Unsynced(#[source] io::Error),
+}
+
+impl From<ReplaceError> for io::Error {
+    fn from(failed: ReplaceError) -> io::Error {
+        match failed {
+            ReplaceError::Kept(err) | ReplaceError::Unsynced(err) => err,
+        }
+    }
+}
+
+/// The last two steps of an atomic write, after the temporary file was `renamed` over the
+/// target or failed to be.
+fn settle(
+    renamed: io::Result<()>,
+    discard: impl FnOnce(),
+    sync: impl FnOnce() -> io::Result<()>,
+) -> Result<(), ReplaceError> {
+    if let Err(err) = renamed {
+        discard();
+        return Err(ReplaceError::Kept(err));
+    }
+    sync().map_err(ReplaceError::Unsynced)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -51,46 +271,125 @@ fn normalize(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-impl HomeDir {
-    /// Whether a file a profile names must pass [`confine`](Self::confine); mihomo's Android
-    /// build lets it lie anywhere (`constant/path.go::IsSafePath`).
-    pub const CONFINES_PROFILE_FILES: bool = !cfg!(target_os = "android");
+pub fn is_setuid_elevated_for(euid: u32, uid: u32) -> bool {
+    euid == 0 && uid != 0
+}
 
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+pub fn is_setuid_elevated() -> bool {
+    #[cfg(unix)]
+    {
+        secure::Owner::detect().is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+impl HomeDir {
+    fn from_backend(root: impl Into<PathBuf>, backend: Backend) -> Self {
         HomeDir {
             root: root.into(),
-            #[cfg(unix)]
-            owner: secure::Owner::detect(),
+            alias: None,
+            backend,
             counter: AtomicU64::new(0),
+        }
+    }
+
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::from_backend(root, Backend::detect())
+    }
+
+    pub fn validate_root(&mut self) -> io::Result<()> {
+        match &mut self.backend {
+            Backend::Plain => Ok(()),
+            #[cfg(unix)]
+            Backend::Unix(owner) => {
+                use std::os::unix::fs::MetadataExt;
+                let not_owned = || invalid("home directory is not owned by the invoking user");
+                let link = std::fs::symlink_metadata(&self.root).map_err(|_| not_owned())?;
+                let resolved = std::fs::canonicalize(&self.root).map_err(|_| not_owned())?;
+                let target = std::fs::metadata(&resolved).map_err(|_| not_owned())?;
+                if link.uid() != owner.uid || !target.is_dir() || target.uid() != owner.uid {
+                    return Err(not_owned());
+                }
+                if link.file_type().is_symlink() {
+                    self.alias = normalize(&self.root);
+                    self.root = resolved;
+                }
+                Ok(())
+            }
+            #[cfg(windows)]
+            Backend::Windows(guard) => guard.validate_root(&self.root),
         }
     }
 
     #[cfg(unix)]
     pub fn with_owner(root: impl Into<PathBuf>, uid: u32, gid: u32) -> Self {
-        HomeDir {
-            root: root.into(),
-            owner: Some(secure::Owner { uid, gid }),
-            counter: AtomicU64::new(0),
-        }
+        Self::from_backend(root, Backend::Unix(secure::Owner { uid, gid }))
+    }
+
+    #[cfg(windows)]
+    pub fn with_windows_guard(
+        root: impl Into<PathBuf>,
+        owner_sid: Option<&str>,
+    ) -> io::Result<Self> {
+        Ok(Self::from_backend(
+            root,
+            Backend::Windows(win_secure::Guard::for_testing(owner_sid)?),
+        ))
+    }
+
+    #[cfg(windows)]
+    pub fn unprivileged(root: impl Into<PathBuf>) -> Self {
+        Self::from_backend(root, Backend::Plain)
+    }
+
+    #[cfg(windows)]
+    pub fn current_windows_sid() -> io::Result<String> {
+        win_secure::Guard::current_process_sid()
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// Returns whether the current process itself is running with elevated desktop privileges
+    /// (Unix setuid-root / Linux Helper `euid=0` with non-root real uid, or Windows elevated /
+    /// `SYSTEM` / active Administrators token).
+    pub fn process_is_elevated() -> bool {
+        Backend::detect().is_elevated()
+    }
+
     pub fn is_elevated(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.owner.is_some()
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        self.backend.is_elevated()
     }
 
     pub fn join(&self, relative: impl AsRef<Path>) -> PathBuf {
         self.root.join(relative)
+    }
+
+    fn strip_home_prefix<'a>(&self, normalized: &'a Path) -> io::Result<(PathBuf, &'a Path)> {
+        let lexical_root =
+            normalize(&self.root).ok_or_else(|| invalid("invalid home directory"))?;
+        let real_root = std::fs::canonicalize(&self.root).ok();
+        if let Some((base, rel)) = std::iter::once(&lexical_root)
+            .chain(real_root.as_ref())
+            .find_map(|base| {
+                normalized
+                    .strip_prefix(base)
+                    .ok()
+                    .map(|rel| (base.clone(), rel))
+            })
+        {
+            return Ok((base, rel));
+        }
+        if let Some(alias) = self.alias.as_ref()
+            && let Ok(rel) = normalized.strip_prefix(alias)
+        {
+            return Ok((real_root.unwrap_or(lexical_root), rel));
+        }
+        Err(invalid("path is outside the home directory"))
     }
 
     /// The path made absolute and normalized, if it stays inside the home directory
@@ -103,13 +402,7 @@ impl HomeDir {
         };
         let normalized =
             normalize(&candidate).ok_or_else(|| invalid("path escapes the home directory"))?;
-        let lexical_root =
-            normalize(&self.root).ok_or_else(|| invalid("invalid home directory"))?;
-        let real_root = std::fs::canonicalize(&self.root).ok();
-        let (base, relative) = std::iter::once(&lexical_root)
-            .chain(real_root.as_ref())
-            .find_map(|base| normalized.strip_prefix(base).ok().map(|rel| (base, rel)))
-            .ok_or_else(|| invalid("path is outside the home directory"))?;
+        let (base, relative) = self.strip_home_prefix(&normalized)?;
 
         let mut walked = base.clone();
         for component in relative.components() {
@@ -126,19 +419,54 @@ impl HomeDir {
         Ok(base.join(relative))
     }
 
-    #[cfg(unix)]
+    pub fn confine_profile_file(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
+        let confined = self.confine(path)?;
+        let (_, relative) = self.strip_home_prefix(&confined)?;
+        if let Some(first) = relative.components().next() {
+            let text = first.as_os_str().to_string_lossy();
+            let lower = text.to_ascii_lowercase();
+            if lower == "mitm"
+                || lower.starts_with("database.sqlite")
+                || lower == "shared_preferences.json"
+            {
+                return Err(invalid("profile cannot access protected host state"));
+            }
+        }
+        Ok(confined)
+    }
+
+    /// Removes a directory tree without following symlinks or junctions, using handle-relative
+    /// traversal when elevated so intermediate components cannot be swapped after `confine`.
+    pub fn remove_dir_confined(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => match std::fs::remove_dir_all(confined) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+            #[cfg(unix)]
+            Resolved::Unix { base, names, .. } => secure::remove_dir_all(&base, &names),
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::remove_dir_all(&base, &names, guard)
+            }
+        }
+    }
+
+    pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => std::fs::remove_dir(confined),
+            #[cfg(unix)]
+            Resolved::Unix { base, names, .. } => secure::remove_dir(&base, &names),
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::remove_dir(&base, &names, guard)
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
     fn relative_components(&self, confined: &Path) -> io::Result<(PathBuf, Vec<OsString>)> {
-        let lexical = normalize(&self.root).ok_or_else(|| invalid("invalid home directory"))?;
-        let real = std::fs::canonicalize(&self.root).ok();
-        let (base, rel) = std::iter::once(&lexical)
-            .chain(real.as_ref())
-            .find_map(|base| {
-                confined
-                    .strip_prefix(base)
-                    .ok()
-                    .map(|rel| (base.clone(), rel))
-            })
-            .ok_or_else(|| invalid("path is outside the home directory"))?;
+        let (base, rel) = self.strip_home_prefix(confined)?;
         let names = rel
             .components()
             .map(|c| c.as_os_str().to_os_string())
@@ -146,35 +474,129 @@ impl HomeDir {
         Ok((base, names))
     }
 
-    pub fn create_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        let confined = self.confine(path)?;
-        #[cfg(unix)]
-        if let Some(owner) = self.owner {
-            let (base, names) = self.relative_components(&confined)?;
-            secure::open_dir(&base, &names, Some(owner))?;
-            return Ok(());
+    fn resolve(&self, path: impl AsRef<Path>) -> io::Result<Resolved<'_>> {
+        self.resolve_confined(self.confine(path)?)
+    }
+
+    fn resolve_confined(&self, confined: PathBuf) -> io::Result<Resolved<'_>> {
+        match &self.backend {
+            Backend::Plain => Ok(Resolved::Plain(confined)),
+            #[cfg(unix)]
+            Backend::Unix(owner) => {
+                let (base, names) = self.relative_components(&confined)?;
+                Ok(Resolved::Unix { base, names, owner })
+            }
+            #[cfg(windows)]
+            Backend::Windows(guard) => {
+                let (base, names) = self.relative_components(&confined)?;
+                Ok(Resolved::Windows { base, names, guard })
+            }
         }
-        std::fs::create_dir_all(confined)
+    }
+
+    pub fn create_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => std::fs::create_dir_all(confined),
+            #[cfg(unix)]
+            Resolved::Unix { base, names, owner } => {
+                secure::open_dir(&base, &names, Some(*owner))?;
+                Ok(())
+            }
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::create_dir_all(&base, &names, guard)
+            }
+        }
+    }
+
+    /// Reads a caller-supplied file according to `scope`.
+    ///
+    /// - [`CallerScope::Standalone`]: reads `path` directly via [`std::fs::read`].
+    /// - [`CallerScope::Embedded`]: when `home` is `Some(home)` and elevated, confines strictly
+    ///   inside `home` via [`Self::read`]; when `home` is `None` and elevated
+    ///   (`elevated_uninit || Self::process_is_elevated()`), fails closed with `PermissionDenied`;
+    ///   when unprivileged, preserves [`std::fs::read`] (supporting external paths and symlinks
+    ///   to shared stores such as `/nix/store`).
+    pub fn read_scoped(scope: &CallerScope, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        match scope.resolve()? {
+            ResolvedScope::Confined(home) => home.read(path),
+            ResolvedScope::Plain => std::fs::read(path),
+        }
+    }
+
+    /// Opens a caller-supplied file for reading using this initialized embedded `HomeDir`.
+    pub fn open_caller(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        if self.is_elevated() {
+            self.open_read(path)
+        } else {
+            File::open(path)
+        }
+    }
+
+    /// Reads a caller-supplied file using this initialized embedded `HomeDir`.
+    pub fn read_caller(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        if self.is_elevated() {
+            self.read(path)
+        } else {
+            std::fs::read(path)
+        }
+    }
+
+    pub fn open_read(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => File::open(confined),
+            #[cfg(unix)]
+            Resolved::Unix { base, names, .. } => secure::open_read(&base, &names),
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => win_secure::open_read(&base, &names, guard),
+        }
+    }
+
+    pub fn open_read_entry(&self, path: impl AsRef<Path>) -> io::Result<HomeEntry> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => {
+                let meta = std::fs::metadata(&confined)?;
+                if meta.is_dir() {
+                    // Confirm readability up front without eagerly scanning entries.
+                    let _ = std::fs::read_dir(&confined)?;
+                    return Ok(HomeEntry::Dir(HomeReadDir {
+                        meta,
+                        inner: HomeReadDirInner::Path(confined),
+                    }));
+                }
+                let file = File::open(&confined)?;
+                let meta = file.metadata()?;
+                Ok(HomeEntry::File { file, meta })
+            }
+            #[cfg(unix)]
+            Resolved::Unix { base, names, .. } => secure::open_read_entry(&base, &names),
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::open_read_entry(&base, &names, guard)
+            }
+        }
     }
 
     pub fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-        let confined = self.confine(path)?;
-        #[cfg(unix)]
-        if self.owner.is_some() {
-            let (base, names) = self.relative_components(&confined)?;
-            return secure::read_file(&base, &names);
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => std::fs::read(confined),
+            #[cfg(unix)]
+            Resolved::Unix { base, names, .. } => secure::read_file(&base, &names),
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => win_secure::read_file(&base, &names, guard),
         }
-        std::fs::read(confined)
     }
 
     pub fn remove_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        let confined = self.confine(path)?;
-        #[cfg(unix)]
-        if self.owner.is_some() {
-            let (base, names) = self.relative_components(&confined)?;
-            return secure::remove_file(&base, &names);
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => std::fs::remove_file(confined),
+            #[cfg(unix)]
+            Resolved::Unix { base, names, .. } => secure::remove_file(&base, &names),
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::remove_file(&base, &names, guard)
+            }
         }
-        std::fs::remove_file(confined)
     }
 
     pub fn write_atomic(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
@@ -190,6 +612,19 @@ impl HomeDir {
         })
     }
 
+    /// [`write_private`](Self::write_private) that tells a failure which kept the old file
+    /// from one that came after the new file was in place.
+    pub fn replace_private(
+        &self,
+        path: impl AsRef<Path>,
+        bytes: &[u8],
+    ) -> Result<(), ReplaceError> {
+        self.replace_with(path.as_ref(), |file| {
+            restrict_to_owner(file)?;
+            file.write_all(bytes)
+        })
+    }
+
     /// Streams into a temporary file beside the target, then renames it over the
     /// target, so a reader sees the old file or the whole new one.
     pub fn write_atomic_with(
@@ -197,37 +632,146 @@ impl HomeDir {
         path: impl AsRef<Path>,
         fill: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
-        let confined = self.confine(path)?;
+        Ok(self.replace_with(path.as_ref(), fill)?)
+    }
+
+    fn replace_with(
+        &self,
+        path: &Path,
+        fill: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<(), ReplaceError> {
+        let kept = ReplaceError::Kept;
+        let confined = self.confine(path).map_err(kept)?;
         let name = confined
             .file_name()
-            .ok_or_else(|| invalid("path has no file name"))?
+            .ok_or_else(|| kept(invalid("path has no file name")))?
             .to_string_lossy()
             .into_owned();
         let temp = self.temp_name(&name);
-        #[cfg(unix)]
-        if let Some(owner) = self.owner {
-            let (base, names) = self.relative_components(&confined)?;
-            return secure::write_file(&base, &names, &temp, owner, fill);
+        match self.resolve_confined(confined).map_err(kept)? {
+            Resolved::Plain(confined) => {
+                let parent = confined
+                    .parent()
+                    .ok_or_else(|| kept(invalid("path has no parent")))?;
+                std::fs::create_dir_all(parent).map_err(kept)?;
+                let temp_path = parent.join(&temp);
+                let renamed = (|| {
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temp_path)?;
+                    fill(&mut file)?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(&temp_path, &confined)
+                })();
+                let discard = || drop(std::fs::remove_file(&temp_path));
+                settle(renamed, discard, || sync_parent_dir(parent))
+            }
+            #[cfg(unix)]
+            Resolved::Unix { base, names, owner } => {
+                secure::write_file(&base, &names, &temp, *owner, fill)
+            }
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::write_file(&base, &names, &temp, guard, fill).map_err(kept)
+            }
         }
-        let parent = confined
-            .parent()
-            .ok_or_else(|| invalid("path has no parent"))?;
-        std::fs::create_dir_all(parent)?;
-        let temp_path = parent.join(&temp);
-        let written = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
-            fill(&mut file)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temp_path, &confined)
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
+    }
+
+    pub fn append_data(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => {
+                let mut file = OpenOptions::new().append(true).open(&confined)?;
+                if !file.metadata()?.is_file() {
+                    return Err(invalid("not a regular file"));
+                }
+                file.write_all(bytes)?;
+                file.sync_data()
+            }
+            #[cfg(unix)]
+            Resolved::Unix { base, names, owner } => {
+                secure::append_file(&base, &names, *owner, bytes)
+            }
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::append_file(&base, &names, guard, bytes)
+            }
         }
-        written
+    }
+
+    pub fn truncate_file(&self, path: impl AsRef<Path>, len: u64) -> io::Result<()> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => {
+                let file = OpenOptions::new().write(true).open(&confined)?;
+                if !file.metadata()?.is_file() {
+                    return Err(invalid("not a regular file"));
+                }
+                file.set_len(len)?;
+                file.sync_data()
+            }
+            #[cfg(unix)]
+            Resolved::Unix { base, names, owner } => {
+                secure::truncate_file(&base, &names, *owner, len)
+            }
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::truncate_file(&base, &names, guard, len)
+            }
+        }
+    }
+
+    pub fn touch(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => {
+                let file = OpenOptions::new().write(true).open(&confined)?;
+                if !file.metadata()?.is_file() {
+                    return Err(invalid("not a regular file"));
+                }
+                file.set_modified(std::time::SystemTime::now())
+            }
+            #[cfg(unix)]
+            Resolved::Unix { base, names, owner } => secure::touch_file(&base, &names, *owner),
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::touch_file(&base, &names, guard)
+            }
+        }
+    }
+
+    /// Creates a readable/writable anonymous temporary file inside `dir` under the home
+    /// directory. The entry is removed on creation (Unix) or on handle close (Windows).
+    pub fn create_temp_file(&self, dir: impl AsRef<Path>) -> io::Result<File> {
+        let target = self.resolve(dir)?;
+        let temp = self.temp_name("spill");
+        match target {
+            Resolved::Plain(confined) => {
+                #[cfg(windows)]
+                {
+                    win_secure::create_unprivileged_temp_file(&confined, &temp)
+                }
+                #[cfg(not(windows))]
+                {
+                    std::fs::create_dir_all(&confined)?;
+                    let temp_path = confined.join(&temp);
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&temp_path)?;
+                    std::fs::remove_file(&temp_path)?;
+                    Ok(file)
+                }
+            }
+            #[cfg(unix)]
+            Resolved::Unix { base, names, owner } => {
+                secure::create_temp_file(&base, &names, &temp, *owner)
+            }
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::create_temp_file(&base, &names, &temp, guard)
+            }
+        }
     }
 
     fn temp_name(&self, name: &str) -> OsString {
@@ -242,11 +786,13 @@ impl HomeDir {
     /// which only matters for files an earlier elevated core left behind; Unix alone has
     /// such owners.
     pub fn reclaim(&self) -> usize {
-        #[cfg(unix)]
-        if let Some(owner) = self.owner {
-            return reclaim::reclaim_home(&self.root, owner.uid, owner.gid);
+        match &self.backend {
+            #[cfg(unix)]
+            Backend::Unix(owner) => reclaim::reclaim_home(&self.root, owner.uid, owner.gid),
+            #[cfg(windows)]
+            Backend::Windows(_) => 0,
+            Backend::Plain => 0,
         }
-        0
     }
 }
 
@@ -258,6 +804,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = HomeDir::new(dir.path());
         (dir, home)
+    }
+
+    #[test]
+    fn a_failed_atomic_write_says_whether_the_file_was_replaced() {
+        let failed = || io::Error::other("failed");
+        let discarded = std::cell::Cell::new(false);
+        let before = settle(Err(failed()), || discarded.set(true), || Ok(()));
+        assert!(matches!(before, Err(ReplaceError::Kept(_))));
+        assert!(discarded.get());
+
+        let after = settle(Ok(()), || panic!("the file is in place"), || Err(failed()));
+        assert!(matches!(after, Err(ReplaceError::Unsynced(_))));
+        let cause = after.as_ref().err().and_then(std::error::Error::source);
+        assert_eq!(cause.map(ToString::to_string), Some(failed().to_string()));
+        assert!(settle(Ok(()), || panic!("the file is in place"), || Ok(())).is_ok());
     }
 
     #[test]
@@ -279,6 +840,22 @@ mod tests {
         for bad in ["../outside", "a/../../outside", "/etc/passwd", ".."] {
             let err = home.confine(bad).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{bad}");
+        }
+    }
+
+    #[test]
+    fn elevation_only_applies_to_root_acting_for_another_user() {
+        for (euid, uid, expected) in [
+            (0, 501, true),
+            (0, 0, false),
+            (502, 501, false),
+            (501, 501, false),
+        ] {
+            assert_eq!(
+                is_setuid_elevated_for(euid, uid),
+                expected,
+                "euid={euid}, uid={uid}",
+            );
         }
     }
 
@@ -339,5 +916,37 @@ mod tests {
         home.remove_file("a/b/c/f").unwrap();
         assert!(!dir.path().join("a/b/c/f").exists());
         assert!(home.create_dir_all("../x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_validate_root_accepts_owned_symlink_and_resolves_it() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let real = tempfile::tempdir().unwrap();
+        let holder = tempfile::tempdir().unwrap();
+        let link = holder.path().join("home-link");
+        symlink(real.path(), &link).unwrap();
+        let meta = std::fs::metadata(real.path()).unwrap();
+        let (uid, gid) = (meta.uid(), meta.gid());
+
+        let mut home = HomeDir::with_owner(&link, uid, gid);
+        home.validate_root().unwrap();
+        let canonical = std::fs::canonicalize(real.path()).unwrap();
+        assert_eq!(home.root(), canonical.as_path());
+
+        home.write_atomic("profiles/1.yaml", b"proxies: []")
+            .unwrap();
+        assert_eq!(
+            home.confine(link.join("profiles/1.yaml")).unwrap(),
+            canonical.join("profiles/1.yaml")
+        );
+        assert_eq!(
+            home.read(link.join("profiles/1.yaml")).unwrap(),
+            b"proxies: []"
+        );
+
+        let mut wrong_owner = HomeDir::with_owner(&link, uid + 1, gid);
+        assert!(wrong_owner.validate_root().is_err());
     }
 }

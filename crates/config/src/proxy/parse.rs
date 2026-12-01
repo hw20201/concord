@@ -8,6 +8,7 @@ use self::tls::{
     tls_without_reality,
 };
 mod masque;
+mod naive;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -36,6 +37,8 @@ pub const T0_PROXY_TYPES: &[&str] = &[
 pub const T1_PROXY_TYPES: &[&str] = &[
     "wireguard",
     "masque",
+    "openvpn",
+    "tailscale",
     "hysteria",
     "ssr",
     "snell",
@@ -45,15 +48,9 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "dns",
     "rematch",
     "gost-relay",
+    "naive",
 ];
-pub const T2_PROXY_TYPES: &[&str] = &[
-    "tailscale",
-    "easytier",
-    "zerotier",
-    "openvpn",
-    "sudoku",
-    "trusttunnel",
-];
+pub const T2_PROXY_TYPES: &[&str] = &["easytier", "zerotier", "sudoku", "trusttunnel"];
 
 const T2_NETWORKS: &[&str] = &["mkcp", "kcp", "mekya"];
 const T2_TLS_KEYS: &[&str] = &["restls-opts", "tlsmirror-opts"];
@@ -193,12 +190,15 @@ fn parse_typed(
         "http" => ProxyKind::Http(parse_http(f)?),
         "wireguard" => ProxyKind::WireGuard(Box::new(parse_wireguard(f)?)),
         "masque" => ProxyKind::Masque(Box::new(masque::parse(f)?)),
+        "openvpn" => ProxyKind::OpenVpn(Box::new(super::openvpn::parse(f)?)),
+        "tailscale" => ProxyKind::Tailscale(Box::new(super::tailscale::parse(f)?)),
         "hysteria" => ProxyKind::Hysteria(Box::new(parse_hysteria(f, caps)?)),
         "ssr" => ProxyKind::Ssr(parse_ssr(f)?),
         "snell" => ProxyKind::Snell(parse_snell(f)?),
         "mieru" => ProxyKind::Mieru(parse_mieru(f)?),
         "ssh" => ProxyKind::Ssh(parse_ssh(f)?),
         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
+        "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
         _ => return quarantine(format!("unknown proxy type '{type_name}'")),
     };
     Ok((kind, common, smux))
@@ -818,7 +818,6 @@ fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
         ip: f.string("ip")?,
         ipv6: f.string("ipv6")?,
         private_key,
-        workers: f.loose("workers", 0)?,
         mtu: f.loose("mtu", 0)?,
         persistent_keepalive: f.loose("persistent-keepalive", 0)?,
         remote_dns_resolve: f.boolean("remote-dns-resolve")?,
@@ -827,7 +826,6 @@ fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
         ..WireGuardOpts::default()
     };
     if let Some(mut stack) = f.sub("ip-stack")? {
-        out.ip_stack_mode = stack.string("mode")?;
         out.ip_stack_congestion_controller = stack.string("congestion-controller")?;
     }
     if let Some(mut a) = f.sub("amnezia-wg-option")? {
@@ -1316,14 +1314,7 @@ mod tests {
 
     #[test]
     fn unsupported_things_are_quarantined_not_rejected() {
-        for kind in [
-            "tailscale",
-            "easytier",
-            "zerotier",
-            "openvpn",
-            "sudoku",
-            "trusttunnel",
-        ] {
+        for kind in ["easytier", "zerotier", "sudoku", "trusttunnel"] {
             let reason = quarantined(json!({"name": "n", "type": kind}));
             assert!(reason.contains(kind), "{reason}");
         }
@@ -1402,6 +1393,42 @@ mod tests {
             )
             .contains("short ID")
         );
+    }
+
+    #[test]
+    fn a_go_stack_choice_takes_any_value_without_an_effect_or_a_warning() {
+        let wireguard = json!({"name": "w", "type": "wireguard", "server": "x", "port": 51820,
+            "private-key": "k", "public-key": "p", "ip": "10.0.0.2"});
+        let masque = json!({"name": "m", "type": "masque", "server": "x", "port": 443,
+            "private-key": "k", "public-key": "p", "ip": "10.0.0.2"});
+        let openvpn = json!({"name": "o", "type": "openvpn", "server": "x", "port": 1194,
+            "ca": "c", "username": "u"});
+        let values = [
+            json!("gvisor"),
+            json!("bogus"),
+            json!(1),
+            json!([1]),
+            json!({}),
+        ];
+        for (base, key) in [
+            (&wireguard, "ip-stack"),
+            (&wireguard, "workers"),
+            (&masque, "ip-stack"),
+            (&openvpn, "ip-stack"),
+        ] {
+            let without = def(base.clone());
+            for value in &values {
+                let mut node = base.clone();
+                node[key] = if key == "ip-stack" {
+                    json!({"mode": value})
+                } else {
+                    value.clone()
+                };
+                let with = def(node);
+                assert!(with.ignored.is_empty(), "{key}: {value}");
+                assert_eq!(with.kind, without.kind, "{key}: {value}");
+            }
+        }
     }
 
     #[test]

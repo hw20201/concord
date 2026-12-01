@@ -461,13 +461,8 @@ impl ProxyProvider {
         let Some(path) = self.file_path().cloned() else {
             return;
         };
-        let _ = blocking(move || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .and_then(|file| file.set_modified(SystemTime::now()))
-        })
-        .await;
+        let home = self.shared.home.clone();
+        let _ = blocking(move || home.touch(&path)).await;
     }
 
     async fn pull(&self) -> Result<Refresh, ProviderError> {
@@ -663,6 +658,10 @@ pub(crate) async fn run(
         let Some(strong) = provider.upgrade() else {
             return;
         };
+        let watch = match &strong.vehicle {
+            Vehicle::File { path } => Some(concord_platform::FileWatch::new(path.clone())),
+            _ => None,
+        };
         let loaded = {
             let report = |phase| strong.report(phase);
             let load = strong.initial();
@@ -697,8 +696,7 @@ pub(crate) async fn run(
             }
             loaded
         };
-        if let Vehicle::File { path } = &strong.vehicle {
-            let watch = concord_platform::FileWatch::new(path.clone());
+        if let Some(watch) = watch {
             drop(strong);
             watch_file(provider, watch, stop).await;
             return;

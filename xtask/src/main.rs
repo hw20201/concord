@@ -4,6 +4,8 @@ mod commits;
 mod default_features;
 #[cfg(test)]
 mod doc_paths;
+mod go;
+mod h2_tests;
 mod internal_marks;
 mod interop_peers;
 mod layers;
@@ -43,12 +45,14 @@ fn main() -> ExitCode {
         Some("check-commits") => commits::check(&args.collect::<Vec<_>>()),
         Some("mihomo-keys") => mihomo_keys::run(args.next().as_deref()),
         Some("check-interop-peers") => interop_peers::check(),
+        Some("check-go") => go::check(),
+        Some("test-h2") => h2_tests::run(),
         Some("public-suffix") => public_suffix::run(),
         Some("module-corpus") => module_corpus::run(),
         _ => Err(
             "usage: xtask check-layers | schema [--check] | check-size <file> <max-bytes> \
-             | check-commits <git log revisions> | mihomo-keys <mihomo checkout> | check-interop-peers \
-             | public-suffix | module-corpus | bench [--quick|--full] [--base <rev>|--no-baseline] [--mihomo <path>] [concord-bench run options]"
+             | check-commits <git log revisions> | mihomo-keys <mihomo checkout> | check-interop-peers | check-go \
+             | test-h2 | public-suffix | module-corpus | bench [--quick|--full] [--base <rev>|--no-baseline] [--mihomo <path>] [concord-bench run options]"
                 .to_string(),
         ),
     };

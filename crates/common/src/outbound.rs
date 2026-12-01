@@ -12,6 +12,7 @@ use crate::error::CoreError;
 use crate::event::{EventSink, Initiator};
 use crate::packet::PacketSession;
 use crate::stream::BoxStream;
+use crate::stream::RawSocket;
 use crate::timing::{ConnStep, ConnTiming};
 
 /// `wire_name` is mihomo's `AdapterType.String()`, which Dart compares literally.
@@ -38,12 +39,15 @@ pub enum OutboundKind {
     Hysteria2,
     WireGuard,
     Masque,
+    OpenVpn,
+    Tailscale,
     Tuic,
     Ssh,
     Mieru,
     AnyTls,
     ShadowQuic,
     Nowhere,
+    Naive,
 }
 
 impl OutboundKind {
@@ -70,12 +74,15 @@ impl OutboundKind {
             OutboundKind::Hysteria2 => "Hysteria2",
             OutboundKind::WireGuard => "WireGuard",
             OutboundKind::Masque => "Masque",
+            OutboundKind::OpenVpn => "OpenVPN",
+            OutboundKind::Tailscale => "Tailscale",
             OutboundKind::Tuic => "Tuic",
             OutboundKind::Ssh => "Ssh",
             OutboundKind::Mieru => "Mieru",
             OutboundKind::AnyTls => "AnyTLS",
             OutboundKind::ShadowQuic => "ShadowQuic",
             OutboundKind::Nowhere => "Nowhere",
+            OutboundKind::Naive => "Naive",
         }
     }
 
@@ -126,6 +133,11 @@ pub trait Outbound: Send + Sync + 'static {
 
     fn reset_sessions(&self) {}
 
+    /// The device's network changed under the core, or the TUN came up and sockets opened before
+    /// it would follow its routes. A node that keeps sockets of its own (Tailscale) opens its UDP
+    /// sockets again; `reset_sessions` comes too, for pooled sessions.
+    fn link_changed(&self) {}
+
     /// The node's own answer for a UDP destination name, mihomo's per-adapter
     /// `ResolveUDP`; `None` leaves it to the engine's resolver.
     async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<IpAddr>> {
@@ -159,6 +171,20 @@ pub trait SocketFactory: Send + Sync {
     }
 
     fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<UdpSocket>;
+
+    /// Routes a socket another library opened the way this factory routes its own: `protect`, the
+    /// interface binding and the routing mark. `dest` is where it connects; a socket bound for
+    /// many peers passes `None` and is routed as for a global address of its family.
+    fn prepare_foreign(
+        &self,
+        socket: RawSocket,
+        ipv6: bool,
+        dest: Option<IpAddr>,
+        opts: &SockOpts,
+    ) -> io::Result<()> {
+        let _ = (socket, ipv6, dest, opts);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 
     /// Where a UDP server address really points once `dialer-ip4p-convert` is on.
     fn ip4p(&self, addr: SocketAddr) -> SocketAddr {
@@ -234,6 +260,16 @@ pub struct DialEnv {
     pub sock_opts: SockOpts,
     pub tcp_concurrent: bool,
     pub ipv6: bool,
+    /// The network the device joined, when this config can carry what the network holds.
+    pub mesh: Option<Arc<dyn crate::mesh::MeshClaims>>,
+}
+
+impl DialEnv {
+    /// The policy that carries `peer` when the joined network holds it: no socket of the
+    /// device's own reaches it. `None` for every other peer, and when no network is joined.
+    pub fn mesh_policy(&self, peer: &Address) -> Option<&'static str> {
+        crate::mesh::policy_for(self.mesh.as_deref(), peer)
+    }
 }
 
 pub struct DialCx<'a> {
@@ -243,6 +279,7 @@ pub struct DialCx<'a> {
     source: Option<SocketAddr>,
     parent: Option<&'a DialCx<'a>>,
     node: &'a str,
+    barred: Option<&'a str>,
     trace: Option<&'a ConnTiming>,
 }
 
@@ -255,8 +292,15 @@ impl<'a> DialCx<'a> {
             source: None,
             parent: None,
             node: "",
+            barred: None,
             trace: None,
         }
+    }
+
+    /// Keeps the dial, and every dial made on its way, off `node`.
+    pub fn barring(mut self, node: &'a str) -> Self {
+        self.barred = Some(node);
+        self
     }
 
     pub fn with_trace(mut self, trace: Option<&'a ConnTiming>) -> Self {
@@ -284,9 +328,18 @@ impl<'a> DialCx<'a> {
         self.source
     }
 
+    /// Whether the dial may go through `node`.
+    pub fn admits(&self, node: &str) -> io::Result<()> {
+        match self.barred {
+            Some(barred) if barred == node => Err(CoreError::BarredNode(node.to_string()).into()),
+            _ => Ok(()),
+        }
+    }
+
     /// A `dialer-proxy` loop through a group only shows at run time, when the
     /// group's pick closes the circle.
     pub fn enter(&'a self, node: &'a str) -> io::Result<DialCx<'a>> {
+        self.admits(node)?;
         let mut seen = Some(self);
         while let Some(cx) = seen {
             if cx.node == node {
@@ -301,6 +354,7 @@ impl<'a> DialCx<'a> {
             source: self.source,
             parent: Some(self),
             node,
+            barred: self.barred,
             trace: self.trace,
         })
     }

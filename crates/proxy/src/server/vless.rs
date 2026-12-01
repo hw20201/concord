@@ -1,0 +1,469 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use concord_common::serve::{InboundCx, Peer, ServeFuture};
+use concord_common::{Address, BoxStream, InboundKind};
+use concord_config::listener::VlessUser;
+use concord_tls::TlsConn;
+use concord_transport::server::AuthHandle;
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
+
+use super::front::Conn;
+use super::mux::{Mux, MuxServe};
+use super::{ServerError, bounded, flows, unread, user};
+use crate::addr_codec::VMESS;
+use crate::lazy::HeadFirst;
+use crate::v2ray::user_id;
+use crate::vless::{CMD_MUX, CMD_TCP, CMD_UDP, Decryption, FLOW_VISION, Vision};
+
+const VERSION: u8 = 0;
+/// The response header: the version and no addons, sent with the first reply bytes.
+const RESPONSE: [u8; 2] = [VERSION, 0];
+
+/// mihomo's VLESS service (`listener/sing_vless/service.go`), with the `xtls-rprx-vision`
+/// flow.
+pub(super) struct Vless {
+    users: HashMap<[u8; 16], Account>,
+    /// Some user's flow is Vision, so the listener's TLS keeps its own record layer.
+    vision: bool,
+    decryption: Option<Arc<Decryption>>,
+    mux: Arc<MuxServe>,
+}
+
+struct Account {
+    name: Option<Arc<str>>,
+    vision: bool,
+}
+
+impl Vless {
+    pub(super) fn new(users: &[VlessUser]) -> Self {
+        let users: HashMap<_, _> = users
+            .iter()
+            .map(|entry| {
+                let account = Account {
+                    name: user(&entry.username),
+                    vision: entry.flow == FLOW_VISION,
+                };
+                (user_id(&entry.uuid), account)
+            })
+            .collect();
+        Vless {
+            vision: users.values().any(|account| account.vision),
+            users,
+            decryption: None,
+            mux: Arc::default(),
+        }
+    }
+
+    pub(super) fn with_decryption(mut self, value: Option<&str>) -> Result<Self, ServerError> {
+        self.decryption = match value {
+            Some(value) => Decryption::parse(value)?,
+            None => None,
+        };
+        Ok(self)
+    }
+
+    /// The listener's `mux-option`; without it, sing-mux sessions neither pad nor run Brutal.
+    pub(super) fn with_mux(mut self, mux: Arc<MuxServe>) -> Self {
+        self.mux = mux;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Plain,
+    Vision,
+}
+
+struct Request {
+    id: [u8; 16],
+    user: Option<Arc<str>>,
+    flow: Flow,
+    command: u8,
+    dst: Address,
+}
+
+impl Vless {
+    async fn request<R: AsyncRead + Unpin>(&self, io: &mut R) -> Option<Request> {
+        if io.read_u8().await.ok()? != VERSION {
+            return None;
+        }
+        let mut id = [0u8; 16];
+        io.read_exact(&mut id).await.ok()?;
+        let mut addons = vec![0u8; usize::from(io.read_u8().await.ok()?)];
+        io.read_exact(&mut addons).await.ok()?;
+        let flow = match addon_flow(&addons) {
+            [] => Flow::Plain,
+            flow if flow == FLOW_VISION.as_bytes() => Flow::Vision,
+            _ => return None,
+        };
+        let command = io.read_u8().await.ok()?;
+        let dst = if command == CMD_MUX {
+            Address::new("v1.mux.cool", 0)
+        } else {
+            VMESS.read(io).await.ok()?
+        };
+        let account = self.users.get(&id)?;
+        // `service.go:115-119`: a request without a flow is taken from any user.
+        if flow == Flow::Vision && !account.vision {
+            return None;
+        }
+        Some(Request {
+            id,
+            user: account.name.clone(),
+            flow,
+            command,
+            dst,
+        })
+    }
+}
+
+fn relay(stream: BoxStream, request: Request, peer: Peer, cx: &Arc<InboundCx>, mux: &Mux) {
+    let inbound = cx.inbound(InboundKind::Vless, peer.local, request.user);
+    match (request.command, request.flow) {
+        (CMD_TCP | CMD_MUX, _) => flows::tcp(stream, request.dst, inbound, peer, cx, mux),
+        (CMD_UDP, Flow::Plain) => flows::udp(stream, request.dst, inbound, peer, cx),
+        (CMD_UDP, Flow::Vision) => {
+            tracing::debug!("{}: xtls-rprx-vision flow does not support UDP", cx.name);
+        }
+        (command, _) => tracing::debug!("{}: VLESS command {command} is not served", cx.name),
+    }
+}
+
+/// The `flow` of the request's addons, protobuf field 1; any other field is skipped.
+fn addon_flow(mut addons: &[u8]) -> &[u8] {
+    while let [tag, rest @ ..] = addons {
+        let Some((&len, rest)) = rest.split_first() else {
+            return &[];
+        };
+        let len = usize::from(len);
+        let Some((value, rest)) = rest.split_at_checked(len) else {
+            return &[];
+        };
+        if *tag == 0x0a {
+            return value;
+        }
+        addons = rest;
+    }
+    &[]
+}
+
+impl Vless {
+    fn serve_stream(
+        self: Arc<Self>,
+        stream: BoxStream,
+        auth: Option<AuthHandle>,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) -> ServeFuture {
+        Box::pin(async move {
+            if let Some(decryption) = &self.decryption {
+                let Some((encrypted, request)) = bounded(async {
+                    let mut encrypted = decryption.handshake(stream).await.ok()?;
+                    let request = self.request(&mut encrypted).await?;
+                    Some((encrypted, request))
+                })
+                .await
+                else {
+                    return;
+                };
+                if let Some(auth) = &auth {
+                    auth.mark_authenticated();
+                }
+                let stream: BoxStream = match request.flow {
+                    Flow::Plain => Box::new(HeadFirst::new(encrypted, RESPONSE.to_vec())),
+                    Flow::Vision => Box::new(Vision::serve_encrypted(
+                        encrypted,
+                        RESPONSE.to_vec(),
+                        request.id,
+                    )),
+                };
+                relay(stream, request, peer, &cx, &mux);
+                return;
+            }
+            let mut buffered = BufReader::with_capacity(512, stream);
+            let Some(request) = bounded(self.request(&mut buffered)).await else {
+                return;
+            };
+            if request.flow == Flow::Vision {
+                tracing::debug!(
+                    "{}: failed to use vision, maybe \"tls\" is not enable and \"encryption\" is empty",
+                    cx.name
+                );
+                return;
+            }
+            if let Some(auth) = &auth {
+                auth.mark_authenticated();
+            }
+            let stream: BoxStream = Box::new(HeadFirst::new(unread(buffered), RESPONSE.to_vec()));
+            relay(stream, request, peer, &cx, &mux);
+        })
+    }
+}
+
+impl Conn for Vless {
+    fn mux(&self) -> &Arc<MuxServe> {
+        &self.mux
+    }
+
+    fn handle(
+        self: Arc<Self>,
+        stream: BoxStream,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) -> ServeFuture {
+        self.serve_stream(stream, None, peer, cx, mux)
+    }
+
+    fn handle_carried(
+        self: Arc<Self>,
+        stream: BoxStream,
+        auth: AuthHandle,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) -> ServeFuture {
+        self.serve_stream(stream, Some(auth), peer, cx, mux)
+    }
+
+    fn takes_records(&self) -> bool {
+        self.vision && self.decryption.is_none()
+    }
+
+    /// The request header is read straight from the records, so that nothing past it is
+    /// buffered outside the TLS when Vision takes its halves.
+    fn handle_tls(
+        self: Arc<Self>,
+        mut tls: TlsConn,
+        peer: Peer,
+        cx: Arc<InboundCx>,
+        mux: Mux,
+    ) -> ServeFuture {
+        Box::pin(async move {
+            let Some(request) = bounded(self.request(&mut tls)).await else {
+                return;
+            };
+            let stream: BoxStream = match request.flow {
+                Flow::Plain => Box::new(HeadFirst::new(tls, RESPONSE.to_vec())),
+                Flow::Vision => match Vision::serve(tls, RESPONSE.to_vec(), request.id) {
+                    Ok(vision) => Box::new(vision),
+                    Err(err) => {
+                        tracing::debug!("{}: initialize vision: {err}", cx.name);
+                        return;
+                    }
+                },
+            };
+            relay(stream, request, peer, &cx, &mux);
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_flow_is_read_from_the_addons() {
+        let addons = [0x0a, 3, b'a', b'b', b'c', 0x12, 1, 9];
+        assert_eq!(addon_flow(&addons), b"abc");
+        assert_eq!(addon_flow(&[0x12, 1, 9, 0x0a, 1, b'x']), b"x");
+        assert_eq!(addon_flow(&[0x0a, 9]), b"");
+        assert_eq!(addon_flow(&[]), b"");
+    }
+
+    const PLAIN: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const VISION: &str = "0b2d7c4e-8f1a-4c3b-9d6e-5a4f3e2d1c0b";
+
+    fn server() -> Vless {
+        let user = |name: &str, uuid: &str, flow: &str| VlessUser {
+            username: name.into(),
+            uuid: uuid.into(),
+            flow: flow.into(),
+        };
+        Vless::new(&[user("pat", PLAIN, ""), user("vic", VISION, FLOW_VISION)])
+    }
+
+    /// A TCP request to 1.2.3.4:80 from `uuid`, with `flow` in its addons.
+    fn header(uuid: &str, flow: &str) -> Vec<u8> {
+        let mut header = vec![VERSION];
+        header.extend_from_slice(&user_id(uuid));
+        let mut addons = Vec::new();
+        if !flow.is_empty() {
+            addons.extend_from_slice(&[0x0a, u8::try_from(flow.len()).unwrap()]);
+            addons.extend_from_slice(flow.as_bytes());
+        }
+        header.push(u8::try_from(addons.len()).unwrap());
+        header.extend_from_slice(&addons);
+        header.extend_from_slice(&[CMD_TCP, 0, 80, 1, 1, 2, 3, 4]);
+        header
+    }
+
+    async fn taken(header: Vec<u8>) -> Option<(Option<Arc<str>>, Flow)> {
+        let request = server().request(&mut header.as_slice()).await?;
+        Some((request.user, request.flow))
+    }
+
+    #[tokio::test]
+    async fn a_request_is_taken_by_its_users_flow_as_mihomo_takes_it() {
+        assert_eq!(
+            taken(header(PLAIN, "")).await,
+            Some((Some("pat".into()), Flow::Plain))
+        );
+        assert_eq!(
+            taken(header(VISION, FLOW_VISION)).await,
+            Some((Some("vic".into()), Flow::Vision))
+        );
+        assert_eq!(
+            taken(header(VISION, "")).await,
+            Some((Some("vic".into()), Flow::Plain))
+        );
+        assert_eq!(taken(header(PLAIN, FLOW_VISION)).await, None);
+        assert_eq!(taken(header(VISION, "xtls-rprx-direct")).await, None);
+        assert_eq!(
+            taken(header("00000000-0000-0000-0000-000000000000", "")).await,
+            None
+        );
+    }
+
+    #[test]
+    fn decryption_takes_vision_without_outer_tls_records_and_rejects_invalid_config() {
+        let plain = server();
+        assert!(plain.takes_records());
+
+        let dec = "mlkem768x25519plus.native.600s.dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+        let encrypted = server().with_decryption(Some(dec)).unwrap();
+        assert!(!encrypted.takes_records());
+        assert!(encrypted.decryption.is_some());
+
+        assert!(server().with_decryption(Some("invalid")).is_err());
+    }
+
+    struct NoopHandler;
+
+    impl concord_common::FlowHandler for NoopHandler {
+        fn handle_tcp(&self, _: concord_common::FlowMeta, _: BoxStream) {}
+        fn handle_udp(
+            &self,
+            _: concord_common::UdpFlow<'_>,
+            _: concord_common::UdpPayload<'_>,
+            _: &Arc<dyn concord_common::UdpReply>,
+        ) {
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decryption_handshake_times_out_after_15_seconds() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let dec = "mlkem768x25519plus.native.600s.dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+        let vless = Arc::new(server().with_decryption(Some(dec)).unwrap());
+        let cx = Arc::new(InboundCx {
+            name: "in".into(),
+            special: None,
+            handler: Arc::new(NoopHandler),
+            tasks: concord_common::Tasks::default(),
+        });
+        let peer = Peer {
+            src: "10.0.0.2:4000".parse().unwrap(),
+            local: "10.0.0.1:443".parse().unwrap(),
+        };
+        let mux = Mux::new(&Arc::default());
+        let (mut client, server_io) = tokio::io::duplex(4096);
+        let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(14)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "handshake must stay open before HANDSHAKE_TIMEOUT (15 s)"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .expect("handshake must time out at 15 s")
+            .unwrap();
+
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decryption_handshake_times_out_during_server_hello_pacing() {
+        use aws_lc_rs::agreement::{PrivateKey, X25519};
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Server key (RFC 7748 Alice private key) with a 20 s gap between two 35-byte segments.
+        let dec_priv = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
+        let raw_priv: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(dec_priv)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let pub_bytes = PrivateKey::from_private_key(&X25519, &raw_priv)
+            .unwrap()
+            .compute_public_key()
+            .unwrap();
+        let dec_pub = URL_SAFE_NO_PAD.encode(pub_bytes.as_ref());
+        let dec = format!(
+            "mlkem768x25519plus.native.600s.100-35-35.100-20000-20000.100-35-35.{dec_priv}"
+        );
+        let enc = format!("mlkem768x25519plus.native.1rtt.100-35-35.{dec_pub}");
+
+        let vless = Arc::new(server().with_decryption(Some(&dec)).unwrap());
+        let cx = Arc::new(InboundCx {
+            name: "in".into(),
+            special: None,
+            handler: Arc::new(NoopHandler),
+            tasks: concord_common::Tasks::default(),
+        });
+        let peer = Peer {
+            src: "10.0.0.2:4001".parse().unwrap(),
+            local: "10.0.0.1:443".parse().unwrap(),
+        };
+        let mux = Mux::new(&Arc::default());
+        let (mut client_io, server_io) = tokio::io::duplex(8192);
+        let task = tokio::spawn(vless.handle(Box::new(server_io), peer, cx, mux));
+
+        // Drive a real client 1-RTT handshake prefix so the server enters write_server_hello.
+        let (c_left, mut c_tap) = tokio::io::duplex(8192);
+        let client_driver = tokio::spawn(async move {
+            crate::vless::test_encrypt_handshake(&enc, Box::new(c_left)).await
+        });
+        let mut client_hello = vec![0u8; 16 + 32 + 18 + 1232 + 35];
+        c_tap.read_exact(&mut client_hello).await.unwrap();
+        client_driver.abort();
+
+        client_io.write_all(&client_hello).await.unwrap();
+        // Server writes & flushes segment 0 (1136 + 32 + 35 = 1203 bytes) before its 20 s gap.
+        let mut first_seg = vec![0u8; 1136 + 32 + 35];
+        client_io.read_exact(&mut first_seg).await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(14)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "paced server hello must stay open before HANDSHAKE_TIMEOUT (15 s)"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .expect("paced server hello must still time out at 15 s")
+            .unwrap();
+
+        // Outer timeout closes the stream before the 20 s gap completes; no trailing segment arrives.
+        let mut tail = Vec::new();
+        client_io.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+    }
+}

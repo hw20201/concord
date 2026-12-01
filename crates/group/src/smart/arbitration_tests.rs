@@ -115,18 +115,19 @@ fn held_failures_are_bounded_in_number_and_count() {
     let t0 = base();
     let names = names(&["a", "b"]);
     pick(&state, t0, None, &cands(&names, &[10, 20]));
-    for round in 0..3 {
-        for site in 0..100 {
-            site_timeout(&state, at(t0, round), "a", &format!("s{site}.org"));
-        }
+    for site in 0..(SITE_LIMIT + 10) {
+        site_timeout(&state, t0, "a", &format!("s{site}.org"));
     }
-    assert_eq!(state.held(), (PENDING_LIMIT, 64));
+    assert_eq!(state.held(), (SITE_LIMIT, SITE_LIMIT as u32));
     for _ in 0..20 {
         site_timeout(&state, t0, "b", "same.org");
     }
     assert_eq!(
         state.held(),
-        (PENDING_LIMIT, 63 + super::tests::settings().max_failed),
+        (
+            SITE_LIMIT,
+            SITE_LIMIT as u32 - 1 + super::tests::settings().max_failed
+        ),
         "the oldest entry made room and one entry counts to max-failed-times"
     );
 }
@@ -234,8 +235,8 @@ fn the_live_members_left_are_the_redial_order_before_the_ejected() {
         timeout(&state, t0, "c", true);
     }
     let tried = [names[A].clone()];
-    let order = state.retry_order(t0, &all, &tried);
-    let mut live = state.live_untried(t0, &all, &tried);
+    let order = state.retry_order(t0, &all.view(), &tried);
+    let mut live = state.live_untried(t0, all.names(), &tried);
     assert_eq!(order.last(), Some(&C), "the ejected c comes last");
     let mut before_ejected = order[..order.len() - 1].to_vec();
     before_ejected.sort_unstable();

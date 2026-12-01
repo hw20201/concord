@@ -101,18 +101,17 @@ impl Inbox {
                     self.pending = buffer;
                 }
                 Some(Chunk::Lent) => {}
-                Some(Chunk::Fin) => self.ended = true,
-                Some(Chunk::Error(message)) => {
-                    self.ended = true;
-                    return Poll::Ready(Err(CoreError::TargetRefused(message).into()));
-                }
-                None if closer.flow.done.load(Ordering::Acquire) => self.ended = true,
                 None => {
                     self.ended = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "anytls session closed",
-                    )));
+                    if let Some(message) = closer.flow.remote_err.get() {
+                        return Poll::Ready(Err(CoreError::TargetRefused(message.clone()).into()));
+                    }
+                    if !closer.flow.done.load(Ordering::Acquire) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "anytls session closed",
+                        )));
+                    }
                 }
             }
         }
@@ -206,10 +205,31 @@ impl Outbox {
     }
 }
 
-pub(super) struct AnyTlsStream {
+pub(crate) struct AnyTlsStream {
     inbox: Inbox,
     outbox: Outbox,
     closer: Arc<Closer>,
+}
+
+#[cfg(feature = "server")]
+impl AnyTlsStream {
+    /// `HandshakeSuccess` (`session/stream.go:153-165`): a client from version 2 on waits
+    /// for a SYNACK, sent here ahead of the stream's own data.
+    pub(crate) async fn handshake_success(&self) -> io::Result<()> {
+        let session = &self.closer.session;
+        if session.peer_version() < 2 {
+            return Ok(());
+        }
+        session
+            .sender()
+            .send(Out::Data(frame(
+                super::frame::CMD_SYNACK,
+                self.closer.sid,
+                &[],
+            )))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
 }
 
 impl AnyTlsStream {
@@ -320,7 +340,7 @@ impl AsyncWrite for WriteHalf {
 
 impl Stream for AnyTlsStream {
     concord_common::stream_policy!(own: into_split, poll_read_buffer, write_requirements, poll_write_buffer;
-        default: read_requirements, raw_socket, tcp, peer_addr, needs_handshake, direct, into_tcp);
+        default: read_requirements, tcp, peer_addr, needs_handshake, direct, into_tcp);
 
     fn poll_read_buffer(
         &mut self,

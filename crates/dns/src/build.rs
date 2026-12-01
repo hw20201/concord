@@ -276,14 +276,20 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
     ) -> Result<Arc<Self>, DnsError> {
-        let shared = Arc::new(Shared {
-            sockets: deps.sockets,
-            dialer: deps.dialer,
-            sock_opts: deps.sock_opts,
-            trust: deps.trust,
-            ipv6: deps.ipv6,
-            tasks: deps.tasks,
-        });
+        let own = match &deps.mesh {
+            Some(_) => Some(Self::assemble(config, hosts, deps.for_own_lookups(), None)?),
+            None => None,
+        };
+        Self::assemble(config, hosts, deps, own)
+    }
+
+    fn assemble(
+        config: &DnsConfig,
+        hosts: &HostsConfig,
+        deps: ResolverDeps,
+        own: Option<Arc<Self>>,
+    ) -> Result<Arc<Self>, DnsError> {
+        let shared = Arc::new(Shared::of(&deps));
         let tasks = shared.tasks.clone();
         let system = Arc::new(SystemServers::new(deps.platform));
         let default_ns = if config.enable {
@@ -354,6 +360,8 @@ impl Resolver {
                 system,
                 scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
                 dial: Arc::clone(&shared),
+                mesh: deps.mesh.clone(),
+                own,
             }));
         }
 
@@ -418,6 +426,8 @@ impl Resolver {
             system,
             scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
             dial: Arc::clone(&shared),
+            mesh: deps.mesh.clone(),
+            own,
         }))
     }
 }

@@ -13,9 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::ciphers::{tls12_keys, tls13_keys};
-use crate::reality::schedule::Suite;
 use crate::record::{KeySchedule, Keys, RecordStream};
 use crate::record_io::RecordIo;
+use crate::tls13::schedule::Suite;
 
 const CLIENT_SECRET: [u8; 32] = [0x11; 32];
 const SERVER_SECRET: [u8; 32] = [0x22; 32];
@@ -88,8 +88,8 @@ fn keys(tls13: bool) -> io::Result<(Keys, Server)> {
             .concat()
         };
         (
-            tls12_keys(TLS12_SUITE, &block([0x11, 0x22], [0x33, 0x44]), 1, 1)?,
-            tls12_keys(TLS12_SUITE, &block([0x22, 0x11], [0x44, 0x33]), 1, 1)?,
+            tls12_keys(TLS12_SUITE, &block([0x11, 0x22], [0x33, 0x44]), 1, 1, false)?,
+            tls12_keys(TLS12_SUITE, &block([0x22, 0x11], [0x44, 0x33]), 1, 1, false)?,
         )
     };
     let (seq, encrypter) = server.tx;

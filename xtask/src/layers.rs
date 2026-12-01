@@ -37,6 +37,11 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     ),
     ("concord-platform", Opt::Inherit, &["concord-common"]),
     (
+        "concord-tsnet",
+        Opt::Inherit,
+        &["concord-common", "concord-platform"],
+    ),
+    (
         "concord-net",
         Opt::Speed,
         &["concord-common", "concord-platform"],
@@ -52,6 +57,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
         &["concord-common", "concord-tls"],
     ),
     ("concord-quic", Opt::Speed, &["concord-common"]),
+    ("concord-mesh", Opt::Speed, &["concord-common"]),
     (
         "concord-proxy",
         Opt::Speed,
@@ -64,6 +70,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
             "concord-quic",
             "concord-platform",
             "concord-netstack",
+            "concord-tsnet",
         ],
     ),
     (
@@ -153,19 +160,28 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
     (
         "concord-controller",
         Opt::Inherit,
-        &["concord-api", "concord-proto"],
+        &[
+            "concord-api",
+            "concord-common",
+            "concord-platform",
+            "concord-proto",
+        ],
     ),
     (
         "concord-rpc",
         Opt::Inherit,
-        &["concord-api", "concord-proto"],
+        &["concord-api", "concord-common", "concord-proto"],
     ),
     (
         "concord-ipc",
         Opt::Inherit,
         &["concord-rpc", "concord-proto"],
     ),
-    ("concord-ffi", Opt::Inherit, &["concord-api", "concord-rpc"]),
+    (
+        "concord-ffi",
+        Opt::Inherit,
+        &["concord-api", "concord-common", "concord-rpc"],
+    ),
     ("concord-test-support", Opt::Inherit, &[]),
 ];
 

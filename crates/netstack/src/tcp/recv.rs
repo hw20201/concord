@@ -8,8 +8,8 @@ use crate::wire::{FLAG_FIN, TcpSegment};
 
 use super::{Event, State, TIME_WAIT, Tcb, Wakes};
 
-/// Long enough for a relayed reply to carry the ACK, short enough not to stall a Nagle sender.
-const DELAYED_ACK: u64 = 10_000;
+const ACK_RAMP: u64 = 256 * 1024;
+const DELAYED_ACK: u64 = 25_000;
 
 impl Tcb {
     #[allow(
@@ -67,12 +67,19 @@ impl Tcb {
                             owned.write(state, pool);
                         }
                     }
-                    if self.rcv_nxt.since(self.ack_sent) >= 2 * self.mss {
+                    let threshold = (2 * self.mss).min(self.rcv_cap / 2);
+                    if self.rcv_nxt.since(self.ack_sent) >= threshold
+                        || self.delivered_total < ACK_RAMP
+                    {
                         self.ack_now = true;
                     } else {
                         self.ack_pending = true;
                         self.ack_at.get_or_insert(now + DELAYED_ACK);
                     }
+                    debug_assert_eq!(
+                        self.delivered_total,
+                        state.recv_consumed + state.recv.len() as u64 + gather.bytes() as u64
+                    );
                     self.measure_receive(now, state);
                 } else {
                     if !self.ooo.insert(seq, data) {
@@ -145,7 +152,7 @@ impl Tcb {
     fn measure_receive(&mut self, now: u64, state: &SharedState) {
         match self.rcv_rtt_mark {
             Some((mark, since)) if self.rcv_nxt.ge(mark) => {
-                let sample = now.saturating_sub(since).max(100);
+                let sample = now.saturating_sub(since).max(1);
                 self.rcv_rtt = if self.rcv_rtt == 0 {
                     sample
                 } else {
@@ -164,17 +171,16 @@ impl Tcb {
         } else {
             self.rtt.smoothed()
         };
-        let interval = base.max(1_000);
-        if now.saturating_sub(self.drs_time) < interval {
+        if now.saturating_sub(self.drs_time) < base {
             return;
         }
-        let copied_total = self.delivered_total - state.recv.len() as u64;
+        let copied_total = state.recv_consumed;
         let copied = copied_total - self.drs_copied;
         self.drs_copied = copied_total;
         self.drs_time = now;
         if copied > self.drs_space {
             self.drs_space = copied;
-            let want = (2 * copied).min(u64::from(self.rcv_cap_max())) as u32;
+            let want = copied.saturating_mul(2).min(u64::from(self.rcv_cap_max())) as u32;
             if want > self.rcv_cap {
                 self.rcv_cap = want;
             }

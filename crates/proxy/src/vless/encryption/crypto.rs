@@ -1,6 +1,6 @@
 use std::io;
 
-use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey};
 
 use super::{invalid, kdf};
@@ -33,6 +33,21 @@ impl Aead {
 
     pub(super) fn seal(&mut self, data: &mut Vec<u8>, aad: &[u8]) -> io::Result<()> {
         let tag = self.seal_slice(data, aad)?;
+        data.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn seal_nonce(
+        &self,
+        data: &mut Vec<u8>,
+        aad: &[u8],
+        nonce: [u8; 12],
+    ) -> io::Result<()> {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), data)
+            .map_err(invalid)?;
         data.extend_from_slice(tag.as_ref());
         Ok(())
     }

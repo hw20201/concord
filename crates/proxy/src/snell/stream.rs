@@ -10,9 +10,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use super::codec::{Decode, Encode};
 use super::frame::{Chunk, MAX_CHUNK, Opener, Scheme, Sealer};
 
-const READ_CHUNK: usize = 17 * 1024;
-const REPLY_TUNNEL: u8 = 0;
-const REPLY_ERROR: u8 = 2;
+pub(crate) const READ_CHUNK: usize = 17 * 1024;
+pub(crate) const REPLY_TUNNEL: u8 = 0;
+pub(crate) const REPLY_ERROR: u8 = 2;
 
 #[derive(Default)]
 pub(super) enum Reply {
@@ -330,7 +330,7 @@ impl<S: Stream, E: Encode, D: Decode> Stream for SnellStream<S, E, D> {
     concord_common::stream_policy!(inner;
         forward: peer_addr;
         own: into_split, write_requirements;
-        default: read_requirements, poll_read_buffer, poll_write_buffer, raw_socket, tcp,
+        default: read_requirements, poll_read_buffer, poll_write_buffer, tcp,
             needs_handshake, direct, into_tcp);
 
     fn write_requirements(&self) -> BufferRequirements {

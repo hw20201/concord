@@ -868,6 +868,35 @@ fn inbound_conditions() {
 }
 
 #[test]
+fn in_type_matches_every_inbound_kind_by_its_rule_name() {
+    use concord_common::InboundKind;
+    let kit = Kit::new();
+    for kind in InboundKind::ALL {
+        // `hysteria2-realm` is an HTTP rendezvous API that emits no proxy flows, and
+        // mihomo's `constant.ParseType` does not define a rule name for it.
+        if kind == InboundKind::Hysteria2Realm {
+            continue;
+        }
+        let rule = format!("IN-TYPE,{},HIT", kind.rule_name().to_lowercase());
+        let program = kit.compile(&[rule.as_str(), "MATCH,MISS"], 8);
+        let mut flow = Flow::domain("a.com");
+        for other in InboundKind::ALL {
+            flow.kind = other;
+            let want = if other == kind {
+                pick(0, "HIT")
+            } else {
+                pick(1, "MISS")
+            };
+            assert_eq!(
+                accepted(&kit, &program, &flow),
+                want,
+                "{kind:?} against {other:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rematch_restarts_a_named_list_and_keeps_its_rule_identity() {
     use crate::{MatchCtx, Step};
     use concord_common::RouteState;
@@ -1178,4 +1207,783 @@ fn a_rule_set_leaves_out_its_script_rules() {
             .iter()
             .all(|warning| warning.contains("SCRIPT"))
     );
+}
+
+fn classical(kit: &Kit, entries: &[&str]) -> RuleSet {
+    let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+    RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8)).set
+}
+
+#[test]
+fn whether_a_program_reads_http_follows_its_classical_sets_as_they_change() {
+    let kit = Kit::new();
+    let first = kit.sets.declare("first", Behavior::Classical);
+    let second = kit.sets.declare("second", Behavior::Classical);
+    let staged = kit.sets.declare("staged", Behavior::Classical);
+    fill(&kit, "domains", Behavior::Domain, &["a.test"]);
+    fill(&kit, "ips", Behavior::IpCidr, &["10.0.0.0/8"]);
+    let program = kit.compile(
+        &[
+            "RULE-SET,first,A",
+            "RULE-SET,first,B,src",
+            "RULE-SET,second,C,no-resolve",
+            "RULE-SET,domains,D",
+            "RULE-SET,ips,E",
+            "MATCH,F",
+        ],
+        8,
+    );
+    let other = kit.compile(&["RULE-SET,first,X", "MATCH,Y"], 8);
+    let check = |want: bool| {
+        for program in [&program, &other] {
+            assert_eq!(program.reads_http(), program.demands().http);
+        }
+        assert_eq!(program.reads_http(), want);
+    };
+    check(false);
+
+    assert!(first.store(classical(&kit, &[r"URL-REGEX,^https://a\.test/"])));
+    check(true);
+    assert!(other.reads_http());
+    assert!(second.store(classical(&kit, &["USER-AGENT,Bot*"])));
+    check(true);
+    assert!(first.store(classical(&kit, &["DOMAIN,a.test"])));
+    check(true);
+    assert!(!other.reads_http());
+    assert!(second.store(classical(&kit, &[])));
+    check(false);
+
+    assert!(staged.store(classical(&kit, &[r"URL-REGEX,/ad"])));
+    assert!(first.take_from(&staged));
+    check(true);
+    assert!(staged.store(classical(&kit, &[])));
+    assert!(first.take_from(&staged));
+    check(false);
+
+    assert!(!first.store(RuleSet::empty(Behavior::Domain)));
+    assert!(!first.take_from(&kit.sets.declare("domains", Behavior::Domain)));
+    check(false);
+}
+
+#[test]
+fn a_program_with_its_own_http_rule_reads_http_whatever_its_sets_hold() {
+    let kit = Kit::new();
+    fill(&kit, "empty", Behavior::Classical, &[]);
+    let program = kit.compile(&["RULE-SET,empty,A", "URL-REGEX,/ad,B"], 8);
+    assert!(program.reads_http());
+    assert_eq!(program.reads_http(), program.demands().http);
+}
+
+fn url_runs(program: &RouteProgram) -> Vec<usize> {
+    program
+        .progs
+        .iter()
+        .map(|prog| prog.url_runs.len())
+        .collect()
+}
+
+#[test]
+fn a_url_run_offers_each_matching_rule_in_list_order() {
+    let kit = Kit::new();
+    let lines = [
+        r"URL-REGEX,^https://a\.test/,PASS",
+        r"URL-REGEX,/(\w)\1/,A",
+        "URL-REGEX,/never,B",
+        "URL-REGEX,(?<=/)ad,C",
+        "URL-REGEX,(?i)/AD,D",
+        "DOMAIN,a.test,E",
+        "MATCH,F",
+    ];
+    for merge in MERGES {
+        let program = kit.compile(&lines, merge);
+        assert_eq!(url_runs(&program)[0], usize::from(merge == 2));
+        let flow = request("a.test", "https://a.test/ad", None);
+        let all = drive(&program, &kit.geo, &flow, false);
+        let want: Vec<(usize, String)> = [(0, "PASS"), (3, "C"), (4, "D"), (5, "E"), (6, "F")]
+            .map(|(index, target)| (index, target.to_string()))
+            .into();
+        assert_eq!(all.candidates, want, "merge {merge}");
+        assert_eq!(accepted(&kit, &program, &flow), pick(3, "C"));
+        let twice = request("a.test", "https://a.test/xx/", None);
+        assert_eq!(accepted(&kit, &program, &twice), pick(1, "A"));
+        let other = request("b.test", "https://b.test/AD", None);
+        assert_eq!(accepted(&kit, &program, &other), pick(4, "D"));
+        assert!(!drive(&program, &kit.geo, &other, true).http_pending);
+    }
+}
+
+#[test]
+fn a_url_run_in_a_sub_rule_list_passes_on_to_the_list_after_it() {
+    let kit = Kit::new();
+    let inner: &[&str] = &[
+        "URL-REGEX,/ad,PASS-RULE",
+        "URL-REGEX,/ad,PASS",
+        "URL-REGEX,(?<!x)/ad,IN",
+        "URL-REGEX,/ad,LATE",
+    ];
+    for merge in MERGES {
+        let program = kit.compile_with(
+            &[
+                "SUB-RULE,(DOMAIN,a.test),inner",
+                "URL-REGEX,/ad,OUT",
+                "MATCH,F",
+            ],
+            &[("inner", inner)],
+            merge,
+        );
+        assert_eq!(url_runs(&program)[1], usize::from(merge == 2));
+        let flow = request("a.test", "https://a.test/ad", None);
+        let all = drive(&program, &kit.geo, &flow, false);
+        let want: Vec<(usize, String)> = [(0, "PASS-RULE"), (0, "PASS"), (1, "OUT"), (2, "F")]
+            .map(|(index, target)| (index, target.to_string()))
+            .into();
+        assert_eq!(all.candidates, want, "merge {merge}");
+    }
+}
+
+#[test]
+fn a_url_run_waits_for_the_request_only_when_reached_undecided() {
+    let kit = Kit::new();
+    let lines = [
+        "DOMAIN,a.test,A",
+        "URL-REGEX,/one,B",
+        "URL-REGEX,/two,C",
+        r"URL-REGEX,/(\w)\1$,D",
+        "MATCH,F",
+    ];
+    for merge in MERGES {
+        let program = kit.compile(&lines, merge);
+        assert!(program.reads_http());
+        let decided = drive(&program, &kit.geo, &Flow::domain("a.test"), true);
+        assert_eq!(decided.accepted, pick(0, "A"));
+        assert!(!decided.http_pending);
+        let unread = drive(&program, &kit.geo, &Flow::domain("b.test"), true);
+        assert_eq!(unread.accepted, pick(4, "F"));
+        assert!(unread.http_pending);
+        let none = drive(
+            &program,
+            &kit.geo,
+            &request("b.test", "https://b.test/x", None),
+            true,
+        );
+        assert_eq!(none.accepted, pick(4, "F"));
+        assert!(!none.http_pending);
+        let both = request("b.test", "https://b.test/two/ll", None);
+        assert_eq!(accepted(&kit, &program, &both), pick(2, "C"));
+        let fancy = request("b.test", "https://b.test/ll", None);
+        assert_eq!(accepted(&kit, &program, &fancy), pick(3, "D"));
+    }
+}
+
+#[test]
+fn url_rules_in_a_classical_set_match_as_a_run() {
+    let kit = Kit::new();
+    let mut entries = vec![r"URL-REGEX,(?<=/)deep"];
+    entries.extend(["URL-REGEX,/x"; 9]);
+    entries.push("URL-REGEX,/ad");
+    fill(&kit, "urls", Behavior::Classical, &entries);
+    let program = kit.compile(&["RULE-SET,urls,REJECT", "MATCH,PROXY"], 8);
+    let unread = drive(&program, &kit.geo, &Flow::domain("a.test"), true);
+    assert_eq!(unread.accepted, pick(1, "PROXY"));
+    assert!(unread.http_pending);
+    for (url, want) in [
+        ("https://a.test/ad", pick(0, "REJECT")),
+        ("https://a.test/deep", pick(0, "REJECT")),
+        ("https://a.test/y", pick(1, "PROXY")),
+    ] {
+        let flow = request("a.test", url, None);
+        assert_eq!(accepted(&kit, &program, &flow), want, "{url}");
+    }
+}
+
+#[test]
+fn a_url_run_rejects_a_bad_pattern_as_a_lone_rule_does() {
+    let kit = Kit::new();
+    let mut rules = defs(&["URL-REGEX,/a,A", "URL-REGEX,/b,B", "URL-REGEX,/c,C"]);
+    rules[1].cond = Cond::UrlRegex("/(".into());
+    let errors = [1, 1000].map(|merge| {
+        let err = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, CompileError::Invalid { index: 1, .. }),
+            "{err}"
+        );
+        err.to_string()
+    });
+    assert_eq!(errors[0], errors[1]);
+}
+
+#[test]
+fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
+    let kit = Kit::new();
+    let oversized = r"(?:\w{500}){500}";
+    assert!(concord_config::mitm::check_pattern(oversized).is_ok());
+
+    for bad_at in [0usize, 7] {
+        let mut entries: Vec<String> = (0..8).map(|_| "URL-REGEX,/ok".to_string()).collect();
+        entries[bad_at] = format!("URL-REGEX,{oversized}");
+        let merged = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8));
+        let lone = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(1000));
+        assert_eq!(
+            merged.set.demands().http,
+            lone.set.demands().http,
+            "classical bad_at={bad_at}"
+        );
+        assert!(merged.set.demands().http, "classical bad_at={bad_at}");
+    }
+
+    let env_known = |merge: usize| {
+        let mut env = kit.env(merge);
+        env.known_target = Some(Box::new(|target| target == "A"));
+        env
+    };
+    let bad_rule = format!("URL-REGEX,{oversized},A");
+    let cases: [&[&str]; 2] = [
+        &[bad_rule.as_str(), "URL-REGEX,/ok,UNKNOWN"],
+        &[bad_rule.as_str(), "DOMAIN,a.test,UNKNOWN"],
+    ];
+    for lines in cases {
+        let rules = defs(lines);
+        let merged = RouteProgram::compile(&rules, &IndexMap::new(), &env_known(8))
+            .err()
+            .unwrap();
+        let lone = RouteProgram::compile(&rules, &IndexMap::new(), &env_known(1))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&merged, CompileError::Invalid { index: 0, .. }),
+            "{merged}"
+        );
+        assert_eq!(merged.to_string(), lone.to_string());
+    }
+
+    let sub_lines = defs(&[bad_rule.as_str(), "URL-REGEX,/ok,UNKNOWN"]);
+    let sub_rules = IndexMap::from([("inner".to_string(), sub_lines)]);
+    let main_rules = defs(&["SUB-RULE,(DOMAIN,a.test),inner"]);
+    let merged = RouteProgram::compile(&main_rules, &sub_rules, &env_known(8))
+        .err()
+        .unwrap();
+    let lone = RouteProgram::compile(&main_rules, &sub_rules, &env_known(1))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            &merged,
+            CompileError::Invalid {
+                section,
+                index: 0,
+                ..
+            } if section == "sub-rules[inner]"
+        ),
+        "{merged}"
+    );
+    assert_eq!(merged.to_string(), lone.to_string());
+}
+
+#[test]
+fn program_url_set_scans_once_and_preserves_order_across_main_and_sub_rules() {
+    let kit = Kit::new();
+    let main = [
+        "DOMAIN,early.a.test,EARLY",
+        r"URL-REGEX,^https://a\.test/,PASS",
+        "DOMAIN,d1.a.test,D1",
+        r"URL-REGEX,/(\w)\1/,FANCY",
+        "DOMAIN,d2.a.test,D2",
+        "SUB-RULE,(URL-REGEX,/sub),inner",
+        "DOMAIN,d3.a.test,D3",
+        "URL-REGEX,(?i)/AD,HIT",
+        "MATCH,FINAL",
+    ];
+    let inner: &[&str] = &[
+        "DOMAIN,sub-only.a.test,S0",
+        "URL-REGEX,/sub/pass-rule,PASS-RULE",
+        "DOMAIN,sub-mid.a.test,S1",
+        "URL-REGEX,(?<!x)/sub/pass-rule,SUB-FANCY",
+        "DOMAIN,sub-end.a.test,S2",
+        "URL-REGEX,/sub/end,SUB-END",
+    ];
+    let program = kit.compile_with(&main, &[("inner", inner)], 8);
+    assert!(program.url_set.is_set());
+
+    let early = drive(
+        &program,
+        &kit.geo,
+        &request("early.a.test", "https://early.a.test/ad", None),
+        true,
+    );
+    assert_eq!(early.accepted, pick(0, "EARLY"));
+    assert_eq!(program.url_set.scans(), 0);
+
+    let unread = drive(&program, &kit.geo, &Flow::domain("a.test"), true);
+    assert_eq!(unread.accepted, pick(8, "FINAL"));
+    assert!(unread.http_pending);
+    assert_eq!(program.url_set.scans(), 0);
+
+    let flow = request("a.test", "https://a.test/sub/pass-rule/AD", None);
+    let all = drive(&program, &kit.geo, &flow, false);
+    let want: Vec<(usize, String)> = [
+        (1, "PASS"),
+        (5, "PASS-RULE"),
+        (5, "SUB-FANCY"),
+        (7, "HIT"),
+        (8, "FINAL"),
+    ]
+    .map(|(i, t)| (i, t.to_string()))
+    .into();
+    assert_eq!(all.candidates, want);
+    assert_eq!(program.url_set.scans(), 1);
+    assert!(!all.http_pending);
+
+    let fancy = request("a.test", "https://a.test/xx/AD", None);
+    assert_eq!(accepted(&kit, &program, &fancy), pick(3, "FANCY"));
+    assert_eq!(program.url_set.scans(), 2);
+
+    let meta = Flow::domain("a.test").meta();
+    let ctx = crate::MatchCtx::new(&kit.geo);
+    let mut state = concord_common::RouteState::seed(&meta.dst);
+    state.http = Some(std::sync::Arc::new(concord_common::HttpFacts {
+        url: "https://a.test/sub/end".into(),
+        host: "a.test".into(),
+        user_agent: None,
+    }));
+    let mut run = program.start();
+    assert!(!run.has_url_hits());
+    let first = run.step(&meta, &state, &ctx);
+    assert!(matches!(
+        first,
+        crate::Step::Candidate { target: "PASS", .. }
+    ));
+    assert!(run.has_url_hits());
+    run.skip();
+    let second = run.step(&meta, &state, &ctx);
+    assert!(matches!(
+        second,
+        crate::Step::Candidate {
+            target: "SUB-END",
+            ..
+        }
+    ));
+    let scans_before_swap = program.url_set.scans();
+    state.http = Some(std::sync::Arc::new(concord_common::HttpFacts {
+        url: "https://a.test/AD".into(),
+        host: "a.test".into(),
+        user_agent: None,
+    }));
+    run.skip();
+    let third = run.step(&meta, &state, &ctx);
+    assert!(matches!(
+        third,
+        crate::Step::Candidate { target: "HIT", .. }
+    ));
+    assert_eq!(program.url_set.scans(), scans_before_swap + 1);
+    run.restart(None);
+    assert!(!run.has_url_hits());
+}
+
+#[test]
+fn program_url_set_handles_logic_rules_single_leaf_and_classical_sets() {
+    let kit = Kit::new();
+    fill(
+        &kit,
+        "set_a",
+        Behavior::Classical,
+        &[
+            "DOMAIN,nope.a.test",
+            "URL-REGEX,/set-hit",
+            "DOMAIN,nope2.a.test",
+            "URL-REGEX,/set-two",
+        ],
+    );
+    let program = kit.compile(
+        &[
+            "NOT,((URL-REGEX,/blocked)),NOT-BLOCKED",
+            "AND,((DOMAIN,a.test),(URL-REGEX,/blocked)),AND-HIT",
+            "OR,((URL-REGEX,/or1),(URL-REGEX,/or2)),OR-HIT",
+            "RULE-SET,set_a,SET",
+            "MATCH,FINAL",
+        ],
+        8,
+    );
+    assert!(program.url_set.is_set());
+
+    let no_http = drive(&program, &kit.geo, &Flow::domain("a.test"), true);
+    assert_eq!(no_http.accepted, pick(4, "FINAL"));
+    assert!(no_http.http_pending);
+    assert_eq!(program.url_set.scans(), 0);
+
+    let allowed = request("a.test", "https://a.test/ok", None);
+    assert_eq!(accepted(&kit, &program, &allowed), pick(0, "NOT-BLOCKED"));
+
+    let blocked = request("a.test", "https://a.test/blocked", None);
+    assert_eq!(accepted(&kit, &program, &blocked), pick(1, "AND-HIT"));
+
+    let from_set = request("b.test", "https://b.test/blocked/set-two", None);
+    assert_eq!(accepted(&kit, &program, &from_set), pick(3, "SET"));
+
+    // Classical set URL leaves must never index the outer program's UrlSet slots:
+    // outer slots are 0=/outer0, 1=/outer1; set_a has /set-hit, /set-two.
+    let isolated = kit.compile(
+        &[
+            "AND,((DOMAIN,a.test),(URL-REGEX,/outer0)),OUTER0",
+            "AND,((DOMAIN,a.test),(URL-REGEX,/outer1)),OUTER1",
+            "RULE-SET,set_a,SET",
+            "MATCH,FINAL",
+        ],
+        8,
+    );
+    assert!(isolated.url_set.is_set());
+    let set_only = request("b.test", "https://b.test/set-two", None);
+    assert_eq!(accepted(&kit, &isolated, &set_only), pick(2, "SET"));
+    let outer_slot_only = request("b.test", "https://b.test/outer0", None);
+    assert_eq!(
+        accepted(&kit, &isolated, &outer_slot_only),
+        pick(3, "FINAL")
+    );
+
+    let single = kit.compile(&["DOMAIN,x.a.test,X", "URL-REGEX,/one,ONE", "MATCH,F"], 8);
+    assert!(!single.url_set.is_set());
+    assert_eq!(
+        accepted(
+            &kit,
+            &single,
+            &request("a.test", "https://a.test/one", None)
+        ),
+        pick(1, "ONE")
+    );
+}
+
+#[test]
+fn url_set_fallback_matches_when_regex_set_cannot_be_built() {
+    let set = crate::runs::UrlSet::build(
+        vec!["(".into(), "(".into()],
+        vec!["/alpha".into(), "/beta".into()],
+    )
+    .unwrap();
+    assert!(!set.is_set());
+    let mut cache = None;
+    let http = std::sync::Arc::new(concord_common::HttpFacts {
+        url: "https://a.test/beta".into(),
+        host: "a.test".into(),
+        user_agent: None,
+    });
+    assert!(!set.matches(0, &http, &mut cache));
+    assert!(set.matches(1, &http, &mut cache));
+
+    assert!(
+        crate::runs::UrlSet::build(
+            vec!["(".into(), "(".into()],
+            vec!["(".into(), "/beta".into()]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn chunked_url_set_scans_buckets_lazily_and_handles_oversized_single_pattern() {
+    let patterns = [
+        r"^https?://([a-z0-9-]+\.)*b0\.example\.com/p0",
+        r"/api/v\d+/bucket0/item1",
+        r"^https?://([a-z0-9-]+\.)*b1\.example\.com/p2",
+        r"/api/v\d+/bucket1/item3",
+        r"^https?://([a-z0-9-]+\.)*b2\.example\.com/p4",
+        r"/api/v\d+/bucket2/item5",
+        r"/shared/both",
+    ];
+    let cooked: Vec<String> = patterns
+        .iter()
+        .map(|p| concord_config::mitm::delegatable_within_nfa_limit(p).unwrap())
+        .collect();
+    let sources: Vec<String> = patterns.iter().map(|p| (*p).to_string()).collect();
+
+    // Small NFA cap forces multiple buckets while still fitting individual patterns.
+    let set = crate::runs::UrlSet::build_with_limit(cooked.clone(), sources.clone(), 4096).unwrap();
+    assert!(set.is_set());
+    assert!(
+        set.bucket_count() >= 3,
+        "expected >= 3 buckets, got {}",
+        set.bucket_count()
+    );
+
+    let make_http = |url: &str| {
+        std::sync::Arc::new(concord_common::HttpFacts {
+            url: url.into(),
+            host: "b0.example.com".into(),
+            user_agent: None,
+        })
+    };
+
+    // Hit in bucket 0 scans only bucket 0 (1 scan, not all buckets).
+    let mut cache = None;
+    let hit0 = make_http("https://b0.example.com/p0");
+    assert!(set.matches(0, &hit0, &mut cache));
+    assert_eq!(set.scans(), 1);
+    assert!(!set.matches(1, &hit0, &mut cache));
+    assert_eq!(set.scans(), 1);
+
+    let mut cache = None;
+    let scans_before_last = set.scans();
+    let hit_last = make_http("https://x.test/shared/both");
+    assert!(!set.matches(0, &hit_last, &mut cache));
+    assert_eq!(set.scans(), scans_before_last + 1);
+    assert!(set.matches(6, &hit_last, &mut cache));
+    assert_eq!(set.scans(), scans_before_last + 2);
+
+    let mut cache = None;
+    let scans_before = set.scans();
+    let hit_both = make_http("https://b0.example.com/p0/shared/both");
+    assert!(set.matches(0, &hit_both, &mut cache));
+    assert_eq!(set.scans(), scans_before + 1);
+    assert!(set.matches(6, &hit_both, &mut cache));
+    assert_eq!(set.scans(), scans_before + 2);
+    assert!(set.matches(0, &hit_both, &mut cache));
+    assert_eq!(set.scans(), scans_before + 2);
+
+    let mixed = [r"/alpha/", r"/api/v\d+/big", r"/beta/", r"/gamma/"];
+    let m_cooked: Vec<String> = mixed
+        .iter()
+        .map(|p| concord_config::mitm::delegatable_within_nfa_limit(p).unwrap())
+        .collect();
+    let m_src: Vec<String> = mixed.iter().map(|p| (*p).to_string()).collect();
+    let degraded = crate::runs::UrlSet::build_with_limit(m_cooked, m_src, 1024).unwrap();
+    assert!(degraded.is_set());
+    assert!(
+        degraded.fancy_bucket_count() >= 1,
+        "expected oversized Unicode pattern to degrade to Fancy"
+    );
+    let mut cache = None;
+    assert!(degraded.matches(0, &make_http("https://x.test/alpha/"), &mut cache));
+    assert!(degraded.matches(1, &make_http("https://x.test/api/v9/big"), &mut cache));
+    assert!(!degraded.matches(1, &make_http("https://x.test/api/nope"), &mut cache));
+    assert!(degraded.matches(3, &make_http("https://x.test/gamma/"), &mut cache));
+}
+
+#[test]
+fn chunked_url_set_recovers_step_after_heavy_prefix() {
+    let mut cooked = Vec::new();
+    let mut sources = Vec::new();
+    for i in 0..8 {
+        let pat = format!("/heavy/segment_alpha_beta_gamma_delta_epsilon_{i}/");
+        cooked.push(concord_config::mitm::delegatable_within_nfa_limit(&pat).unwrap());
+        sources.push(pat);
+    }
+    for i in 0..80 {
+        let pat = format!("/p{i}/");
+        cooked.push(concord_config::mitm::delegatable_within_nfa_limit(&pat).unwrap());
+        sources.push(pat);
+    }
+    // Long ASCII prefix fits in small Set buckets (no Fancy degradation) and pulls step down,
+    // while the 80 short ASCII patterns must recover step upward rather than staying pinned.
+    let set = crate::runs::UrlSet::build_with_limit(cooked, sources, 4096).unwrap();
+    assert!(set.is_set());
+    assert_eq!(
+        set.fancy_bucket_count(),
+        0,
+        "prefix must fit in Set buckets so step actually shrinks"
+    );
+    assert!(
+        set.bucket_count() < 20,
+        "expected step recovery on light suffix, got {} buckets",
+        set.bucket_count()
+    );
+}
+
+#[test]
+fn single_set_fast_path_keeps_n1000_and_within_limit_unchunked() {
+    let make = |n: usize| {
+        let mut cooked_list = Vec::with_capacity(n);
+        let mut sources = Vec::with_capacity(n);
+        let mut items = Vec::with_capacity(n);
+        for i in 0..n {
+            let pat = format!("/api/item{i}/");
+            let cooked = concord_config::mitm::delegatable_within_nfa_limit(&pat).unwrap();
+            cooked_list.push(cooked.clone());
+            sources.push(pat.clone());
+            items.push((
+                i as u32,
+                crate::runs::CompiledUrl::Delegated {
+                    cooked,
+                    source: pat,
+                },
+            ));
+        }
+        (cooked_list, sources, items)
+    };
+
+    // Synthetic fast-path check: 16 patterns exceed bucket=2 KiB yet fit inside single=16 KiB.
+    let (c_fit, s_fit, i_fit) = make(16);
+    let fit_set = crate::runs::UrlSet::build_with_limits(c_fit, s_fit, 16384, 2048).unwrap();
+    assert_eq!(fit_set.bucket_count(), 1);
+    let fit_run = crate::runs::UrlRun::build_with_limits(0, 16, i_fit, Some(16384), 2048).unwrap();
+    assert_eq!(fit_run.bucket_count(), 1);
+
+    let (c_big, s_big, i_big) = make(60);
+    let big_set = crate::runs::UrlSet::build_with_limits(c_big, s_big, 16384, 2048).unwrap();
+    assert!(big_set.bucket_count() >= 2);
+    let big_run = crate::runs::UrlRun::build_with_limits(0, 60, i_big, Some(16384), 2048).unwrap();
+    assert!(big_run.bucket_count() >= 2);
+
+    let mut prod_cooked = Vec::new();
+    let mut prod_sources = Vec::new();
+    let mut prod_items = Vec::new();
+    for i in 0..1000usize {
+        let pat = match i % 5 {
+            0 => format!(r"^https?://([a-z0-9-]+\.)*ads{i}\.example\.com/"),
+            1 => format!(r"/api/v\d+/track{i}\?"),
+            2 => format!(r"(?i)\.example{i}\.net/.*\.(gif|png)$"),
+            3 => format!(r"^https://cdn{i}\.test/(?!static/)"),
+            _ => format!(r"/collect{i}/"),
+        };
+        if let Some(cooked) = concord_config::mitm::delegatable_within_nfa_limit(&pat) {
+            prod_cooked.push(cooked.clone());
+            prod_sources.push(pat.clone());
+            prod_items.push((
+                i as u32,
+                crate::runs::CompiledUrl::Delegated {
+                    cooked,
+                    source: pat,
+                },
+            ));
+        } else {
+            prod_items.push((
+                i as u32,
+                crate::runs::CompiledUrl::Fancy(fancy_regex::Regex::new(&pat).unwrap()),
+            ));
+        }
+    }
+    let prod_set = crate::runs::UrlSet::build(prod_cooked, prod_sources).unwrap();
+    assert_eq!(
+        prod_set.bucket_count(),
+        1,
+        "n=1000 UrlSet must stay single-bucket"
+    );
+    let prod_run = crate::runs::UrlRun::build(0, 1000, prod_items).unwrap();
+    assert_eq!(
+        prod_run.bucket_count(),
+        1,
+        "n=1000 UrlRun must stay single-bucket"
+    );
+}
+
+#[test]
+fn chunked_url_run_preserves_rule_order_across_buckets_and_fancy() {
+    let entries: &[(u32, &str)] = &[
+        (0, r"^https?://([a-z0-9-]+\.)*b0\.example\.com/hit"),
+        (1, r"/api/v\d+/b0/one"),
+        (2, r"^https?://([a-z0-9-]+\.)*b1\.example\.com/hit"),
+        (3, r"/fancy/(?!skip)"),
+        (4, r"/api/v\d+/b1/two"),
+        (5, r"^https?://([a-z0-9-]+\.)*b2\.example\.com/hit"),
+        (6, r"/api/v\d+/b2/three"),
+        (7, r"/shared/tail"),
+    ];
+    let items: Vec<(u32, crate::runs::CompiledUrl)> = entries
+        .iter()
+        .map(|(idx, pat)| {
+            let item = match concord_config::mitm::delegatable_within_nfa_limit(pat) {
+                Some(cooked) => crate::runs::CompiledUrl::Delegated {
+                    cooked,
+                    source: (*pat).to_string(),
+                },
+                None => crate::runs::CompiledUrl::Fancy(fancy_regex::Regex::new(pat).unwrap()),
+            };
+            (*idx, item)
+        })
+        .collect();
+    let run = crate::runs::UrlRun::build_with_limit(0, 8, items, 4096).unwrap();
+    assert!(
+        run.bucket_count() >= 3,
+        "expected >= 3 UrlRun buckets, got {}",
+        run.bucket_count()
+    );
+
+    // Hit only in last bucket.
+    assert_eq!(run.next_from("https://x.test/shared/tail", 0), Some(7));
+    // Hit only in bucket 0.
+    assert_eq!(run.next_from("https://b0.example.com/hit", 0), Some(0));
+    // Simultaneous hits in bucket 0 (0), intervening fancy (3), and last bucket (7):
+    // early-stop across buckets must return strictly increasing rule indices.
+    let multi = "https://b0.example.com/hit/fancy/ok/shared/tail";
+    assert_eq!(run.next_from(multi, 0), Some(0));
+    assert_eq!(run.next_from(multi, 1), Some(3));
+    assert_eq!(run.next_from(multi, 4), Some(7));
+    assert_eq!(run.next_from(multi, 8), None);
+
+    let degraded_items = vec![
+        (
+            0,
+            crate::runs::CompiledUrl::Delegated {
+                cooked: concord_config::mitm::delegatable_within_nfa_limit(r"/alpha/").unwrap(),
+                source: r"/alpha/".into(),
+            },
+        ),
+        (
+            1,
+            crate::runs::CompiledUrl::Delegated {
+                cooked: concord_config::mitm::delegatable_within_nfa_limit(r"/api/v\d+/big")
+                    .unwrap(),
+                source: r"/api/v\d+/big".into(),
+            },
+        ),
+        (
+            2,
+            crate::runs::CompiledUrl::Delegated {
+                cooked: concord_config::mitm::delegatable_within_nfa_limit(r"/gamma/").unwrap(),
+                source: r"/gamma/".into(),
+            },
+        ),
+    ];
+    let degraded = crate::runs::UrlRun::build_with_limit(0, 3, degraded_items, 1024).unwrap();
+    assert_eq!(degraded.next_from("https://x.test/api/v9/big", 0), Some(1));
+    assert_eq!(
+        degraded.next_from("https://x.test/alpha/api/v9/big/gamma/", 0),
+        Some(0)
+    );
+    assert_eq!(
+        degraded.next_from("https://x.test/alpha/api/v9/big/gamma/", 1),
+        Some(1)
+    );
+    assert_eq!(
+        degraded.next_from("https://x.test/alpha/api/v9/big/gamma/", 2),
+        Some(2)
+    );
+
+    let broken_fallback = vec![(
+        5,
+        crate::runs::CompiledUrl::Delegated {
+            cooked: "(".into(),
+            source: "(".into(),
+        },
+    )];
+    let err = crate::runs::UrlRun::build_with_limit(5, 6, broken_fallback, 1024)
+        .err()
+        .expect("broken fallback must fail at build time");
+    assert_eq!(err.index, 5);
+
+    let mut slots = crate::runs::UrlSlots::default();
+    slots.alloc(
+        crate::runs::CompiledUrl::Delegated {
+            cooked: "/ok".into(),
+            source: "/ok".into(),
+        },
+        "rules",
+        3,
+        "URL-REGEX,/ok,A",
+    );
+    slots.alloc(
+        crate::runs::CompiledUrl::Delegated {
+            cooked: "(".into(),
+            source: "(".into(),
+        },
+        "sub-rules[s]",
+        7,
+        "URL-REGEX,(,B",
+    );
+    let slot_err = slots
+        .build()
+        .err()
+        .expect("broken slot fallback must preserve section/index/line");
+    assert_eq!(slot_err.section, "sub-rules[s]");
+    assert_eq!(slot_err.index, 7);
+    assert_eq!(slot_err.line, "URL-REGEX,(,B");
 }

@@ -7,9 +7,11 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use concord_api::{
     Control, ControlOptions, ControlService, Delivery, EventBus, EventStream, LogBridge,
 };
@@ -174,6 +176,56 @@ async fn a_rejected_profile_is_rejected_with_a_fallback_and_the_core_keeps_runni
         .await
         .unwrap();
     assert_eq!(status.snapshot.unwrap().state, EngineState::Running);
+    let general = rig.control.config_general(Empty::default()).await.unwrap();
+    assert!(general.fell_back);
+    assert_eq!(
+        serde_json::to_value(&general).unwrap()["fellBack"],
+        serde_json::json!(true)
+    );
+
+    rig.write_config("mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    let recovered = rig.control.config_general(Empty::default()).await.unwrap();
+    assert!(!recovered.fell_back);
+    assert_eq!(recovered.mixed_port, 7890);
+    assert!(
+        serde_json::to_value(&recovered)
+            .unwrap()
+            .get("fellBack")
+            .is_none()
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_general_is_not_fell_back_before_first_apply_or_after_valid_apply() {
+    let rig = Rig::new().await;
+    rig.control.engine_start(Empty::default()).await.unwrap();
+
+    let before = rig
+        .control
+        .config_general(Empty::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        before.data,
+        ErrorData::Conflict {
+            state: Some("initialized".into())
+        }
+    );
+    assert!(rig.engine.general().await.is_none());
+
+    rig.write_config("mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    let general = rig.control.config_general(Empty::default()).await.unwrap();
+    assert!(!general.fell_back);
+    assert_eq!(general.mixed_port, 7890);
+    assert!(
+        serde_json::to_value(&general)
+            .unwrap()
+            .get("fellBack")
+            .is_none()
+    );
     rig.finish().await;
 }
 
@@ -1107,6 +1159,41 @@ async fn the_log_gate_follows_the_log_subscriptions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_watch_stops_at_the_profiles_level_unless_it_ignores_it() {
+    let rig = Rig::new().await;
+    rig.write_config("log-level: warning\n");
+    rig.apply().await.unwrap();
+    let subscriber = tracing_subscriber::registry().with(LogBridge::new(
+        rig.bus.gate().clone(),
+        rig.bus.clone(),
+        false,
+    ));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let watch = |level, ignore_log_level| {
+        rig.control.log_watch(LogWatchParams {
+            level: Some(level),
+            ignore_log_level,
+            ..LogWatchParams::default()
+        })
+    };
+    let mut capped = watch(LogLevel::Debug, false).await.unwrap().events;
+    let mut ignoring = watch(LogLevel::Info, true).await.unwrap().events;
+
+    tracing::debug!("below both");
+    tracing::info!("below the profile");
+    tracing::warn!("at the profile");
+    assert_eq!(next(&mut ignoring).await.text, "below the profile");
+    assert_eq!(next(&mut ignoring).await.text, "at the profile");
+    assert_eq!(next(&mut capped).await.text, "at the profile");
+
+    drop(ignoring);
+    tracing::info!("below the profile again");
+    tracing::error!("above the profile");
+    assert_eq!(next(&mut capped).await.text, "above the profile");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_traffic_stream_ticks_on_its_interval_and_totals_start_at_the_snapshot() {
     let rig = Rig::new().await;
     let mut traffic = rig
@@ -1126,6 +1213,49 @@ async fn the_traffic_stream_ticks_on_its_interval_and_totals_start_at_the_snapsh
 
     assert!(elapsed >= Duration::from_millis(180), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changes_only_traffic_stream_is_quiet_when_idle_and_sends_the_return_to_zero() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let target_port = echo_target().await;
+    let mut stream = through_the_proxy(proxy, target_port).await;
+    let quiet = Duration::from_millis(450);
+
+    let mut traffic = rig
+        .control
+        .traffic_watch(TrafficWatchParams {
+            interval_ms: Some(100),
+            changes_only: true,
+            ..TrafficWatchParams::default()
+        })
+        .await
+        .unwrap();
+    let snapshot = traffic.snapshot.take().unwrap();
+    assert!(
+        timeout(quiet, traffic.events.next()).await.is_err(),
+        "nothing moved, so nothing is sent"
+    );
+
+    stream.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    stream.read_exact(&mut echoed).await.unwrap();
+    let moving = eventually(&mut traffic.events, |sample| sample.up > 0).await;
+    assert!(moving.total_up > snapshot.total_up, "{moving:?}");
+    let stopped = eventually(&mut traffic.events, |sample| {
+        sample.up == 0 && sample.down == 0
+    })
+    .await;
+    assert!(stopped.total_up >= moving.total_up, "{stopped:?}");
+    assert!(
+        timeout(quiet, traffic.events.next()).await.is_err(),
+        "a rate of zero is sent once"
+    );
     rig.finish().await;
 }
 
@@ -1242,17 +1372,101 @@ async fn connections_arrive_as_a_snapshot_then_opens_counters_and_closes() {
         delta.closed.contains(&opened.opened[0].id)
     })
     .await;
-    assert!(
-        rig.control
-            .connection_close(ConnectionCloseParams {
-                ids: None,
-                all: false,
-            })
-            .await
-            .is_err()
-    );
+    let err = rig
+        .control
+        .connection_close(ConnectionCloseParams {
+            ids: None,
+            all: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, "name ids or set all");
     drop(watch);
     assert_eq!(rig.bus.subscribers(), 0);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_close_preserves_empty_unknown_duplicate_and_all_precedence() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let target_port = echo_target().await;
+    let mut watch = rig
+        .control
+        .connection_watch(ConnectionWatchParams::default())
+        .await
+        .unwrap();
+
+    let s1 = through_the_proxy(proxy, target_port).await;
+    let id1 = eventually(&mut watch.events, |delta| !delta.opened.is_empty())
+        .await
+        .opened[0]
+        .id;
+    let s2 = through_the_proxy(proxy, target_port).await;
+    let id2 = eventually(&mut watch.events, |delta| !delta.opened.is_empty())
+        .await
+        .opened[0]
+        .id;
+    let s3 = through_the_proxy(proxy, target_port).await;
+    let id3 = eventually(&mut watch.events, |delta| !delta.opened.is_empty())
+        .await
+        .opened[0]
+        .id;
+
+    rig.control
+        .connection_close(ConnectionCloseParams {
+            ids: Some(Vec::new()),
+            all: false,
+        })
+        .await
+        .unwrap();
+    rig.control
+        .connection_close(ConnectionCloseParams {
+            ids: Some(vec![u64::MAX]),
+            all: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rig.engine.connection_count(), 3);
+
+    rig.control
+        .connection_close(ConnectionCloseParams {
+            ids: Some(vec![id1, id1, u64::MAX]),
+            all: false,
+        })
+        .await
+        .unwrap();
+    let closed1 = eventually(&mut watch.events, |delta| delta.closed.contains(&id1)).await;
+    assert_eq!(
+        closed1
+            .ended
+            .iter()
+            .find(|end| end.id == id1)
+            .map(|end| end.reason),
+        Some(ConnectionEndReason::Core)
+    );
+    assert_eq!(rig.engine.connection_count(), 2);
+
+    rig.control
+        .connection_close(ConnectionCloseParams {
+            ids: Some(vec![u64::MAX]),
+            all: true,
+        })
+        .await
+        .unwrap();
+    let mut remaining = std::collections::HashSet::from([id2, id3]);
+    while !remaining.is_empty() {
+        let delta = eventually(&mut watch.events, |delta| !delta.closed.is_empty()).await;
+        for id in delta.closed {
+            remaining.remove(&id);
+        }
+    }
+    assert_eq!(rig.engine.connection_count(), 0);
+
+    drop((s1, s2, s3, watch));
     rig.finish().await;
 }
 
@@ -1301,6 +1515,106 @@ async fn a_closed_connection_brings_its_final_totals_to_a_watch_without_counters
         "without counters only closes carry totals: {closed:?}"
     );
     drop(watch);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_counter_and_non_counter_watchers_preserve_periodic_and_final_totals() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+    let target_port = echo_target().await;
+
+    let mut plain = rig
+        .control
+        .connection_watch(ConnectionWatchParams {
+            counters: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _log = rig
+        .control
+        .log_watch(LogWatchParams::default())
+        .await
+        .unwrap();
+    assert!(!concord_common::EventSink::wants_connection_counters(
+        rig.bus.as_ref()
+    ));
+
+    let mut stream = through_the_proxy(proxy, target_port).await;
+    let opened = eventually(&mut plain.events, |delta| !delta.opened.is_empty()).await;
+    let id = opened.opened[0].id;
+    let mut echoed = [0u8; 4];
+    stream.write_all(b"ping").await.unwrap();
+    stream.read_exact(&mut echoed).await.unwrap();
+    timeout(PATIENCE, async {
+        loop {
+            let ready = rig
+                .control
+                .connection_snapshot()
+                .connections
+                .iter()
+                .any(|conn| conn.id == id && (conn.upload, conn.download) == (4, 4));
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connection did not record initial traffic");
+
+    let mut counted = rig
+        .control
+        .connection_watch(ConnectionWatchParams {
+            counters: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(concord_common::EventSink::wants_connection_counters(
+        rig.bus.as_ref()
+    ));
+    let snapshot = counted.snapshot.take().unwrap();
+    let seen = snapshot
+        .connections
+        .iter()
+        .find(|conn| conn.id == id)
+        .expect("late counter watcher sees initial totals in snapshot");
+    assert_eq!((seen.upload, seen.download), (4, 4));
+
+    stream.write_all(b"pong").await.unwrap();
+    stream.read_exact(&mut echoed).await.unwrap();
+    eventually(&mut counted.events, |delta| {
+        delta
+            .counters
+            .iter()
+            .any(|counter| counter.id == id && (counter.upload, counter.download) == (8, 8))
+    })
+    .await;
+
+    drop(counted);
+    assert!(!concord_common::EventSink::wants_connection_counters(
+        rig.bus.as_ref()
+    ));
+    stream.write_all(b"last").await.unwrap();
+    stream.read_exact(&mut echoed).await.unwrap();
+    stream.shutdown().await.unwrap();
+    drop(stream);
+
+    let closed = eventually(&mut plain.events, |delta| delta.closed.contains(&id)).await;
+    let totals = closed
+        .counters
+        .iter()
+        .find(|counter| counter.id == id)
+        .expect("non-counter watcher still receives final totals on close");
+    assert_eq!((totals.upload, totals.download), (12, 12));
+    assert!(closed.ended.iter().any(|end| end.id == id));
+
+    drop((plain, _log));
     rig.finish().await;
 }
 
@@ -1476,34 +1790,114 @@ async fn a_closed_connection_says_which_side_ended_it_or_that_the_core_did() {
 async fn answer_names(socket: UdpSocket) {
     let mut buf = [0u8; 512];
     while let Ok((len, from)) = socket.recv_from(&mut buf).await {
-        let query = &buf[..len];
-        let mut name = Vec::new();
-        let mut end = 12;
-        while end < len && query[end] != 0 {
-            let label = usize::from(query[end]);
-            name.push(
-                String::from_utf8_lossy(&query[end + 1..(end + 1 + label).min(len)]).into_owned(),
-            );
-            end += 1 + label;
+        if let Some(reply) = answer(&buf[..len]) {
+            let _ = socket.send_to(&reply, from).await;
         }
-        let Some(question) = query.get(12..end + 5) else {
-            continue;
-        };
-        let is_a = question[question.len() - 4..question.len() - 2] == [0, 1];
-        let address = if name.join(".") == "mapped.test" {
-            [198, 51, 100, 7]
-        } else {
-            [127, 0, 0, 1]
-        };
-        let mut reply = query[..2].to_vec();
-        reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(is_a), 0, 0, 0, 0]);
-        reply.extend_from_slice(question);
-        if is_a {
-            reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-            reply.extend_from_slice(&address);
-        }
-        let _ = socket.send_to(&reply, from).await;
     }
+}
+
+fn answer(query: &[u8]) -> Option<Vec<u8>> {
+    let len = query.len();
+    let mut name = Vec::new();
+    let mut end = 12;
+    while end < len && query[end] != 0 {
+        let label = usize::from(query[end]);
+        name.push(
+            String::from_utf8_lossy(&query[end + 1..(end + 1 + label).min(len)]).into_owned(),
+        );
+        end += 1 + label;
+    }
+    let question = query.get(12..end + 5)?;
+    let is_a = question[question.len() - 4..question.len() - 2] == [0, 1];
+    let address = if name.join(".") == "mapped.test" {
+        [198, 51, 100, 7]
+    } else {
+        [127, 0, 0, 1]
+    };
+    let mut reply = query[..2].to_vec();
+    reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(is_a), 0, 0, 0, 0]);
+    reply.extend_from_slice(question);
+    if is_a {
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        reply.extend_from_slice(&address);
+    }
+    Some(reply)
+}
+
+/// A DNS-over-HTTP upstream that answers the first request on each connection and then keeps the
+/// connection open without answering, as a server on a network the device has left does.
+async fn doh_answering_once_per_connection() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head);
+                let encoded = head
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|target| target.split("dns=").nth(1))
+                    .unwrap_or_default();
+                let query = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+                let reply = answer(&query).unwrap();
+                let mut response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                    reply.len()
+                )
+                .into_bytes();
+                response.extend_from_slice(&reply);
+                stream.write_all(&response).await.unwrap();
+                let mut rest = [0u8; 512];
+                while matches!(stream.read(&mut rest).await, Ok(read) if read > 0) {}
+            });
+        }
+    });
+    (port, connections)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_update_drops_the_dns_connections_of_the_old_network() {
+    let rig = Rig::new().await;
+    let (port, connections) = doh_answering_once_per_connection().await;
+    rig.write_config(&format!(
+        "dns:\n  enable: true\n  nameserver:\n    - http://127.0.0.1:{port}/dns-query\n"
+    ));
+    rig.apply().await.unwrap();
+    let query = |name: &str| DnsQueryParams {
+        name: name.to_string(),
+        qtype: None,
+    };
+    rig.control.dns_query(query("before.test")).await.unwrap();
+    for (round, interface_changed) in [false, true].into_iter().enumerate() {
+        rig.control
+            .network_update(NetworkUpdateParams {
+                dns_servers: None,
+                interface_changed,
+            })
+            .await
+            .unwrap();
+        let answered = rig
+            .control
+            .dns_query(query(&format!("after{round}.test")))
+            .await;
+        assert!(
+            answered.is_ok(),
+            "interface_changed {interface_changed}: {answered:?}"
+        );
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
+    rig.finish().await;
 }
 
 fn a_query(name: &str) -> Vec<u8> {
@@ -2182,7 +2576,6 @@ async fn a_service_with_a_capability_it_lacks_answers_unsupported() {
         .control
         .tun_start(TunStartParams {
             source: TunSource::Inherited { handle: 9 },
-            stack: None,
             mtu: None,
             address: vec![],
             dns: vec![],
@@ -2207,7 +2600,6 @@ async fn an_inherited_tun_that_cannot_start_tells_the_host_why() {
         .control
         .tun_start(TunStartParams {
             source: TunSource::Inherited { handle },
-            stack: None,
             mtu: None,
             address: vec!["nonsense".to_string()],
             dns: vec![],
@@ -2272,11 +2664,20 @@ async fn mitm_validate_answers_each_line_with_its_view_or_its_issue() {
     assert_eq!(
         view("hostname", 0),
         Some(MitmLineView::Hosts(MitmHosts {
-            entries: vec![MitmHostEntry {
-                host: "a.test".into(),
-                port: None,
-                exclude: false,
-            }],
+            entries: vec![
+                MitmHostEntry {
+                    host: "a.test".into(),
+                    port: None,
+                    exclude: false,
+                    reason: None,
+                },
+                MitmHostEntry {
+                    host: "bad host".into(),
+                    port: None,
+                    exclude: false,
+                    reason: Some("unsupported character U+0020".into()),
+                },
+            ],
         }))
     );
     assert!(matches!(

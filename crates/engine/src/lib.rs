@@ -6,7 +6,13 @@ mod engine;
 mod error;
 mod fake_ip_store;
 mod faults;
+mod inbounds;
 mod lan;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the engine hands it to the network it starts")
+)]
+mod mesh_state;
 #[cfg(feature = "mitm")]
 pub mod mitm_types;
 mod ntp;
@@ -26,7 +32,7 @@ pub use concord_group::{
     DelayRecord, GroupView, HealthSnapshot, NodeStateView, NodeView, ProxyView, ProxyViews,
     SelectError, StatusRanges, UrlHealth,
 };
-pub use concord_platform::{HomeDir, local_utc_offset};
+pub use concord_platform::{CallerScope, HomeDir};
 pub use engine::{
     Engine, EngineConfig, MitmService, Providers, SetupRequest, TunPatch, UpdateRequest,
 };

@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
 use tokio::sync::Notify;
+
+type PickChange = (Arc<str>, Option<Arc<str>>);
 
 type Map = HashMap<Arc<str>, Arc<str>>;
 
@@ -12,8 +15,10 @@ type Map = HashMap<Arc<str>, Arc<str>>;
 #[derive(Default)]
 pub struct SelectionStore {
     map: ArcSwap<Map>,
-    revoked: Mutex<Vec<Arc<str>>>,
-    revoked_ready: Notify,
+    version: AtomicU64,
+    /// The engine drains provider restorations and revocations to publish them in sequence with user choices.
+    changes: Mutex<Vec<PickChange>>,
+    changes_ready: Notify,
     probing: Mutex<HashSet<Arc<str>>>,
 }
 
@@ -29,12 +34,21 @@ impl Drop for Probing {
             let mut probing = lock(&self.store.probing);
             probing.remove(&self.group);
         }
+        self.store.bump_version();
     }
 }
 
 impl SelectionStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn bump_version(&self) {
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     /// The saved names are not checked against any group's members.
@@ -45,6 +59,7 @@ impl SelectionStore {
             .map(|(group, proxy)| (Arc::from(group), Arc::from(proxy)))
             .collect();
         self.map.store(Arc::new(map));
+        self.bump_version();
     }
 
     pub fn get(&self, group: &str) -> Option<Arc<str>> {
@@ -70,6 +85,7 @@ impl SelectionStore {
             next.insert(Arc::from(group), Arc::from(proxy));
             next
         });
+        self.bump_version();
     }
 
     pub fn remove(&self, group: &str) -> bool {
@@ -79,6 +95,9 @@ impl SelectionStore {
             removed = next.remove(group).is_some();
             next
         });
+        if removed {
+            self.bump_version();
+        }
         removed
     }
 
@@ -89,6 +108,7 @@ impl SelectionStore {
             let mut probing = lock(&self.probing);
             probing.insert(group.clone());
         }
+        self.bump_version();
         Probing {
             store: Arc::clone(self),
             group: group.clone(),
@@ -99,27 +119,31 @@ impl SelectionStore {
         lock(&self.probing).contains(group)
     }
 
-    /// Drops a pick routing gave up on, and queues it for `take_revoked`, so the
-    /// engine reports a change no caller asked for.
+    pub(crate) fn restore_provider_pick(&self, group: &Arc<str>, proxy: &str) {
+        self.set(group, proxy);
+        self.report(group, Some(Arc::from(proxy)));
+    }
+
     pub fn revoke(&self, group: &Arc<str>) -> bool {
         let removed = self.remove(group);
         if removed {
-            {
-                let mut revoked = lock(&self.revoked);
-                revoked.push(group.clone());
-            }
-            self.revoked_ready.notify_one();
+            self.report(group, None);
         }
         removed
     }
 
-    pub async fn take_revoked(&self) -> Vec<Arc<str>> {
+    fn report(&self, group: &Arc<str>, proxy: Option<Arc<str>>) {
+        lock(&self.changes).push((group.clone(), proxy));
+        self.changes_ready.notify_one();
+    }
+
+    pub async fn take_changes(&self) -> Vec<PickChange> {
         loop {
-            let taken = std::mem::take(&mut *lock(&self.revoked));
+            let taken = std::mem::take(&mut *lock(&self.changes));
             if !taken.is_empty() {
                 return taken;
             }
-            self.revoked_ready.notified().await;
+            self.changes_ready.notified().await;
         }
     }
 

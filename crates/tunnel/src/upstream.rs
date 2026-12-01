@@ -116,7 +116,7 @@ impl UpstreamDialer for TunnelUpstream {
             .ok_or_else(|| io_error("the core is not running"))?;
         let mut flow = FlowState::of_intercept(&request.flow);
         flow.http = request.http.clone();
-        let decision = route_traced(&inner, &runtime, &mut flow).await?;
+        let decision = route_traced(&runtime, &mut flow, &inner.live()).await?;
         let reject = match decision.leaf.info().kind {
             OutboundKind::Reject => Some(Reject::Reply),
             OutboundKind::RejectDrop => Some(Reject::Drop),
@@ -207,7 +207,7 @@ impl UpstreamDialer for TunnelUpstream {
         self.inner
             .upgrade()
             .and_then(|inner| inner.runtime_for(flow.meta.inbound.kind))
-            .is_some_and(|runtime| runtime.program.demands().http)
+            .is_some_and(|runtime| runtime.program.reads_http())
     }
 
     fn record_closed(

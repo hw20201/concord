@@ -3,10 +3,14 @@ use std::time::Duration;
 
 use concord_common::{BoxStream, DialCx};
 use concord_quic::io_error;
-use concord_transport::h2io::{Activity, H2Body, Incoming, client_builder, spawn_connection};
+use concord_transport::h2io::{
+    Activity, H2Body, Incoming, client_builder, handshake_split, spawn_connection,
+};
 use http::{Method, Request, Uri};
 
 use super::config::Config;
+
+const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) async fn connect(config: &Config, cx: &DialCx<'_>) -> io::Result<BoxStream> {
     let io = config.link.egress.dial(cx, &config.link.server).await?;
@@ -42,18 +46,10 @@ pub(super) async fn connect_io(
         .header("accept-encoding", "gzip")
         .body(())
         .map_err(io_error)?;
-    let (sender, connection) = client_builder()
-        .max_header_list_size(10 << 20)
-        .handshake::<_, bytes::Bytes>(io)
-        .await
-        .map_err(io_error)?;
+    let builder = client_builder();
+    let (sender, connection) = handshake_split(&builder, io).await?;
     let activity = Activity::new();
-    spawn_connection(
-        tasks,
-        connection,
-        Some(Duration::from_secs(30)),
-        activity.clone(),
-    );
+    spawn_connection(tasks, connection, Some(PING_INTERVAL), activity.clone());
     let mut sender = sender.ready().await.map_err(io_error)?;
     let (response, send) = sender.send_request(request, false).map_err(io_error)?;
     let response = response.await.map_err(io_error)?;

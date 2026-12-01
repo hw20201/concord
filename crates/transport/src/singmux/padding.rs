@@ -4,7 +4,7 @@ use std::task::{Context, Poll, ready};
 
 use concord_common::BoxStream;
 use concord_common::layered::{Layered, ReadLayer, WriteLayer};
-use rand::Rng;
+use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http1::invalid;
@@ -39,7 +39,7 @@ pub(super) fn protocol_conn(inner: BoxStream, request: Vec<u8>) -> BoxStream {
     ))
 }
 
-struct Passthrough;
+pub(super) struct Passthrough;
 
 impl ReadLayer for Passthrough {
     fn poll_read<R: AsyncRead + Unpin + ?Sized>(

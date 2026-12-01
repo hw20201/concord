@@ -16,31 +16,33 @@
   lifecycle and apply in `concord-engine`; wire types in `concord-proto`. Do not add a second source of truth
   elsewhere.
 - `clippy.toml` forbids `TcpStream::connect`, `UdpSocket::bind`, `lookup_host` and `to_socket_addrs`: every outbound
-  socket goes through `Sockets`, or Android skips `protect` and `getaddrinfo` loops back into the VPN.
+  socket goes through `Sockets`, or Android skips `protect` and `getaddrinfo` loops back into the VPN. It also
+  forbids `Mutex::lock`, `RwLock::read` and `RwLock::write`: `concord_common::sync` takes the guard back from a lock
+  a panicking holder poisoned, which `panic = "unwind"` makes a live case.
 - A `Stream` impl over another stream declares every capability once with `concord_common::stream_policy!`:
   `forward` hands it unchanged to the inner stream, `own` names the methods the impl writes, and `default` keeps the
   trait default, which copies through the type's own `AsyncRead`/`AsyncWrite` and exposes nothing beneath it. A
-  wrapper that frames or meters must not forward `tcp`, `raw_socket` or `direct`, which let the relay bypass it.
+  wrapper that frames or meters must not forward `tcp` or `direct`, which let the relay bypass it.
   A missing forward compiles and silently takes the slower path, so xtask's `stream_policy` test rejects a wrapper
   without a policy, a capability left out or named twice, and a hand-written plain forward. A new `Stream` method
   gets a forwarding arm in the macro and a decision in every policy.
 - A data-path crate is built at `opt-level = 3` in the release profile and declared `Speed` in the layer table; the
   rest inherit `z` or use `s`. Moving a third-party crate to 3 needs a measurement that shows it.
-- `unsafe` is denied in the workspace and allowed only in `concord-platform`, `concord-tun`, `concord-ffi`, the
-  binaries and `tools/`, and in test files. Clippy's `undocumented_unsafe_blocks` holds every block to a `// SAFETY:`
-  comment above it; the bench harness alone states its argument in the `allow(unsafe_code)` reason instead. xtask's
-  `unsafe_policy` test rejects an `allow` or `expect` of `unsafe_code` anywhere else. A file that must call FFI
-  outside those crates is listed here with its reason and in that test's `EXEMPT`. One is today:
-  `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS bytecode once and runs that bytecode in each
-  run's fresh context, through `JS_Eval`, `JS_WriteObject`, `JS_ReadObject` and `JS_EvalFunction`, which rquickjs
-  0.14 offers only as raw calls; it reads only bytecode the same process compiled. (The record-layer reads
-  `concord-tls` needed are safe methods in `vendor/boring`.) The same test requires `[lints] workspace = true`
-  in every member's `Cargo.toml`, since a member that sets its own lints could allow `unsafe_code` there.
+- `unsafe` is denied in the workspace and allowed only in `concord-platform`, `concord-tun`, `concord-ffi`,
+  `concord-tsnet`, the binaries and `tools/`, and in test files. Clippy's `undocumented_unsafe_blocks` holds every block
+  to a `// SAFETY:` comment above it; the bench harness alone states its argument in the `allow(unsafe_code)` reason
+  instead. xtask's `unsafe_policy` test rejects an `allow` or `expect` of `unsafe_code` anywhere else. A file that must
+  call FFI outside those crates is listed here with its reason and in that test's `EXEMPT`. One is today:
+  `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS bytecode once and runs that bytecode in each run's
+  fresh context, through `JS_Eval`, `JS_WriteObject`, `JS_ReadObject` and `JS_EvalFunction`, which rquickjs 0.14 offers
+  only as raw calls; it reads only bytecode the same process compiled. (The record-layer reads `concord-tls` needed are
+  safe methods in `vendor/boring`.) The same test requires `[lints] workspace = true` in every member's `Cargo.toml`,
+  since a member that sets its own lints could allow `unsafe_code` there.
 - `#[allow]` always carries a `reason`.
 - An error a caller branches on, or that reaches the host as a code, is a typed enum (`thiserror`) that keeps its
   cause as the source. An error that only joins a list of diagnostics shown to a person (a config line that does not
   parse, a script's message) may stay a `String`.
-- Non-test files stay within 800 lines and functions within 120. xtask's `ratchets` test holds `xtask/ratchets.txt`
+- Non-test files under `crates/`, `bins/` and `tools/` stay within 800 lines and functions within 120. xtask's `ratchets` test holds `xtask/ratchets.txt`
   to the code exactly, so every change in a listed size updates its line in the same commit. Nothing new joins the
   list. A listed file or function may grow when a change needs it, with `raised from <old>: <reason>` on its line
   saying why and when it comes back down (`raised from 809: GSO coalesced write, split in B1`); the reviewer weighs
@@ -135,7 +137,8 @@
   `reference-choices.md` "Tunables" with its value, basis and citation, or a line under "Wire And Format
   Constants" there with its spec. B, C and O need a `file:line`. A row's value must equal the code's, so a changed
   value updates its row and basis in the same commit. `xtask/tunables.txt` lists the tunables still without a basis;
-  it only shrinks, and a new tunable without a basis fails at once. A literal inside an expression is not gated; the
+  it only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the
+  same change), and a new tunable without a basis fails at once. A literal inside an expression is not gated; the
   rule covers it and review enforces it.
 
 ## Vendored Crates

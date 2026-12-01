@@ -27,6 +27,8 @@ pub struct RawConfig {
     pub tun: Map,
     pub sniffer: Map,
     pub ntp: Map,
+    /// As written, with no defaults: a network is joined only when its section is there.
+    pub mesh: Map,
     pub geox_url: Map,
     pub profile: Map,
     pub experimental: Map,
@@ -136,6 +138,16 @@ pub(crate) fn asks_for_something(value: &Value) -> bool {
     }
 }
 
+fn mesh_section(report: &mut LoadReport, value: Value, templates: &HashSet<String>) -> Result<Map> {
+    let mut mesh = expect_map(value, "mesh")?;
+    section_user_keys(report, "mesh", &mut mesh, &keys::MESH, templates);
+    if let Some(Value::Object(tailscale)) = mesh.get_mut("tailscale") {
+        let tiers = &keys::MESH_TAILSCALE;
+        section_user_keys(report, "mesh.tailscale", tailscale, tiers, templates);
+    }
+    Ok(mesh)
+}
+
 /// An unknown key whose value defines an anchor is a template, which mihomo ignores once its
 /// aliases are expanded, so it is dropped without a warning.
 fn section_user_keys(
@@ -195,6 +207,7 @@ impl RawConfig {
             tun: keys::tun_defaults(),
             sniffer: keys::sniffer_defaults(),
             ntp: keys::ntp_defaults(),
+            mesh: Map::new(),
             geox_url: keys::geox_defaults(),
             profile: keys::profile_defaults(),
             experimental: keys::experimental_defaults(),
@@ -242,6 +255,7 @@ impl RawConfig {
                 name @ ("dns" | "tun" | "sniffer" | "ntp" | "geox-url" | "profile") => {
                     raw.section(name, value, &doc.anchored)?;
                 }
+                "mesh" => raw.mesh = mesh_section(&mut raw.report, value, &doc.anchored)?,
                 "experimental" => {
                     let user = expect_map(value, "experimental")?;
                     raw.experimental = keys::overlay(&keys::experimental_defaults(), user);
@@ -259,8 +273,7 @@ impl RawConfig {
                         scalars.insert(key, value);
                     }
                     Some(Tier::T2) => {
-                        let geodata_off = other == "geodata-mode" && value == Value::Bool(false);
-                        if asks_for_something(&value) && !geodata_off {
+                        if asks_for_something(&value) {
                             raw.report.warn(
                                 "unsupported_key",
                                 other,
@@ -377,6 +390,9 @@ impl RawConfig {
         ] {
             out.insert(name.into(), Value::Object(section.clone()));
         }
+        if !self.mesh.is_empty() {
+            out.insert("mesh".into(), Value::Object(self.mesh.clone()));
+        }
         for (key, value) in &self.extra {
             out.insert(key.clone(), value.clone());
         }
@@ -454,6 +470,9 @@ pub fn raw_to_yaml(raw: &RawConfig) -> String {
     ] {
         yaml::write_entry(&mut out, name, &Value::Object(section.clone()));
     }
+    if !raw.mesh.is_empty() {
+        yaml::write_entry(&mut out, "mesh", &Value::Object(raw.mesh.clone()));
+    }
     for (key, value) in &raw.extra {
         yaml::write_entry(&mut out, key, value);
     }
@@ -514,7 +533,7 @@ mod tests {
         assert_eq!(get("ipv6"), true);
         assert_eq!(get("find-process-mode"), "strict");
         assert_eq!(get("geo-update-interval"), 24);
-        assert_eq!(get("geodata-loader"), "memconservative");
+        assert_eq!(get("geodata-loader"), Value::Null);
         assert_eq!(get("authentication"), serde_json::json!([]));
         assert_eq!(get("skip-auth-prefixes"), Value::Null);
         assert_eq!(get("dns.enhanced-mode"), "redir-host");
@@ -533,7 +552,7 @@ mod tests {
             get("dns.nameserver"),
             serde_json::json!(["https://doh.pub/dns-query", "tls://223.5.5.5:853"])
         );
-        assert_eq!(get("tun.stack"), "Mips");
+        assert_eq!(get("tun.stack"), Value::Null);
         assert_eq!(get("tun.dns-hijack"), serde_json::json!(["0.0.0.0:53"]));
         assert_eq!(get("tun.auto-route"), true);
         assert_eq!(get("ntp.server"), "time.apple.com");
@@ -547,7 +566,7 @@ mod tests {
             get("geox-url.mmdb"),
             "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb"
         );
-        assert_eq!(get("experimental.quic-go-disable-ecn"), true);
+        assert_eq!(get("experimental.quic-go-disable-ecn"), Value::Null);
         assert_eq!(get("hosts"), serde_json::json!({}));
         assert_eq!(get("rule"), serde_json::json!([]));
         assert_eq!(get("proxies"), serde_json::json!([]));
@@ -623,20 +642,23 @@ mod tests {
 
     #[test]
     fn unknown_and_t2_keys_are_kept_and_reported() {
-        let raw = parse_raw(b"listeners:\n  - {name: a, type: mixed, port: 1}\nfoo: bar\ntun:\n  enable: true\n  gso-max-size: 4\n").unwrap();
+        let raw = parse_raw(
+            b"iptables:\n  enable: true\nfoo: bar\ntun:\n  enable: true\n  icmp-timeout: 4\n",
+        )
+        .unwrap();
         let json = raw.to_json();
         assert_eq!(json["foo"], "bar");
-        assert_eq!(json["listeners"][0]["name"], "a");
-        assert_eq!(json["tun"]["gso-max-size"], 4);
+        assert_eq!(json["iptables"]["enable"], true);
+        assert_eq!(json["tun"]["icmp-timeout"], 4);
         let paths: Vec<&str> = raw
             .report
             .warnings
             .iter()
             .map(|w| w.path.as_str())
             .collect();
-        assert!(paths.contains(&"listeners"));
+        assert!(paths.contains(&"iptables"));
         assert!(paths.contains(&"foo"));
-        assert!(paths.contains(&"tun.gso-max-size"));
+        assert!(paths.contains(&"tun.icmp-timeout"));
     }
 
     #[test]

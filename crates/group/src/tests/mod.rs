@@ -4,6 +4,7 @@ mod dialing;
 mod groups;
 mod providers;
 mod public_suffix;
+mod selection_alg;
 mod smart;
 mod smart_wire;
 mod views;
@@ -39,6 +40,7 @@ pub struct Behavior {
     pub fail: AtomicBool,
     pub status: AtomicU16,
     pub connects: AtomicUsize,
+    pub links: AtomicUsize,
     pub requests: AtomicUsize,
     pub last_request: Mutex<String>,
     pub dialer: Mutex<Option<String>>,
@@ -51,6 +53,7 @@ impl Default for Behavior {
             fail: AtomicBool::new(false),
             status: AtomicU16::new(204),
             connects: AtomicUsize::new(0),
+            links: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             last_request: Mutex::new(String::new()),
             dialer: Mutex::new(None),
@@ -103,6 +106,10 @@ impl FakeNode {
 impl Outbound for FakeNode {
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn link_changed(&self) {
+        self.behavior.links.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
@@ -201,8 +208,13 @@ impl NodeFactory for FakeFactory {
     }
 }
 
+type PublishHook = Box<dyn Fn(&CoreEvent) + Send>;
+
 #[derive(Default)]
-pub struct Events(pub Mutex<Vec<CoreEvent>>);
+pub struct Events {
+    pub seen: Mutex<Vec<CoreEvent>>,
+    on_publish: Mutex<Option<PublishHook>>,
+}
 
 impl EventSink for Events {
     fn enabled(&self) -> bool {
@@ -210,13 +222,20 @@ impl EventSink for Events {
     }
 
     fn publish(&self, event: CoreEvent) {
-        lock(&self.0).push(event);
+        if let Some(hook) = lock(&self.on_publish).as_ref() {
+            hook(&event);
+        }
+        lock(&self.seen).push(event);
     }
 }
 
 impl Events {
+    pub fn on_publish(&self, hook: impl Fn(&CoreEvent) + Send + 'static) {
+        *lock(&self.on_publish) = Some(Box::new(hook));
+    }
+
     pub fn delays(&self) -> Vec<(String, String, i32)> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::Delay(d) => Some((d.name.clone(), d.url.clone(), d.value)),
@@ -226,7 +245,7 @@ impl Events {
     }
 
     pub fn resources(&self) -> Vec<(String, ResourcePhase)> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::Resource(update) => {
@@ -238,7 +257,7 @@ impl Events {
     }
 
     pub fn loops(&self) -> Vec<String> {
-        lock(&self.0)
+        lock(&self.seen)
             .iter()
             .filter_map(|event| match event {
                 CoreEvent::DialerLoop(name) => Some(name.to_string()),
@@ -412,6 +431,7 @@ impl Rig {
                 sock_opts: SockOpts::default(),
                 tcp_concurrent: false,
                 ipv6: true,
+                mesh: None,
             }),
             fetcher: fetcher.clone(),
             events: events.clone(),

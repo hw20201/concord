@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub(crate) struct IpStream<T> {
+pub struct IpStream<T> {
     conn: TcpConn,
     _tunnel: Arc<T>,
 }
@@ -44,7 +44,7 @@ impl<T: Send + Sync + 'static> Stream for IpStream<T> {
     concord_common::stream_policy!(conn;
         forward: direct;
         default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
-            raw_socket, tcp, peer_addr, needs_handshake, into_tcp;
+            tcp, peer_addr, needs_handshake, into_tcp;
         own: into_split);
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let IpStream { conn, _tunnel } = *self;
@@ -101,7 +101,7 @@ impl<T: Send + Sync + 'static> AsyncWrite for IpWrite<T> {
 }
 
 impl<T> IpStream<T> {
-    pub(crate) fn new(conn: TcpConn, hold: Arc<T>) -> Self {
+    pub fn new(conn: TcpConn, hold: Arc<T>) -> Self {
         Self {
             conn,
             _tunnel: hold,

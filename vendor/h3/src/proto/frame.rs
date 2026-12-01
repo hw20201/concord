@@ -19,7 +19,11 @@ use super::{
 pub enum FrameError {
     Malformed,
     UnsupportedFrame(u64), // Known frames that should generate an error
-    UnknownFrame(u64),     // Unknown frames that should be ignored
+    // Concord: the payload bytes still to skip, which are discarded as they arrive rather than buffered.
+    UnknownFrame(u64, usize), // Unknown frames that should be ignored
+    // Concord: a HEADERS or PUSH_PROMISE frame, by type and payload length, over the decoder's
+    // limit, which is refused before it is buffered.
+    TooLarge(FrameType, u64),
     InvalidFrameValue,
     Incomplete(usize),
     Settings(SettingsError),
@@ -34,7 +38,10 @@ impl fmt::Display for FrameError {
         match self {
             FrameError::Malformed => write!(f, "frame is malformed"),
             FrameError::UnsupportedFrame(c) => write!(f, "frame 0x{:x} is not allowed h3", c),
-            FrameError::UnknownFrame(c) => write!(f, "frame 0x{:x} ignored", c),
+            FrameError::UnknownFrame(c, _) => write!(f, "frame 0x{:x} ignored", c),
+            FrameError::TooLarge(ty, len) => {
+                write!(f, "frame 0x{:x} payload of {} bytes is too large", ty.0, len)
+            }
             FrameError::InvalidFrameValue => write!(f, "frame value is invalid"),
             FrameError::Incomplete(x) => write!(f, "internal error: frame incomplete {}", x),
             FrameError::Settings(x) => write!(f, "invalid settings: {}", x),
@@ -61,6 +68,8 @@ pub enum Frame<B> {
     /// Conversely, when sending, send this frame and unwrap the stream
     WebTransportStream(SessionId),
     Grease,
+    // Concord: RFC 9218 PRIORITY_UPDATE for a request stream, sent by the client only.
+    PriorityUpdateRequest(VarInt, &'static [u8]),
 }
 
 /// Represents the available data len for a `Data` frame on a RecvStream
@@ -80,6 +89,12 @@ impl Frame<PayloadLen> {
 
     /// Decodes a Frame from the stream according to <https://www.rfc-editor.org/rfc/rfc9114#section-7.1>
     pub fn decode<T: Buf>(buf: &mut T) -> Result<Self, FrameError> {
+        Self::decode_bounded(buf, u64::MAX)
+    }
+
+    // Concord: bounds what is buffered before a frame is decoded, as quic-go does
+    // (`http3/frames.go:134`, `:182`, `server_conn.go:123`).
+    pub(crate) fn decode_bounded<T: Buf>(buf: &mut T, header_limit: u64) -> Result<Self, FrameError> {
         let remaining = buf.remaining();
         let ty = FrameType::decode(buf).map_err(|_| FrameError::Incomplete(remaining + 1))?;
 
@@ -101,6 +116,35 @@ impl Frame<PayloadLen> {
             return Ok(Frame::Data((len as usize).into()));
         }
 
+        let limit = match ty {
+            FrameType::HEADERS | FrameType::PUSH_PROMISE => header_limit,
+            FrameType::SETTINGS => MAX_SETTINGS,
+            FrameType::CANCEL_PUSH | FrameType::GOAWAY | FrameType::MAX_PUSH_ID => {
+                VarInt::MAX_SIZE as u64
+            }
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
+            //# These frame
+            //# types MUST NOT be sent, and their receipt MUST be treated as a
+            //# connection error of type H3_FRAME_UNEXPECTED.
+            FrameType::H2_PRIORITY
+            | FrameType::H2_PING
+            | FrameType::H2_WINDOW_UPDATE
+            | FrameType::H2_CONTINUATION => return Err(FrameError::UnsupportedFrame(ty.0)),
+            _ => {
+                let len = usize::try_from(len).unwrap_or(usize::MAX);
+                let skipped = buf.remaining().min(len);
+                buf.advance(skipped);
+                return Err(FrameError::UnknownFrame(ty.0, len - skipped));
+            }
+        };
+        if len > limit {
+            return Err(match ty {
+                FrameType::SETTINGS => FrameError::Settings(SettingsError::Exceeded),
+                FrameType::HEADERS | FrameType::PUSH_PROMISE => FrameError::TooLarge(ty, len),
+                _ => FrameError::Malformed,
+            });
+        }
+
         if buf.remaining() < len as usize {
             return Err(FrameError::Incomplete(2 + len as usize));
         }
@@ -117,22 +161,8 @@ impl Frame<PayloadLen> {
             FrameType::PUSH_PROMISE => Ok(Frame::PushPromise(PushPromise::decode(&mut payload)?)),
             FrameType::GOAWAY => Ok(Frame::Goaway(VarInt::decode(&mut payload)?)),
             FrameType::MAX_PUSH_ID => Ok(Frame::MaxPushId(payload.get_var()?.try_into()?)),
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
-            //# These frame
-            //# types MUST NOT be sent, and their receipt MUST be treated as a
-            //# connection error of type H3_FRAME_UNEXPECTED.
-            FrameType::H2_PRIORITY
-            | FrameType::H2_PING
-            | FrameType::H2_WINDOW_UPDATE
-            | FrameType::H2_CONTINUATION => Err(FrameError::UnsupportedFrame(ty.0)),
-            FrameType::WEBTRANSPORT_BI_STREAM | FrameType::DATA => unreachable!(),
-            _ => {
-                buf.advance(len as usize);
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
-                //# Endpoints MUST
-                //# NOT consider these frames to have any meaning upon receipt.
-                Err(FrameError::UnknownFrame(ty.0))
-            }
+            // Concord: every other type returned before its payload was read.
+            _ => unreachable!(),
         };
 
         if let Ok(_frame) = &frame {
@@ -171,6 +201,13 @@ where
                 FrameType::grease().encode(buf);
                 buf.write_var(6);
                 buf.put_slice(b"grease");
+            }
+            // Concord: see `Frame::PriorityUpdateRequest`.
+            Frame::PriorityUpdateRequest(element, value) => {
+                FrameType(PRIORITY_UPDATE_REQUEST).encode(buf);
+                buf.write_var((element.size() + value.len()) as u64);
+                element.encode(buf);
+                buf.put_slice(value);
             }
             Frame::WebTransportStream(id) => {
                 FrameType::WEBTRANSPORT_BI_STREAM.encode(buf);
@@ -234,6 +271,7 @@ impl fmt::Debug for Frame<PayloadLen> {
             Frame::Goaway(id) => write!(f, "GoAway({})", id),
             Frame::MaxPushId(id) => write!(f, "MaxPushId({})", id),
             Frame::Grease => write!(f, "Grease()"),
+            Frame::PriorityUpdateRequest(id, _) => write!(f, "PriorityUpdate({})", id),
             Frame::WebTransportStream(session) => write!(f, "WebTransportStream({:?})", session),
         }
     }
@@ -253,6 +291,7 @@ where
             Frame::Goaway(id) => write!(f, "GoAway({})", id),
             Frame::MaxPushId(id) => write!(f, "MaxPushId({})", id),
             Frame::Grease => write!(f, "Grease()"),
+            Frame::PriorityUpdateRequest(id, _) => write!(f, "PriorityUpdate({})", id),
             Frame::WebTransportStream(_) => write!(f, "WebTransportStream()"),
         }
     }
@@ -273,6 +312,10 @@ impl<T, U> PartialEq<Frame<T>> for Frame<U> {
             Frame::Goaway(x) => matches!(other, Frame::Goaway(y) if x == y),
             Frame::MaxPushId(x) => matches!(other, Frame::MaxPushId(y) if x == y),
             Frame::Grease => matches!(other, Frame::Grease),
+            // Concord: the variant Concord adds.
+            Frame::PriorityUpdateRequest(x, v) => {
+                matches!(other, Frame::PriorityUpdateRequest(y, w) if x == y && v == w)
+            }
             Frame::WebTransportStream(x) => {
                 matches!(other, Frame::WebTransportStream(y) if x == y)
             }
@@ -311,11 +354,26 @@ frame_types! {
     WEBTRANSPORT_BI_STREAM = 0x41,
 }
 
+// Concord: RFC 9218 §7.2; not in `frame_types!`, so received ones stay unknown and ignored.
+const PRIORITY_UPDATE_REQUEST: u64 = 0xf0700;
+
 impl FrameType {
     /// returns a FrameType type with random number of the 0x1f * N + 0x21
     /// format within the range of the Varint implementation
     pub fn grease() -> Self {
         FrameType(fastrand::u64(0..0x210842108421083) * 0x1f + 0x21)
+    }
+}
+
+/// A reserved frame of type `0x1f * N + 0x21` and `N % 4` random octets, for a random 32-bit `N`.
+// Concord: Chromium's control-stream grease, quiche `HttpEncoder::SerializeGreasingFrame`.
+pub(crate) fn encode_chromium_grease<B: BufMut>(buf: &mut B) {
+    let n = fastrand::u32(..);
+    FrameType(0x1f * u64::from(n) + 0x21).encode(buf);
+    let len = n % 4;
+    buf.write_var(u64::from(len));
+    for _ in 0..len {
+        buf.put_u8(fastrand::u8(..));
     }
 }
 
@@ -397,6 +455,12 @@ impl SettingId {
         SettingId(fastrand::u64(0..0x210842108421083) * 0x1f + 0x21)
     }
 
+    /// A reserved id as Chromium picks one, `0x1f * N + 0x21` for a random 32-bit `N`.
+    // Concord: quiche `QuicSendControlStream::MaybeSendSettingsFrame`.
+    pub fn chromium_grease() -> Self {
+        SettingId(0x1f * u64::from(fastrand::u32(..)) + 0x21)
+    }
+
     fn is_supported(self) -> bool {
         matches!(
             self,
@@ -461,6 +525,9 @@ setting_identifiers! {
 }
 
 const SETTINGS_LEN: usize = 8;
+
+// Concord: quic-go refuses a larger SETTINGS frame (`http3/frames.go:182`).
+const MAX_SETTINGS: u64 = 8 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub struct Settings {
@@ -622,10 +689,38 @@ mod tests {
     use assert_matches::assert_matches;
     use std::io::Cursor;
 
+    // Concord: see `encode_chromium_grease` and `SettingId::chromium_grease`.
+    #[test]
+    fn chromium_grease_takes_a_32_bit_n_and_n_mod_4_payload_octets() {
+        let mut lengths = [0; 4];
+        let (mut highest, mut highest_id) = (0, 0);
+        for _ in 0..4000 {
+            let mut buf = Vec::new();
+            encode_chromium_grease(&mut buf);
+            let mut read = &buf[..];
+            let kind = read.get_var().unwrap();
+            let n = u32::try_from((kind - 0x21) / 0x1f).unwrap();
+            highest = highest.max(n);
+            assert_eq!((kind - 0x21) % 0x1f, 0);
+            let len = read.get_var().unwrap();
+            assert_eq!(len, u64::from(n % 4));
+            assert_eq!(read.len() as u64, len);
+            lengths[len as usize] += 1;
+
+            let SettingId(id) = SettingId::chromium_grease();
+            assert_eq!((id - 0x21) % 0x1f, 0);
+            assert!((id - 0x21) / 0x1f <= u64::from(u32::MAX));
+            highest_id = highest_id.max((id - 0x21) / 0x1f);
+        }
+        assert!(lengths.iter().all(|&count| count > 800), "{lengths:?}");
+        assert!(highest > u32::MAX / 2, "{highest}");
+        assert!(highest_id > u64::from(u32::MAX / 2), "{highest_id}");
+    }
+
     #[test]
     fn unknown_frame_type() {
         let mut buf = Cursor::new(&[22, 4, 0, 255, 128, 0, 3, 1, 2]);
-        assert_matches!(Frame::decode(&mut buf), Err(FrameError::UnknownFrame(22)));
+        assert_matches!(Frame::decode(&mut buf), Err(FrameError::UnknownFrame(22, 0)));
         assert_matches!(Frame::decode(&mut buf), Ok(Frame::CancelPush(PushId(2))));
     }
 
@@ -760,6 +855,6 @@ mod tests {
         raw.extend(&[6, 0, 255, 128, 0, 250, 218]);
         let mut buf = Cursor::new(&raw);
         let decoded = Frame::decode(&mut buf);
-        assert_matches!(decoded, Err(FrameError::UnknownFrame(95)));
+        assert_matches!(decoded, Err(FrameError::UnknownFrame(95, 0)));
     }
 }

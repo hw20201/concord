@@ -1,6 +1,6 @@
 mod jls;
-mod udp;
-mod wire;
+pub(crate) mod udp;
+pub(crate) mod wire;
 
 #[cfg(test)]
 mod tests;
@@ -15,15 +15,15 @@ use concord_common::{
 };
 use concord_config::proxy::{ProxyDef, ShadowQuicOpts};
 use concord_quic::{
-    BbrProfile, Brutal, CONN_WINDOW, ObfsSpec, QuicStream, STREAM_WINDOW, SharedConn,
+    BbrProfile, Brutal, CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, SharedConn,
     SwitchFactory, Transport, bbr_factory, bbr_window, io_error, or_default,
 };
+use quinn::VarInt;
 use quinn::congestion::ControllerFactory;
-use quinn::{TransportConfig, VarInt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
-use self::jls::{JlsClient, JlsUser};
+use self::jls::JlsClient;
 use self::udp::{ShadowPackets, Shared};
 use self::wire::{
     ASSOCIATE_DATAGRAM, ASSOCIATE_STREAM, CONNECT, brutal_request, read_brutal_response, request,
@@ -31,14 +31,14 @@ use self::wire::{
 };
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, info_for};
-use crate::quic::{Crypto, QuicLink};
+use crate::quic::{Crypto, LinkTransport, QuicLink};
 use crate::session_slot::SessionSlot;
 use crate::util::parse_bps;
+use concord_tls::JlsAuth;
 
 const DEFAULT_FRAME: u64 = 1400;
 const DEFAULT_STREAMS: u64 = 1024;
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
-const BRUTAL_MTU: u16 = 1200;
 
 struct SqConn {
     shared: SharedConn<Shared>,
@@ -72,12 +72,11 @@ struct ShadowQuic {
     info: OutboundInfo,
     link: QuicLink,
     settings: Settings,
-    controllers: Arc<SwitchFactory>,
     current: SessionSlot<SqConn>,
     connecting: tokio::sync::Mutex<()>,
 }
 
-async fn read_uni(stream: &mut quinn::RecvStream, shared: &Shared) -> io::Result<()> {
+pub(crate) async fn read_uni(stream: &mut quinn::RecvStream, shared: &Shared) -> io::Result<()> {
     let id = stream.read_u16().await?;
     let (inbox, addr) = shared.target(id).await?;
     loop {
@@ -114,15 +113,10 @@ async fn negotiate(
     } else {
         rx
     };
-    let Some(switch) = controllers.handle() else {
-        return;
-    };
     if !auto && rate > 0 {
-        switch.replace(Box::new(Brutal::new(rate, BRUTAL_MTU, Instant::now())));
+        controllers.replace_brutal(Brutal::shadowquic(rate, conn.rtt(), Instant::now()));
     } else {
-        switch.replace(
-            bbr_factory(settings.profile, settings.bbr_window).build(Instant::now(), BRUTAL_MTU),
-        );
+        controllers.rebuild(bbr_factory(settings.profile, settings.bbr_window));
     }
 }
 
@@ -144,11 +138,13 @@ impl ShadowQuic {
             }));
         }
         let Settings { up, down, .. } = self.settings;
-        if up > 0 || down > 0 {
+        if (up > 0 || down > 0)
+            && let Some(controllers) = shared.quic.congestion().cloned()
+        {
             let settings = Arc::new(self.settings);
             tasks.push(shared.quic.tasks.spawn(negotiate(
                 shared.quic.conn.clone(),
-                self.controllers.clone(),
+                controllers,
                 settings,
             )));
         }
@@ -176,22 +172,18 @@ impl ShadowQuic {
         command: u8,
         target: &Address,
     ) -> io::Result<(Arc<SqConn>, QuicStream)> {
-        let mut last = None;
-        for _ in 0..2 {
-            let conn = self.offer(cx).await?;
-            match conn.shared.quic.conn.open_bi().await {
-                Ok((send, recv)) => {
-                    let mut stream = QuicStream::new(send, recv, Box::new(conn.clone()));
-                    stream.write_all(&request(command, target)?).await?;
-                    return Ok((conn, stream));
-                }
-                Err(err) => {
-                    self.forget(&conn);
-                    last = Some(io_error(err));
-                }
+        let conn = self.offer(cx).await?;
+        match conn.shared.quic.conn.open_bi().await {
+            Ok((send, recv)) => {
+                let mut stream = QuicStream::new(send, recv, Box::new(conn.clone()));
+                stream.write_all(&request(command, target)?).await?;
+                Ok((conn, stream))
+            }
+            Err(err) => {
+                self.forget(&conn);
+                Err(io_error(err))
             }
         }
-        Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotConnected)))
     }
 }
 
@@ -238,7 +230,7 @@ impl Outbound for ShadowQuic {
     }
 }
 
-fn controller(
+pub(crate) fn controller(
     name: &str,
     window: u64,
     profile: BbrProfile,
@@ -254,19 +246,19 @@ fn datagram_frame(opts: &ShadowQuicOpts) -> u64 {
     or_default(opts.max_datagram_frame_size, DEFAULT_FRAME)
 }
 
-fn transport(opts: &ShadowQuicOpts, controllers: Arc<SwitchFactory>) -> Arc<TransportConfig> {
+fn transport(opts: &ShadowQuicOpts) -> Transport {
     Transport {
         stream_window: or_default(opts.recv_window_conn, STREAM_WINDOW),
         conn_window: or_default(opts.recv_window, CONN_WINDOW),
         peer_bounded_send: true,
+        idle: MAX_IDLE,
         keep_alive: (opts.keep_alive_interval > 0)
             .then(|| Duration::from_millis(u64::from(opts.keep_alive_interval))),
         datagram_frame: datagram_frame(opts),
         streams: Some(or_default(opts.max_open_streams, DEFAULT_STREAMS)),
         mtu_discovery: !opts.disable_mtu_discovery,
-        congestion: Some(controllers),
+        congestion: None,
     }
-    .build()
 }
 
 /// `Ok(true)` when QUIC version 1 is among the requested ones.
@@ -305,18 +297,18 @@ pub(crate) fn build(
     } else {
         opts.alpn.clone()
     };
-    let user = JlsUser {
+    let user = JlsAuth {
         username: opts.username.clone(),
         password: opts.password.clone(),
     };
     let jls = JlsClient::new(user, &alpn)
         .map_err(|err| BuildError::invalid(format!("shadowquic tls: {err}")))?;
     let window = bbr_window(opts.cwnd);
-    let controllers = SwitchFactory::new(controller(
+    let initial = controller(
         &opts.congestion_controller,
         window,
         BbrProfile::parse(&opts.bbr_profile),
-    ));
+    );
     let link = QuicLink {
         egress: Egress::new(&def.name, &def.common),
         server: Address::new(&opts.server, opts.port),
@@ -326,7 +318,10 @@ pub(crate) fn build(
             opts.sni.clone()
         }),
         crypto: Crypto::Custom(Arc::new(jls)),
-        transport: transport(opts, controllers.clone()),
+        transport: LinkTransport::Switchable {
+            transport: transport(opts),
+            initial,
+        },
         obfs: ObfsSpec::None,
         hop: None,
         datagram_frame: Some(datagram_frame(opts)),
@@ -342,7 +337,6 @@ pub(crate) fn build(
             bbr_window: window,
             profile: BbrProfile::parse(&opts.bbr_profile),
         },
-        controllers,
         current: SessionSlot::default(),
         connecting: tokio::sync::Mutex::new(()),
     }))

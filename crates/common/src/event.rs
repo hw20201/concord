@@ -172,7 +172,6 @@ pub struct GeneralChange {
     pub geox_url: Option<BTreeMap<String, String>>,
     pub tun_enable: Option<bool>,
     pub tun_device: Option<String>,
-    pub tun_stack: Option<String>,
     pub tun_auto_route: Option<bool>,
 }
 
@@ -235,6 +234,11 @@ pub enum CoreEvent {
     Resource(ResourceUpdate),
     RouteChanged(RouteView),
     DialerLoop(Arc<str>),
+    /// The node of that name can carry nothing until its user logs in at `url`.
+    NodeLogin {
+        name: Arc<str>,
+        url: String,
+    },
     State(StateChange),
     ScriptNotification(ScriptNotification),
 }
@@ -245,6 +249,12 @@ pub trait EventSink: Send + Sync {
     fn enabled(&self) -> bool;
     fn publish(&self, event: CoreEvent);
 
+    /// Whether any subscriber wants periodic per-connection traffic counters.
+    /// Sinks that do not separate topics inherit [`enabled`](Self::enabled).
+    fn wants_connection_counters(&self) -> bool {
+        self.enabled()
+    }
+
     /// Whether the event was queued. A report of cumulative totals retries when it
     /// was not, and so must not count itself as delivered.
     fn offer(&self, event: CoreEvent) -> bool {
@@ -254,6 +264,12 @@ pub trait EventSink: Send + Sync {
 
     /// A listed connection ended; its counters no longer move.
     fn closed(&self, _record: &ConnRecord) {}
+
+    /// A connection that failed to open: listed as opened and closed at once.
+    fn failed(&self, record: Arc<ConnRecord>) {
+        self.publish(CoreEvent::Request(record.clone()));
+        self.closed(&record);
+    }
 }
 
 pub struct NullSink;

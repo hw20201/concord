@@ -19,7 +19,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::fetch::{download, touch};
+use super::fetch::download;
 use super::geo::{GEO_REPARSES, GeoUpdater};
 use crate::error::{ResourceError, RuleLoadError};
 use crate::route::RouteCounters;
@@ -40,6 +40,14 @@ pub(crate) fn rule_set_request(url: &str) -> FetchRequest {
 
 fn md5_of(bytes: &[u8]) -> Hash {
     Md5::digest(bytes).into()
+}
+
+fn hex(hash: &Hash) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn default_cache_path(url: &str) -> String {
+    format!("rules/{}", hex(&md5_of(url.as_bytes())))
 }
 
 pub(crate) struct RuleProvider {
@@ -136,7 +144,7 @@ impl RuleProviders {
                 RuleSource::File { path } => Some(confine(path)?),
                 RuleSource::Http(http) => {
                     let relative = if http.path.is_empty() {
-                        format!("rules/{:x}", Md5::digest(http.url.as_bytes()))
+                        default_cache_path(&http.url)
                     } else {
                         http.path.clone()
                     };
@@ -249,13 +257,11 @@ impl RuleProviders {
         let hash = md5_of(&bytes);
         if provider.holds(hash) {
             if let (true, Some(path)) = (update_file, provider.path.clone()) {
-                let _ = tokio::task::spawn_blocking(move || touch(&path)).await;
+                let home = self.home.clone();
+                let _ = tokio::task::spawn_blocking(move || home.touch(&path)).await;
             }
             provider.remember(None, SystemTime::now());
             return Ok(Refresh::Unchanged);
-        }
-        if bytes.is_empty() {
-            return Ok(Refresh::Updated);
         }
         let bytes = self.parse(provider, bytes).await?;
         if let (true, Some(path)) = (update_file, provider.path.clone()) {
@@ -270,7 +276,7 @@ impl RuleProviders {
     }
 
     /// True means what is on disk is older than the update interval.
-    async fn initial(&self, provider: &RuleProvider) -> Result<bool, RuleLoadError> {
+    pub(crate) async fn initial(&self, provider: &RuleProvider) -> Result<bool, RuleLoadError> {
         if let RuleSource::Inline { payload } = &provider.def.source {
             let parsed = self.parse_entries(provider, payload).await;
             for warning in &parsed.warnings {
@@ -287,24 +293,31 @@ impl RuleProviders {
             }
             provider.handle.store(parsed.set);
         }
-        if let Some(path) = &provider.path
-            && let Ok(bytes) = tokio::fs::read(path).await
-        {
-            let modified = tokio::fs::metadata(path)
-                .await
-                .and_then(|meta| meta.modified())
-                .ok();
-            let loaded = self.load_buf(provider, bytes, false).await;
-            if let Some(at) = modified {
-                provider.remember(None, at);
-            }
-            match loaded {
-                Ok(_) => {
-                    let interval = Duration::from_secs(u64::from(provider.def.interval));
-                    return Ok(provider.since_update() > interval);
+        if let Some(path) = &provider.path {
+            let home = self.home.clone();
+            let path = path.clone();
+            let local = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                use std::io::Read as _;
+                let mut file = home.open_read(&path)?;
+                let modified = file.metadata().and_then(|meta| meta.modified()).ok();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok((bytes, modified))
+            })
+            .await;
+            if let Ok(Ok((bytes, modified))) = local {
+                let loaded = self.load_buf(provider, bytes, false).await;
+                if let Some(at) = modified {
+                    provider.remember(None, at);
                 }
-                Err(err) => {
-                    tracing::warn!("[Provider] {} read local file: {err}", provider.def.name);
+                match loaded {
+                    Ok(_) => {
+                        let interval = Duration::from_secs(u64::from(provider.def.interval));
+                        return Ok(provider.since_update() > interval);
+                    }
+                    Err(err) => {
+                        tracing::warn!("[Provider] {} read local file: {err}", provider.def.name);
+                    }
                 }
             }
         }
@@ -321,10 +334,12 @@ impl RuleProviders {
             RuleSource::File { .. } => {
                 let path = provider
                     .path
-                    .as_ref()
+                    .clone()
                     .ok_or_else(|| ResourceError::Other("no path".to_string()))?;
-                let bytes = tokio::fs::read(path)
+                let home = self.home.clone();
+                let bytes = tokio::task::spawn_blocking(move || home.read(&path))
                     .await
+                    .map_err(|err| ResourceError::Other(err.to_string()))?
                     .map_err(|err| ResourceError::Other(err.to_string()))?;
                 (bytes, false)
             }
@@ -428,6 +443,12 @@ impl RuleProviders {
         loading: &AtomicUsize,
         stop: &CancellationToken,
     ) {
+        let watch = match (&provider.def.source, &provider.path) {
+            (RuleSource::File { .. }, Some(path)) => {
+                Some(concord_platform::FileWatch::new(path.clone()))
+            }
+            _ => None,
+        };
         let report = |phase| self.report(provider, phase);
         let (fetch, initial) = {
             let load = self.initial(provider);
@@ -470,8 +491,7 @@ impl RuleProviders {
         if loading.fetch_sub(1, Ordering::AcqRel) == 1 {
             tokio::task::spawn_blocking(concord_platform::release_free_memory);
         }
-        if let (RuleSource::File { .. }, Some(path)) = (&provider.def.source, &provider.path) {
-            let mut watch = concord_platform::FileWatch::new(path.clone());
+        if let Some(mut watch) = watch {
             loop {
                 watch.changed().await;
                 self.pull_with_log(provider).await;
@@ -505,5 +525,126 @@ impl RuleProviders {
         }
         self.release(provider);
         pulled.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use concord_common::sync::lock;
+    use concord_common::{CoreEvent, EventSink, ResourcePhase};
+    use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
+    use concord_group::{FetchError, FetchErrorKind, FetchRequest, FetchResponse, Fetcher};
+    use concord_platform::HomeDir;
+    use concord_rules::RuleSetStore;
+    use concord_rules::geo::GeoStore;
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+
+    use super::{RuleProviders, default_cache_path};
+    use crate::resources::geo::GeoUpdater;
+    use crate::route::RouteCounters;
+
+    struct NoFetch;
+
+    #[async_trait]
+    impl Fetcher for NoFetch {
+        async fn get(&self, _: FetchRequest) -> Result<FetchResponse, FetchError> {
+            Err(FetchError::new(FetchErrorKind::Connection, "unused"))
+        }
+    }
+
+    struct WriteOnFailure {
+        path: PathBuf,
+        body: &'static str,
+        phases: Mutex<Vec<ResourcePhase>>,
+    }
+
+    impl EventSink for WriteOnFailure {
+        fn enabled(&self) -> bool {
+            true
+        }
+
+        fn publish(&self, event: CoreEvent) {
+            if let CoreEvent::Resource(update) = event {
+                if matches!(update.phase, ResourcePhase::Failed(_)) {
+                    let _ = std::fs::write(&self.path, self.body);
+                }
+                lock(&self.phases).push(update.phase);
+            }
+        }
+    }
+
+    #[test]
+    fn default_cache_path_uses_lowercase_md5_hex() {
+        assert_eq!(
+            default_cache_path(""),
+            "rules/d41d8cd98f00b204e9800998ecf8427e"
+        );
+        assert_eq!(
+            default_cache_path("abc"),
+            "rules/900150983cd24fb0d6963f7d28e17f72"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_written_as_initial_load_reports_failure_is_still_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        let events = Arc::new(WriteOnFailure {
+            path: dir.path().join("r.txt"),
+            body: "10.0.0.0/8\n",
+            phases: Mutex::new(Vec::new()),
+        });
+        let route = Arc::new(RouteCounters::new(events.clone()));
+        let geo_store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(geo_store.clone(), events.clone(), route.clone());
+        let store = Arc::new(RuleSetStore::default());
+        let defs = vec![RuleProviderDef {
+            name: "local".to_string(),
+            behavior: RuleBehavior::IpCidr,
+            format: RuleFormat::Text,
+            interval: 0,
+            source: RuleSource::File {
+                path: "r.txt".to_string(),
+            },
+            fallback: vec!["127.0.0.1/32".to_string()],
+            path_in_bundle: String::new(),
+            raw: Default::default(),
+        }];
+        let providers = Arc::new(
+            RuleProviders::new(
+                &defs,
+                &store,
+                &geo,
+                home,
+                Arc::new(NoFetch),
+                events.clone(),
+                route,
+            )
+            .unwrap(),
+        );
+        let stop = CancellationToken::new();
+        let answered = CancellationToken::new();
+        answered.cancel();
+        let tasks = TaskTracker::new();
+        providers.start(stop.clone(), answered, &tasks);
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let seen = lock(&events.phases).clone();
+        assert!(
+            seen.contains(&ResourcePhase::Updated),
+            "file written during initial failure report was missed: {seen:?}"
+        );
+        let set = providers.get("local").unwrap().handle.load();
+        assert!(set.match_ip(std::net::Ipv4Addr::new(10, 0, 0, 1).into(), &geo_store));
+        assert!(!set.match_ip(std::net::Ipv4Addr::LOCALHOST.into(), &geo_store));
+        stop.cancel();
+        tasks.close();
+        tasks.wait().await;
     }
 }

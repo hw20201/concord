@@ -5,18 +5,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::mitm::{self, Wire};
-use crate::origin::{CHUNK, Ports};
+use crate::origin::Ports;
 use crate::probe::{self, Delta, Window};
-use crate::sockets;
 use crate::socks::{self, Entry, Udp};
 use crate::stats;
+use crate::stream::{self, Direction};
 use crate::syscalls;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -37,12 +37,13 @@ pub enum Workload {
     HttpRr,
     PageLoad,
     Idle,
+    Quiet,
     Startup,
     Large,
 }
 
 impl Workload {
-    pub const ALL: [Workload; 17] = [
+    pub const ALL: [Workload; 18] = [
         Workload::TcpDown,
         Workload::TcpUp,
         Workload::TcpMulti,
@@ -58,6 +59,7 @@ impl Workload {
         Workload::HttpRr,
         Workload::PageLoad,
         Workload::Idle,
+        Workload::Quiet,
         Workload::Startup,
         Workload::Large,
     ];
@@ -79,6 +81,7 @@ impl Workload {
             Workload::HttpRr => "http-rr",
             Workload::PageLoad => "page-load",
             Workload::Idle => "idle",
+            Workload::Quiet => "quiet",
             Workload::Startup => "startup",
             Workload::Large => "large",
         }
@@ -113,6 +116,9 @@ impl Workload {
             Workload::Idle => {
                 "memory per held connection, and what stays after they close; on mitm cases each holds a TLS session after one exchange"
             }
+            Workload::Quiet => {
+                "one proven connection held for the window with no traffic: the core's wake-ups per minute (context switches; with --count-syscalls its epoll and futex calls)"
+            }
             Workload::Startup => "spawn to first proxied byte, idle memory, threads, exit time",
             Workload::Large => "a large generated profile: time to ready and peak memory",
         }
@@ -139,7 +145,10 @@ impl Workload {
 
     /// Runs against a fresh core each trial rather than the case's shared one.
     pub fn fresh_core(self) -> bool {
-        matches!(self, Workload::Idle | Workload::Startup | Workload::Large)
+        matches!(
+            self,
+            Workload::Idle | Workload::Quiet | Workload::Startup | Workload::Large
+        )
     }
 
     pub fn per_case(self) -> bool {
@@ -162,6 +171,7 @@ pub struct Ctx {
     pub origin: std::net::IpAddr,
     pub ports: Ports,
     pub warmup: Duration,
+    pub first_byte_timeout: Duration,
     pub duration: Duration,
     pub pids: Pids,
     pub flows: usize,
@@ -173,6 +183,7 @@ pub struct Ctx {
     pub udp_window: usize,
     pub idle_conns: usize,
     pub net_counters: bool,
+    pub client_rate: Option<f64>,
     pub far_netns: Option<String>,
     /// Set on the mitm cases, whose origin gave the CA.
     pub tls: Option<crate::mitm::Clients>,
@@ -181,7 +192,7 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    fn at(&self, port: u16) -> SocketAddr {
+    pub(crate) fn at(&self, port: u16) -> SocketAddr {
         SocketAddr::new(self.origin, port)
     }
 }
@@ -197,7 +208,7 @@ pub(crate) struct Windows {
 }
 
 pub(crate) struct Closed {
-    core: Delta,
+    pub(crate) core: Delta,
     server: Option<Delta>,
     origin: Option<Delta>,
     client: Delta,
@@ -235,10 +246,15 @@ impl Windows {
     }
 }
 
-const MIB: f64 = 1024.0 * 1024.0;
+pub(crate) const MIB: f64 = 1024.0 * 1024.0;
 
 /// Cost of the window per `unit_count` units of work, named `per`.
-fn costs(m: &mut Metrics, closed: &Closed, bytes: Option<u64>, per: Option<(&str, f64, f64)>) {
+pub(crate) fn costs(
+    m: &mut Metrics,
+    closed: &Closed,
+    bytes: Option<u64>,
+    per: Option<(&str, f64, f64)>,
+) {
     let core = &closed.core;
     let cpu = core.cpu_ns() as f64;
     m.insert("cores".into(), core.cores());
@@ -370,17 +386,17 @@ fn latency_metrics(m: &mut Metrics, prefix: &str, samples: &mut [u64], unit_ns: 
     );
 }
 
-type Io<T> = Result<T, String>;
+pub(crate) type Io<T> = Result<T, String>;
 
-fn io(what: &str) -> impl FnOnce(std::io::Error) -> String + '_ {
+pub(crate) fn io(what: &str) -> impl FnOnce(std::io::Error) -> String + '_ {
     move |e| format!("{what}: {e}")
 }
 
 pub async fn run(workload: Workload, ctx: &Ctx) -> Io<Metrics> {
     match workload {
-        Workload::TcpDown => stream(ctx, Direction::Down, 1).await,
-        Workload::TcpUp => stream(ctx, Direction::Up, 1).await,
-        Workload::TcpMulti => stream(ctx, Direction::Down, ctx.flows).await,
+        Workload::TcpDown => stream::run(ctx, Direction::Down, 1).await,
+        Workload::TcpUp => stream::run(ctx, Direction::Up, 1).await,
+        Workload::TcpMulti => stream::run(ctx, Direction::Down, ctx.flows).await,
         Workload::TcpRr => rr(ctx).await,
         Workload::TcpCrr => crr(ctx).await,
         Workload::UdpStream => udp(ctx, ctx.udp_size, ctx.udp_window, 1).await,
@@ -398,198 +414,9 @@ pub async fn run(workload: Workload, ctx: &Ctx) -> Io<Metrics> {
         }
         Workload::HttpRr => mitm::rr(ctx, Wire::Plain).await,
         Workload::PageLoad => page_load(ctx).await,
-        Workload::Idle | Workload::Startup | Workload::Large => {
+        Workload::Idle | Workload::Quiet | Workload::Startup | Workload::Large => {
             Err(format!("{} runs on a fresh core", workload.name()))
         }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    Down,
-    Up,
-}
-
-/// Bulk transfer over `flows` connections. Down counts what the client reads, up
-/// what the origin reports it received, so neither side's buffering inflates a rate.
-async fn stream(ctx: &Ctx, direction: Direction, flows: usize) -> Io<Metrics> {
-    let counters: Arc<Vec<AtomicU64>> = Arc::new((0..flows).map(|_| AtomicU64::new(0)).collect());
-    let stop = Arc::new(AtomicBool::new(false));
-    let failed = Arc::new(std::sync::Mutex::new(None::<String>));
-    let target = ctx.at(match direction {
-        Direction::Down => ctx.ports.source,
-        Direction::Up => ctx.ports.sink,
-    });
-    let mut tasks = Vec::new();
-    for flow in 0..flows {
-        let stream = socks::connect(ctx.entry, target)
-            .await
-            .map_err(io("connect"))?;
-        let (counters, stop, failed) = (counters.clone(), stop.clone(), failed.clone());
-        tasks.push(tokio::spawn(async move {
-            let result = match direction {
-                Direction::Down => drain(stream, &counters[flow], &stop).await,
-                Direction::Up => fill(stream, &counters[flow], &stop).await,
-            };
-            if let Err(err) = result
-                && !stop.load(Ordering::Relaxed)
-            {
-                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.to_string());
-            }
-        }));
-    }
-    let total = || {
-        counters
-            .iter()
-            .map(|c| c.load(Ordering::Relaxed))
-            .sum::<u64>()
-    };
-    tokio::time::sleep(ctx.warmup).await;
-    let mixed_port = match ctx.entry {
-        Entry::Socks(proxy) => Some(proxy.port()),
-        Entry::Tun => None,
-    };
-    let tcp_before = sockets::snapshot(ctx.pids.core, mixed_port);
-    let net_before = ctx.net_counters.then(|| NetEdge::read(ctx));
-    let per_flow_start: Vec<u64> = counters.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    let windows = Windows::open(ctx.pids);
-    let started = Instant::now();
-    let start_bytes = total();
-    let mut intervals = Vec::new();
-    let mut last = (started, start_bytes);
-    let mut tick = tokio::time::interval_at(
-        tokio::time::Instant::now() + crate::origin::REPORT_EVERY,
-        crate::origin::REPORT_EVERY,
-    );
-    while started.elapsed() < ctx.duration {
-        tick.tick().await;
-        let now = (Instant::now(), total());
-        intervals
-            .push((now.1 - last.1) as f64 * 8.0 / 1e9 / now.0.duration_since(last.0).as_secs_f64());
-        last = now;
-    }
-    let elapsed = started.elapsed().as_secs_f64();
-    let bytes = total() - start_bytes;
-    let per_flow: Vec<f64> = counters
-        .iter()
-        .zip(&per_flow_start)
-        .map(|(c, s)| (c.load(Ordering::Relaxed) - s) as f64 * 8.0 / 1e9 / elapsed)
-        .collect();
-    let closed = windows.close();
-    let tcp_after = sockets::snapshot(ctx.pids.core, mixed_port);
-    let net_after = ctx.net_counters.then(|| NetEdge::read(ctx));
-    stop.store(true, Ordering::Relaxed);
-    for task in tasks {
-        task.abort();
-    }
-    if let Some(err) = failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        return Err(err);
-    }
-    if bytes == 0 {
-        return Err("no bytes moved".into());
-    }
-    let mut m = Metrics::new();
-    m.insert("gbps".into(), bytes as f64 * 8.0 / 1e9 / elapsed);
-    m.insert("interval_cv".into(), stats::cv(&intervals));
-    let mut sorted = intervals.clone();
-    sorted.sort_by(f64::total_cmp);
-    m.insert("interval_p10_gbps".into(), stats::quantile(&sorted, 0.1));
-    if flows > 1 {
-        m.insert("jain".into(), stats::jain(&per_flow));
-        m.insert(
-            "min_flow_gbps".into(),
-            per_flow.iter().copied().fold(f64::INFINITY, f64::min),
-        );
-        if ctx.net_counters {
-            for (flow, rate) in per_flow.iter().enumerate() {
-                m.insert(format!("flow_{flow}_gbps"), *rate);
-            }
-        }
-    }
-    costs(&mut m, &closed, Some(bytes), None);
-    if let (Some(before), Some(after)) = (&tcp_before, &tcp_after) {
-        let (received, sent) = sockets::metrics(before, after, &mut m);
-        if let Some(counts) = closed.core.syscall_counts.filter(|c| c.get("splice") == 0) {
-            let per_call =
-                |bytes: u64, calls: u64| (calls > 0).then(|| bytes as f64 / calls as f64);
-            if let Some(v) = per_call(received, counts.sum(&syscalls::RECV)) {
-                m.insert("socket_bytes_per_recv_call".into(), v);
-            }
-            if let Some(v) = per_call(sent, counts.sum(&syscalls::SEND)) {
-                m.insert("socket_bytes_per_send_call".into(), v);
-            }
-        }
-        if net_after.is_some() {
-            sockets::receive_state(before, after, &mut m);
-        }
-    }
-    if let (Some(before), Some(after)) = (&net_before, &net_after) {
-        crate::netstat::metrics(&before.counters, &after.counters, bytes, &mut m);
-        if let (Some(before), Some(after)) = (&before.server, &after.server) {
-            sockets::link_metrics(before, after, elapsed, &mut m);
-        }
-    }
-    Ok(m)
-}
-
-/// What `--net-counters` reads at one edge of a window.
-struct NetEdge {
-    counters: crate::netstat::Edge,
-    server: Option<sockets::Snapshot>,
-}
-
-impl NetEdge {
-    fn read(ctx: &Ctx) -> NetEdge {
-        let far = ctx.far_netns.as_deref();
-        NetEdge {
-            counters: crate::netstat::edge(far),
-            server: far
-                .zip(ctx.pids.server)
-                .and_then(|(netns, server)| sockets::snapshot_link(server, netns)),
-        }
-    }
-}
-
-async fn drain(
-    mut stream: tokio::net::TcpStream,
-    counter: &AtomicU64,
-    stop: &AtomicBool,
-) -> std::io::Result<()> {
-    let mut buf = vec![0u8; 4 * CHUNK];
-    while !stop.load(Ordering::Relaxed) {
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            return Err(std::io::Error::other("origin closed the download"));
-        }
-        counter.fetch_add(n as u64, Ordering::Relaxed);
-    }
-    socks::abort(stream);
-    Ok(())
-}
-
-async fn fill(
-    stream: tokio::net::TcpStream,
-    counter: &AtomicU64,
-    stop: &AtomicBool,
-) -> std::io::Result<()> {
-    let (mut read, mut write) = stream.into_split();
-    let writer = async {
-        let chunk = vec![0xa5u8; CHUNK];
-        loop {
-            write.write_all(&chunk).await?;
-        }
-    };
-    let reports = async {
-        let mut report = [0u8; 8];
-        while !stop.load(Ordering::Relaxed) {
-            read.read_exact(&mut report).await?;
-            counter.store(u64::from_le_bytes(report), Ordering::Relaxed);
-        }
-        Ok::<(), std::io::Error>(())
-    };
-    tokio::select! {
-        result = writer => result,
-        result = reports => result,
     }
 }
 
@@ -968,139 +795,6 @@ async fn udp_crr_once(entry: Entry, target: SocketAddr) -> Result<u64, String> {
         Ok(Err(err)) => Err(err.to_string()),
         Err(_) => Err("lost".into()),
     }
-}
-
-/// Holds `ctx.idle_conns` connections, each proven end to end, and reads the core
-/// before, while they are held, and after they are closed.
-pub async fn idle(ctx: &Ctx) -> Io<Metrics> {
-    if ctx.tls.is_some() {
-        let held = ctx.clone();
-        return hold(ctx, move || mitm::held(held.clone()), drop).await;
-    }
-    let (entry, target) = (ctx.entry, ctx.at(ctx.ports.echo));
-    let open = move || async move {
-        let mut stream = socks::connect(entry, target)
-            .await
-            .map_err(|e| e.to_string())?;
-        stream.write_all(b"i").await.map_err(|e| e.to_string())?;
-        let mut byte = [0u8; 1];
-        stream
-            .read_exact(&mut byte)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(stream)
-    };
-    hold(ctx, open, socks::abort).await
-}
-
-/// Opens `idle_conns` connections with `open`, 64 at a time, and reads what holding them costs.
-async fn hold<T, F, Fut>(ctx: &Ctx, open: F, close: fn(T)) -> Io<Metrics>
-where
-    T: Send + 'static,
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<T, String>> + Send + 'static,
-{
-    let pid = ctx.pids.core;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let before = probe::memory(pid, true).ok_or("read core memory")?;
-    let server_before = ctx.pids.server.and_then(|p| probe::memory(p, true));
-    let fds_before = probe::open_fds(pid);
-    let started = Instant::now();
-    let mut held = Vec::with_capacity(ctx.idle_conns);
-    let mut pending = tokio::task::JoinSet::new();
-    let mut failures = 0usize;
-    let mut first_error = None;
-    for _ in 0..ctx.idle_conns {
-        if pending.len() >= 64
-            && let Some(done) = pending.join_next().await
-        {
-            match done {
-                Ok(Ok(stream)) => held.push(stream),
-                Ok(Err(e)) => {
-                    failures += 1;
-                    first_error.get_or_insert(e);
-                }
-                Err(_) => failures += 1,
-            }
-        }
-        let opening = open();
-        pending.spawn(async move {
-            tokio::time::timeout(Duration::from_secs(10), opening)
-                .await
-                .map_err(|_| "held connection not proven within 10 s".to_string())?
-        });
-    }
-    while let Some(done) = pending.join_next().await {
-        match done {
-            Ok(Ok(stream)) => held.push(stream),
-            Ok(Err(e)) => {
-                failures += 1;
-                first_error.get_or_insert(e);
-            }
-            Err(_) => failures += 1,
-        }
-    }
-    let open_ms = started.elapsed().as_secs_f64() * 1e3;
-    if held.is_empty() {
-        return Err(format!(
-            "no connection opened: {}",
-            first_error.unwrap_or_default()
-        ));
-    }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let loaded = probe::memory(pid, true).ok_or("read core memory")?;
-    let server_loaded = ctx.pids.server.and_then(|p| probe::memory(p, true));
-    let fds_loaded = probe::open_fds(pid);
-    let count = held.len() as f64;
-    for item in held.drain(..) {
-        close(item);
-    }
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let after = probe::memory(pid, true).ok_or("read core memory")?;
-    let mut m = Metrics::new();
-    let kib = |a: u64, b: u64| (a as f64 - b as f64) / 1024.0 / count;
-    m.insert(
-        "kib_per_conn".into(),
-        kib(loaded.footprint, before.footprint),
-    );
-    m.insert(
-        "retained_kib_per_conn".into(),
-        kib(after.footprint, before.footprint),
-    );
-    m.insert("open_ms".into(), open_ms);
-    m.insert("failed".into(), failures as f64);
-    m.insert("threads_loaded".into(), loaded.threads as f64);
-    if let (Some(b), Some(l)) = (server_before, server_loaded) {
-        m.insert("server_kib_per_conn".into(), kib(l.footprint, b.footprint));
-    }
-    if let (Some(b), Some(l)) = (fds_before, fds_loaded) {
-        m.insert("fds_per_conn".into(), (l as f64 - b as f64) / count);
-    }
-    Ok(m)
-}
-
-/// After `ready`: settle, then read what an idle core holds.
-pub async fn settled(pid: u32, ready: Duration, settle: Duration) -> Metrics {
-    let ready_usage = probe::usage(pid);
-    tokio::time::sleep(settle).await;
-    let mut m = Metrics::new();
-    m.insert("ready_ms".into(), ready.as_secs_f64() * 1e3);
-    if let Some(usage) = ready_usage {
-        m.insert("ready_cpu_ms".into(), usage.cpu_ns() as f64 / 1e6);
-    }
-    if let Some(mem) = probe::memory(pid, true) {
-        m.insert("footprint_mib".into(), mem.footprint as f64 / MIB);
-        m.insert("rss_mib".into(), mem.rss as f64 / MIB);
-        m.insert("peak_mib".into(), mem.peak as f64 / MIB);
-        m.insert("threads".into(), mem.threads as f64);
-    }
-    if let Some(fds) = probe::open_fds(pid) {
-        m.insert("fds".into(), fds as f64);
-    }
-    if let Some(usage) = probe::usage(pid) {
-        m.insert("startup_cpu_ms".into(), usage.cpu_ns() as f64 / 1e6);
-    }
-    m
 }
 
 #[cfg(test)]

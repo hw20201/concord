@@ -10,9 +10,10 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::testing::{
-    Client, Handler, Reply, Rig, Service, Wire, echo, eventually, flow, flow_of, full_body,
-    offer_on, rig_for, start_server, start_service,
+    Client, Handler, Reply, Rig, Service, Wire, echo, flow, flow_of, full_body, offer_on, rig_for,
+    start_server, start_service,
 };
+use concord_test_support::eventually;
 
 /// `echo`, except `/api` answers a JSON document for the body rewrites to edit.
 fn api_or_echo() -> Handler {
@@ -737,7 +738,7 @@ async fn marks_and_keeps_what_decrypting_a_client_refused() {
     assert!(refused.is_err());
     drop(refused);
     let _ = tokio::time::timeout(Duration::from_secs(10), offer).await;
-    eventually(|| rig.dialer.marks().len() == 2 && rig.dialer.marks()[1].is_some()).await;
+    assert!(eventually(|| rig.dialer.marks().len() == 2 && rig.dialer.marks()[1].is_some()).await);
     assert_eq!(rig.dialer.marks()[1], Some(ConnMark::Refused));
 
     let mut again = Client::tls(&rig, "example.test", 443, &["http/1.1"])
@@ -889,7 +890,7 @@ async fn a_connection_dropped_before_decrypting_lists_as_plain() {
         .unwrap();
     drop(near);
     let _ = tokio::time::timeout(Duration::from_secs(10), offer).await;
-    eventually(|| rig.dialer.marks() == vec![Some(ConnMark::Plain)]).await;
+    assert!(eventually(|| rig.dialer.marks() == vec![Some(ConnMark::Plain)]).await);
 }
 
 #[tokio::test]
@@ -1017,6 +1018,88 @@ async fn the_certificate_cache_follows_the_limit() {
         ca.issue_pem(host).unwrap();
     }
     assert_eq!(ca.cached_leaves(), 2);
+
+    rig.mitm.authority().reload().unwrap();
+    let reloaded = rig.mitm.authority().current().unwrap();
+    for host in ["d.test", "e.test", "f.test"] {
+        reloaded.issue_pem(host).unwrap();
+    }
+    assert_eq!(reloaded.cached_leaves(), 2);
+
+    rig.mitm.generate_certificate().unwrap();
+    let renewed = rig.mitm.authority().current().unwrap();
+    for host in ["g.test", "h.test", "i.test"] {
+        renewed.issue_pem(host).unwrap();
+    }
+    assert_eq!(renewed.cached_leaves(), 2);
+}
+
+#[tokio::test]
+async fn sni_recheck_declines_tls_on_port_80_and_mismatched_ip_443() {
+    let server = start_server(false, &[], api_or_echo()).await;
+    let rig = rig_for(&server, None);
+    rig.config(json!({
+        "enable": true,
+        "url-rewrite": [r"^http://example\.test/ad _ reject"],
+    }));
+    let (mut near, offer) = offer_on(
+        rig.mitm.interceptor(),
+        flow_of(InboundKind::Tun, Address::new("example.test", 80)),
+    );
+    let sni_hello = build_client_hello("example.test");
+    near.write_all(&sni_hello).await.unwrap();
+    let Offer::Declined { head, .. } = offer.await.unwrap() else {
+        panic!("TLS on port 80 with empty hostlist must be declined after SNI recheck");
+    };
+    assert_eq!(head, sni_hello);
+
+    rig.config(json!({
+        "enable": true,
+        "hostname": ["allowed.a.test"],
+    }));
+    let (mut near, offer) = offer_on(
+        rig.mitm.interceptor(),
+        flow_of(InboundKind::Tun, Address::new("203.0.113.10", 443)),
+    );
+    let other_hello = build_client_hello("other.a.test");
+    near.write_all(&other_hello).await.unwrap();
+    let Offer::Declined { head, .. } = offer.await.unwrap() else {
+        panic!("IP:443 with non-matching SNI must be declined");
+    };
+    assert_eq!(head, other_hello);
+}
+
+fn build_client_hello(sni: &str) -> Vec<u8> {
+    let name = sni.as_bytes();
+    let mut sni_ext = Vec::new();
+    let list_len = (1 + 2 + name.len()) as u16;
+    sni_ext.extend_from_slice(&0u16.to_be_bytes());
+    sni_ext.extend_from_slice(&(2 + list_len).to_be_bytes());
+    sni_ext.extend_from_slice(&list_len.to_be_bytes());
+    sni_ext.push(0);
+    sni_ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    sni_ext.extend_from_slice(name);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0u8; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&sni_ext);
+
+    let mut hs = Vec::new();
+    hs.push(0x01);
+    let len = body.len() as u32;
+    hs.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+    hs.extend_from_slice(&body);
+
+    let mut rec = Vec::new();
+    rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
 }
 
 #[tokio::test]
@@ -1543,7 +1626,7 @@ async fn the_upstream_of_a_session_still_open_closes_when_the_engine_stops() {
     tokio::time::timeout(Duration::from_secs(2), tracker.wait())
         .await
         .expect("the session's tasks outlived the stop");
-    eventually(|| closed.load(Ordering::SeqCst)).await;
+    assert!(eventually(|| closed.load(Ordering::SeqCst)).await);
     drop(client);
 }
 
@@ -1717,8 +1800,8 @@ async fn a_replaced_engine_closes_its_idle_sessions_and_is_dropped() {
     assert_eq!(client.get("/x").await.status, 200);
 
     rig.config(section("b"));
-    eventually(|| closed(&client)).await;
-    eventually(|| old.upgrade().is_none()).await;
+    assert!(eventually(|| closed(&client)).await);
+    assert!(eventually(|| old.upgrade().is_none()).await);
 }
 
 #[tokio::test]
@@ -1748,7 +1831,7 @@ async fn turning_mitm_off_closes_the_idle_sessions() {
     assert_eq!(client.get("/x").await.status, 200);
 
     rig.config(json!({"enable": false}));
-    eventually(|| closed(&client)).await;
+    assert!(eventually(|| closed(&client)).await);
 }
 
 #[tokio::test]
@@ -1772,7 +1855,7 @@ async fn a_request_under_way_when_its_engine_is_replaced_is_answered_in_full() {
     release.notify_one();
     let (client, answer) = pending.await.unwrap();
     assert_eq!(answer.unwrap().text(), "done");
-    eventually(|| closed(&client)).await;
+    assert!(eventually(|| closed(&client)).await);
 }
 
 #[tokio::test]
@@ -1814,7 +1897,7 @@ async fn an_h2_client_of_a_replaced_engine_gets_goaway_and_its_open_stream_finis
     assert_eq!(response.status(), 200);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"done");
-    eventually(|| closed(&client)).await;
+    assert!(eventually(|| closed(&client)).await);
 }
 
 #[tokio::test]
@@ -1845,7 +1928,7 @@ async fn a_websocket_keeps_its_replaced_engine_until_it_closes() {
     assert!(old.upgrade().is_some());
 
     drop(tls);
-    eventually(|| old.upgrade().is_none()).await;
+    assert!(eventually(|| old.upgrade().is_none()).await);
 }
 
 #[tokio::test]
@@ -1901,4 +1984,67 @@ async fn header_rewrite_comes_before_the_url_rewrite_as_in_surge() {
         "example.test|/new|yes|",
         "the header rewrite matched the URL the client asked for"
     );
+}
+
+#[test]
+fn leaf_signing_times_out_when_the_blocking_pool_is_full() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+        let errors = rig.config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "skip-server-cert-verify": true,
+        }));
+        assert!(errors.is_empty(), "{errors:?}");
+        let ca = rig.mitm.authority().current().unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.await.unwrap();
+
+        let (mut near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+        near.write_all(&hello("example.test", &["http/1.1"]))
+            .await
+            .unwrap();
+        assert!(
+            eventually(|| ca.inflight_len() == 1).await,
+            "offer_tls should reach leaf signing"
+        );
+
+        tokio::time::pause();
+        tokio::time::advance(crate::engine::ACCEPT_TIMEOUT + Duration::from_millis(100)).await;
+        for _ in 0..16 {
+            if offer.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+        assert!(
+            offer.is_finished(),
+            "offer_tls hung past ACCEPT_TIMEOUT while blocking pool was full"
+        );
+        let outcome = offer.await.unwrap();
+        assert!(matches!(outcome, Offer::Taken));
+        assert_eq!(rig.dialer.marks(), vec![Some(ConnMark::Plain)]);
+
+        drop(release_tx);
+        blocker.await.unwrap();
+        assert!(eventually(|| ca.inflight_len() == 0).await);
+        assert_eq!(ca.cached_leaves(), 1);
+
+        let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
+            .await
+            .unwrap();
+        assert_eq!(client.get("/ok").await.text(), "example.test|/ok||");
+    });
 }

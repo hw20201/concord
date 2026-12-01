@@ -32,7 +32,7 @@ use crate::task::Tasks;
 /// its reads one fresh window as long.
 pub(crate) const SNIFF_WINDOW: Duration = Duration::from_secs(1);
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIC_MEMORY: Duration = Duration::from_secs(60);
 const QUIC_CACHE_SIZE: usize = 4096;
 const TASK_CONCURRENCY: usize = 2;
@@ -133,6 +133,15 @@ pub(crate) fn host_of(flow: &InterceptFlow) -> String {
     }
 }
 
+/// Formats `ip` into a stack buffer (RFC 4291 IPv6 text form is at most 45 bytes).
+fn fmt_ip(ip: std::net::IpAddr, buf: &mut [u8; 45]) -> &str {
+    use std::io::Write as _;
+    let mut cur = io::Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "{ip}");
+    let len = cur.position() as usize;
+    std::str::from_utf8(&buf[..len]).unwrap_or_default()
+}
+
 fn looks_like_http(data: &[u8]) -> bool {
     HTTP_METHODS.iter().any(|method| data.starts_with(method))
 }
@@ -208,6 +217,17 @@ impl Core {
         Some(ca)
     }
 
+    /// Fast check for whether TLS decryption currently has a valid CA, avoiding `Arc<Ca>` clone.
+    fn has_authority(&self) -> bool {
+        if !self.config.decrypt_tls {
+            return false;
+        }
+        if self.config.ca_fingerprint.is_empty() {
+            return self.shared.authority.has_available();
+        }
+        self.authority().is_some()
+    }
+
     /// Runs for every TCP connection, so it has to be cheap. Without TLS
     /// decryption only plain HTTP is offered, which never runs on 443.
     pub fn match_tcp(&self, flow: &InterceptFlow) -> bool {
@@ -222,11 +242,14 @@ impl Core {
         let domain = domain_of(flow);
         if port == HTTP_PORT && (self.config.plain_http || self.shared.dialer.reads_http(flow)) {
             return match (domain, flow.dst_ip) {
-                ("", Some(ip)) => !hosts.excludes(&ip.to_string(), port),
+                ("", Some(ip)) => {
+                    let mut buf = [0u8; 45];
+                    !hosts.excludes(fmt_ip(ip, &mut buf), port)
+                }
                 (domain, _) => !hosts.excludes(domain, port),
             };
         }
-        if port == HTTPS_PORT && self.authority().is_none() {
+        if port == HTTPS_PORT && !self.has_authority() {
             return false;
         }
         if !domain.is_empty() {
@@ -239,13 +262,17 @@ impl Core {
         let Some(ip) = flow.dst_ip else {
             return false;
         };
-        port == HTTPS_PORT && hosts.includes_any() || hosts.matches(&ip.to_string(), port)
+        if port == HTTPS_PORT && hosts.includes_any() {
+            return true;
+        }
+        let mut buf = [0u8; 45];
+        hosts.matches(fmt_ip(ip, &mut buf), port)
     }
 
     pub fn drop_quic(&self, flow: &InterceptFlow) -> bool {
         if !self.config.auto_quic_block
             || self.shared.pressure.level() >= PRESSURE_RELAY
-            || self.authority().is_none()
+            || !self.has_authority()
             || !self.config.sources.allows(flow.meta.src.ip())
         {
             return false;
@@ -455,17 +482,26 @@ impl MitmEngine {
             );
             return declined(peeker);
         }
-        let config = match ca.server_config(&server_name, protocols) {
-            Ok(config) => config,
-            Err(err) => {
-                tracing::debug!("[MITM] no certificate for {server_name}: {err}");
-                session.release();
-                return Offer::Taken;
-            }
-        };
+        let deadline = tokio::time::Instant::now() + ACCEPT_TIMEOUT;
+        let config =
+            match timeout_at(deadline, ca.server_config_async(&server_name, protocols)).await {
+                Ok(Ok(config)) => config,
+                Ok(Err(err)) => {
+                    tracing::debug!("[MITM] no certificate for {server_name}: {err}");
+                    session.release();
+                    return Offer::Taken;
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "[MITM] certificate for {} ({server_name}) timed out",
+                        flow.meta.src
+                    );
+                    session.release();
+                    return Offer::Taken;
+                }
+            };
         let io = PeekedStream::new(peeker.buf, peeker.stream);
-        let accepted =
-            tokio::time::timeout(ACCEPT_TIMEOUT, TlsAcceptor::from(config).accept(io)).await;
+        let accepted = timeout_at(deadline, TlsAcceptor::from(config).accept(io)).await;
         match accepted {
             Ok(Ok(tls)) => {
                 session.decrypted();

@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
@@ -15,7 +15,7 @@ use concord_engine::{
     Engine, EngineConfig, Failure, ProxyView, RouteHit, SetupRequest, UpdateRequest,
 };
 use concord_platform::{NativePlatform, Platform};
-use concord_test_support::{tcp_echo, udp_echo};
+use concord_test_support::{eventually, notified_until, port_to_bind_later, tcp_echo, udp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -43,6 +43,9 @@ mod download_peak;
 #[path = "e2e/script_cost.rs"]
 mod script_cost;
 
+#[path = "e2e/inbounds.rs"]
+mod inbounds;
+
 #[path = "e2e/rematch.rs"]
 mod rematch;
 
@@ -52,11 +55,15 @@ mod smart;
 #[path = "e2e/find_process.rs"]
 mod find_process;
 
+#[path = "e2e/mesh.rs"]
+mod mesh;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Events {
     seen: Mutex<Vec<CoreEvent>>,
+    changed: tokio::sync::Notify,
 }
 
 impl EventSink for Events {
@@ -66,6 +73,7 @@ impl EventSink for Events {
 
     fn publish(&self, event: CoreEvent) {
         lock(&self.seen).push(event);
+        self.changed.notify_waiters();
     }
 }
 
@@ -95,26 +103,23 @@ impl Events {
             })
             .collect()
     }
-}
 
-/// The core binds its ports later than this picks them. They come from below
-/// the ephemeral range, so another test's `bind(0)` or outgoing connection
-/// cannot take one in between, and never repeat within the process.
-fn free_port() -> u16 {
-    static NEXT: OnceLock<AtomicU16> = OnceLock::new();
-    let next = NEXT.get_or_init(|| AtomicU16::new(10_000 + (std::process::id() % 20_000) as u16));
-    loop {
-        let port = next.fetch_add(1, Ordering::Relaxed);
-        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port));
-        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port));
-        if tcp.is_ok() && udp.is_ok() {
-            return port;
-        }
+    fn loaded_count(&self, wanted: &str) -> usize {
+        self.loaded()
+            .iter()
+            .filter(|name| name.as_str() == wanted)
+            .count()
+    }
+
+    async fn wait_for(&self, limit: Duration, ready: impl FnMut() -> bool) -> bool {
+        notified_until(&self.changed, limit, ready).await
     }
 }
 
 /// Answers each path with its body; anything else is a 404.
-async fn http_server(routes: HashMap<&'static str, String>) -> (SocketAddr, Arc<AtomicUsize>) {
+async fn http_server<B: AsRef<[u8]> + Send + Sync + 'static>(
+    routes: HashMap<&'static str, B>,
+) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -137,16 +142,22 @@ async fn http_server(routes: HashMap<&'static str, String>) -> (SocketAddr, Arc<
                 let head = String::from_utf8_lossy(&head);
                 let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let response = match routes.get(path.as_str()) {
-                    Some(body) => format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    ),
+                    Some(body) => {
+                        let body = body.as_ref();
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(body);
+                        response
+                    }
                     None => {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_string()
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
                     }
                 };
-                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&response).await;
                 let _ = stream.shutdown().await;
             });
         }
@@ -296,16 +307,6 @@ async fn greeter_server() -> SocketAddr {
     addr
 }
 
-async fn eventually(mut check: impl FnMut() -> bool) -> bool {
-    for _ in 0..200 {
-        if check() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    check()
-}
-
 struct Rig {
     engine: Arc<Engine>,
     events: Arc<Events>,
@@ -346,8 +347,16 @@ impl Rig {
     }
 
     fn on(home: tempfile::TempDir, platform: Arc<dyn Platform>) -> Rig {
+        Rig::built(home, Engine::new, platform)
+    }
+
+    fn built(
+        home: tempfile::TempDir,
+        build: impl FnOnce(EngineConfig) -> Arc<Engine>,
+        platform: Arc<dyn Platform>,
+    ) -> Rig {
         let events = Arc::new(Events::default());
-        let engine = Engine::new(EngineConfig {
+        let engine = build(EngineConfig {
             sink: events.clone(),
             android: false,
             platform,
@@ -356,7 +365,7 @@ impl Rig {
         Rig {
             engine,
             events,
-            mixed: free_port(),
+            mixed: port_to_bind_later(),
             home,
         }
     }
@@ -560,6 +569,7 @@ async fn the_selected_map_is_honoured_when_a_config_applies() {
 async fn a_rejected_config_falls_back_to_direct_and_says_so() {
     let echo = tcp_echo().await;
     let rig = Rig::new();
+    assert!(rig.engine.general().await.is_none());
     let failure = rig
         .apply("rules:\n  - NOT-A-RULE,x,DIRECT\n")
         .await
@@ -568,6 +578,7 @@ async fn a_rejected_config_falls_back_to_direct_and_says_so() {
         panic!("{failure:?}");
     };
     assert!(message.contains("NOT-A-RULE"), "{message}");
+    assert!(rig.engine.general().await.unwrap().fell_back);
     rig.engine.start_listeners().await;
     assert!(
         socks_connect(rig.mixed, echo).await.is_err(),
@@ -628,7 +639,7 @@ async fn a_provider_emptied_for_override_expr_leaves_the_config_running() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_geo_file_that_cannot_be_fetched_rejects_the_config() {
-    let (server, hits) = http_server(HashMap::new()).await;
+    let (server, hits) = http_server(HashMap::<_, String>::new()).await;
     let rig = Rig::new();
     let config = format!(
         "geox-url:\n  mmdb: http://{server}/Country.mmdb\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n"
@@ -737,13 +748,11 @@ async fn flaky_server(body: String) -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 async fn wait_loaded(rig: &Rig, name: &str) -> bool {
-    for _ in 0..60 {
-        if rig.events.loaded().iter().any(|loaded| loaded == name) {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    false
+    rig.events
+        .wait_for(Duration::from_secs(15), || {
+            rig.events.loaded_count(name) > 0
+        })
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -795,7 +804,11 @@ async fn a_side_load_replaces_a_rule_set_without_a_reapply() {
     );
     rig.apply(&config).await.unwrap();
     rig.engine.start_listeners().await;
-    assert!(eventually(|| rig.events.loaded().iter().any(|name| name == "local")).await);
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || rig.events.loaded_count("local") > 0)
+            .await
+    );
 
     let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut stream).await;
@@ -810,6 +823,30 @@ async fn a_side_load_replaces_a_rule_set_without_a_reapply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_mrs_cache_is_not_taken_as_loaded() {
+    let mut set = concord_common::cidr::IpCidrSet::new();
+    assert!(set.add_str("192.0.2.0/24"));
+    set.merge();
+    let mrs = concord_rules::mrs::encode(1, &concord_rules::mrs::MrsPayload::IpCidr(set));
+    let (server, hits) = http_server(HashMap::from([("/r.mrs", mrs.clone())])).await;
+    let rig = Rig::new();
+    let cache = rig.home.path().join("rules/r.mrs");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, b"").unwrap();
+    let config = format!(
+        "rule-providers:\n  local:\n    type: http\n    behavior: ipcidr\n    format: mrs\n    url: http://{server}/r.mrs\n    path: rules/r.mrs\n    interval: 3600\n\
+         rules:\n  - RULE-SET,local,REJECT\n  - MATCH,DIRECT\n"
+    );
+    rig.apply(&config).await.unwrap();
+    rig.engine.start_listeners().await;
+    assert!(wait_loaded(&rig, "local").await);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.engine.providers().get("local").unwrap().count, 1);
+    assert_eq!(std::fs::read(&cache).unwrap(), mrs);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_rule_provider_reloads_when_the_file_is_rewritten() {
     let echo = tcp_echo().await;
     let rig = Rig::new();
@@ -818,7 +855,11 @@ async fn a_file_rule_provider_reloads_when_the_file_is_rewritten() {
          rules:\n  - RULE-SET,local,REJECT\n  - MATCH,DIRECT\n";
     rig.apply(config).await.unwrap();
     rig.engine.start_listeners().await;
-    assert!(eventually(|| rig.events.loaded().iter().any(|name| name == "local")).await);
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || rig.events.loaded_count("local") >= 1)
+            .await
+    );
 
     let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut stream).await;
@@ -828,15 +869,13 @@ async fn a_file_rule_provider_reloads_when_the_file_is_rewritten() {
         format!("{}/32\n10.0.0.0/8\n", echo.ip()),
     )
     .unwrap();
-    let mut rejected = false;
-    for _ in 0..100 {
-        if refused(rig.mixed, echo).await {
-            rejected = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(rejected, "the rewritten file was never reloaded");
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || rig.events.loaded_count("local") >= 2)
+            .await,
+        "the rewritten file was never reloaded"
+    );
+    assert!(refused(rig.mixed, echo).await);
     rig.engine.shutdown().await;
 }
 
@@ -851,18 +890,27 @@ async fn a_file_rule_provider_serves_its_payload_until_the_file_loads() {
     );
     rig.apply(&config).await.unwrap();
     rig.engine.start_listeners().await;
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || {
+                rig.events
+                    .phases("local")
+                    .iter()
+                    .any(|phase| matches!(phase, ResourcePhase::Failed(_)))
+            })
+            .await,
+        "initial missing-file load never reported failure"
+    );
     assert!(refused(rig.mixed, echo).await);
 
     std::fs::write(rig.home.path().join("r.txt"), "10.0.0.0/8\n").unwrap();
-    let mut open = false;
-    for _ in 0..100 {
-        if !refused(rig.mixed, echo).await {
-            open = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    assert!(open, "the loaded file never replaced the payload");
+    assert!(
+        rig.events
+            .wait_for(PATIENCE, || rig.events.loaded_count("local") >= 1)
+            .await,
+        "the loaded file never replaced the payload"
+    );
+    assert!(!refused(rig.mixed, echo).await);
     rig.engine.shutdown().await;
 }
 
@@ -958,7 +1006,7 @@ fn last_a_record(answer: &[u8]) -> [u8; 4] {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
-    let port = free_port();
+    let port = port_to_bind_later();
     let rig = Rig::new();
     let config = format!(
         "hosts:\n  a.test: 1.2.3.4\n\
@@ -1374,7 +1422,7 @@ async fn udp_skips_a_rule_whose_outbound_has_no_udp() {
     let config = format!(
         "proxies:\n  - {{name: web, type: http, server: 127.0.0.1, port: {}}}\n\
          rules:\n  - NETWORK,UDP,web\n  - MATCH,DIRECT\n",
-        free_port()
+        port_to_bind_later()
     );
     rig.apply(&config).await.unwrap();
     rig.engine.start_listeners().await;
@@ -1454,7 +1502,7 @@ async fn direct_refuses_a_loop_back_into_the_core() {
 async fn a_fake_ip_flow_is_routed_by_the_name_behind_it() {
     let echo = tcp_echo().await;
     let (upstream, seen) = upstream_socks().await;
-    let port = free_port();
+    let port = port_to_bind_later();
     let rig = Rig::new();
     let config = format!(
         "proxies:\n  - {{name: up, type: socks5, server: 127.0.0.1, port: {upstream}}}\n\
@@ -1504,7 +1552,7 @@ async fn fake_ip_of(port: u16, host: &str) -> Ipv4Addr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stored_fake_ips_outlive_a_restart() {
-    let port = free_port();
+    let port = port_to_bind_later();
     let config = format!(
         "profile:\n  store-fake-ip: true\n\
          dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - 127.0.0.1:1\n"
@@ -1522,6 +1570,40 @@ async fn stored_fake_ips_outlive_a_restart() {
     rig.engine.start_listeners().await;
     assert_ne!(fake_ip_of(port, "new.test").await, kept);
     assert_eq!(fake_ip_of(port, "kept.test").await, kept);
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_fake_ips_flush_on_reload() {
+    let port = port_to_bind_later();
+    let stored = format!(
+        "profile:\n  store-fake-ip: true\n\
+         dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - 127.0.0.1:1\n"
+    );
+    let unstored = format!(
+        "profile:\n  store-fake-ip: false\n\
+         dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - 127.0.0.1:1\n"
+    );
+    let rig = Rig::new();
+    rig.apply(&stored).await.unwrap();
+    rig.engine.start_listeners().await;
+    let kept = fake_ip_of(port, "reloaded.test").await;
+    let cache = rig.home.path().join("fake-ip.cache");
+    assert!(!cache.exists(), "write should be coalesced before reload");
+
+    rig.apply(&unstored).await.unwrap();
+    assert!(
+        eventually(|| cache.exists()).await,
+        "reload did not flush pending fake-ip mappings"
+    );
+    rig.engine.shutdown().await;
+    let Rig { engine, home, .. } = rig;
+    drop(engine);
+
+    let rig = Rig::at(home);
+    rig.apply(&stored).await.unwrap();
+    rig.engine.start_listeners().await;
+    assert_eq!(fake_ip_of(port, "reloaded.test").await, kept);
     rig.engine.shutdown().await;
 }
 
@@ -1582,18 +1664,17 @@ async fn many_flows_leave_nothing_behind() {
     rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
     rig.engine.start_listeners().await;
 
-    // macOS caps a listen backlog at kern.ipc.somaxconn, 128 by default; 200 simultaneous
-    // connects can overflow the mixed listener's accept queue before it drains it.
-    let handshakes = Arc::new(tokio::sync::Semaphore::new(128));
+    // macOS caps a listen backlog at kern.ipc.somaxconn (128) and shares loopback mbufs across
+    // concurrent test binaries; holding permits for the whole flow keeps in-flight sockets bounded.
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(32));
     let mut tasks = Vec::new();
     for _ in 0..200 {
         let mixed = rig.mixed;
-        let handshakes = handshakes.clone();
+        let in_flight = in_flight.clone();
         tasks.push(tokio::spawn(async move {
+            let _permit = in_flight.acquire().await.expect("semaphore open");
             timeout(PATIENCE, async {
-                let permit = handshakes.acquire().await.expect("semaphore open");
                 let mut stream = socks_connect(mixed, echo).await.expect("SOCKS connect");
-                drop(permit);
                 let payload = vec![7u8; 64 * 1024];
                 let (mut read, mut write) = stream.split();
                 let send = async {
@@ -1664,11 +1745,13 @@ fn ntp_reply(request: &[u8], skew_secs: u64) -> Vec<u8> {
 async fn the_ntp_section_runs_a_service_that_a_config_without_it_stops() {
     let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = server.local_addr().unwrap().port();
+    let (replied_tx, mut replied_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let mut buf = [0u8; 128];
         while let Ok((len, peer)) = server.recv_from(&mut buf).await {
             if len >= 48 {
                 let _ = server.send_to(&ntp_reply(&buf[..len], 7200), peer).await;
+                replied_tx.send_replace(true);
             }
         }
     });
@@ -1678,26 +1761,19 @@ async fn the_ntp_section_runs_a_service_that_a_config_without_it_stops() {
     ))
     .await
     .unwrap();
-    let mut offset = 0;
-    for _ in 0..100 {
-        offset = rig.engine.clock_offset_nanos();
-        if offset != 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    timeout(PATIENCE, replied_rx.wait_for(|&sent| sent))
+        .await
+        .expect("mock NTP server never answered a request")
+        .unwrap();
+    assert!(eventually(|| rig.engine.clock_offset_nanos() != 0).await);
+    let offset = rig.engine.clock_offset_nanos();
     assert!(
         (offset - 7_200_000_000_000).abs() < 3_000_000_000,
         "offset {offset}"
     );
 
     rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
-    for _ in 0..100 {
-        if rig.engine.clock_offset_nanos() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert!(eventually(|| rig.engine.clock_offset_nanos() == 0).await);
     assert_eq!(rig.engine.clock_offset_nanos(), 0);
     rig.engine.shutdown().await;
 }
@@ -1721,13 +1797,22 @@ async fn mitm_off_leaves_flows_alone_and_capabilities_say_whether_it_is_built() 
 
 /// A SOCKS5 server with UDP ASSOCIATE that counts the datagrams it relays.
 async fn upstream_socks_udp() -> (u16, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let relayed = Arc::new(AtomicUsize::new(0));
     let count = relayed.clone();
+    let note = move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    };
+    (socks_udp_relay(note).await, relayed)
+}
+
+/// A SOCKS5 server with UDP ASSOCIATE that tells `note` where each datagram it relays goes.
+async fn socks_udp_relay(note: impl Fn(SocketAddr) + Send + Sync + 'static) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let note = Arc::new(note);
     tokio::spawn(async move {
         while let Ok((mut control, _)) = listener.accept().await {
-            let count = count.clone();
+            let note = note.clone();
             tokio::spawn(async move {
                 let mut greeting = [0u8; 3];
                 control.read_exact(&mut greeting).await.ok()?;
@@ -1754,7 +1839,7 @@ async fn upstream_socks_udp() -> (u16, Arc<AtomicUsize>) {
                                     Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]),
                                     u16::from_be_bytes([buf[8], buf[9]]),
                                 ));
-                                count.fetch_add(1, Ordering::SeqCst);
+                                note(dst);
                                 relay.send_to(&buf[10..len], dst).await.ok()?;
                             } else if let Some(client) = client {
                                 let mut back = vec![0, 0, 0, 1];
@@ -1771,7 +1856,102 @@ async fn upstream_socks_udp() -> (u16, Arc<AtomicUsize>) {
             });
         }
     });
-    (port, relayed)
+    port
+}
+
+/// A nameserver for which every name is this device: `127.0.0.1` when `v4`, and `::1`, which
+/// it answers with after `v6_wait`.
+async fn loopback_nameserver(v4: bool, v6_wait: Duration) -> SocketAddr {
+    let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+            let end = 12 + buf[12..len].iter().position(|byte| *byte == 0).unwrap() + 5;
+            let record: &[u8] = match buf[end - 3] {
+                1 if v4 => &[127, 0, 0, 1],
+                28 => &Ipv6Addr::LOCALHOST.octets(),
+                _ => &[],
+            };
+            let mut answer = buf[..end].to_vec();
+            answer[2..4].copy_from_slice(&[0x81, 0x80]);
+            answer[6..12].copy_from_slice(&[0, u8::from(!record.is_empty()), 0, 0, 0, 0]);
+            if !record.is_empty() {
+                let (kind, len) = (buf[end - 3], record.len() as u8);
+                answer.extend_from_slice(&[0xc0, 0x0c, 0, kind, 0, 1, 0, 0, 0, 60, 0, len]);
+                answer.extend_from_slice(record);
+            }
+            let wait = match record.len() {
+                16 => v6_wait,
+                _ => Duration::ZERO,
+            };
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let _ = socket.send_to(&answer, from).await;
+            });
+        }
+    });
+    addr
+}
+
+/// A SOCKS5 UDP datagram to a name.
+fn datagram_to(name: &str, port: u16) -> Vec<u8> {
+    let mut packet = vec![0, 0, 0, 3, name.len() as u8];
+    packet.extend_from_slice(name.as_bytes());
+    packet.extend_from_slice(&port.to_be_bytes());
+    packet.extend_from_slice(b"datagram");
+    packet
+}
+
+/// A UDP port bound on both loopback addresses, and how many datagrams reached each.
+async fn both_loopbacks() -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let mut tries = 0;
+    let (v4, v6) = loop {
+        let v4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        match UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await {
+            Ok(v6) => break (v4, v6),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && tries < 16 => tries += 1,
+            Err(err) => panic!("no UDP socket on [::1]:{port}: {err}"),
+        }
+    };
+    let port = v4.local_addr().unwrap().port();
+    let counted = |socket: UdpSocket| {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let count = reached.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while socket.recv_from(&mut buf).await.is_ok() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        reached
+    };
+    (port, counted(v4), counted(v6))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_datagram_to_a_name_through_a_direct_node_goes_to_the_family_of_its_ip_version() {
+    let dns = loopback_nameserver(true, Duration::ZERO).await;
+    let (port, to_v4, to_v6) = both_loopbacks().await;
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "ipv6: true\ndns:\n  enable: true\n  ipv6: true\n  nameserver: ['udp://{dns}']\nproxies:\n  - {{name: four, type: direct, ip-version: ipv4}}\n  - {{name: six, type: direct, ip-version: ipv6}}\nrules:\n  - DOMAIN,four.example,four\n  - DOMAIN,six.example,six\n  - MATCH,REJECT\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    let reached = || (to_v4.load(Ordering::SeqCst), to_v6.load(Ordering::SeqCst));
+
+    let client = associate(rig.mixed).await;
+    let packet = datagram_to("six.example", port);
+    client.socket.send_to(&packet, client.relay).await.unwrap();
+    assert!(eventually(|| reached() == (0, 1)).await, "{:?}", reached());
+    let packet = datagram_to("four.example", port);
+    client.socket.send_to(&packet, client.relay).await.unwrap();
+    assert!(eventually(|| reached() == (1, 1)).await, "{:?}", reached());
+    rig.engine.shutdown().await;
 }
 
 struct Association {
@@ -1856,7 +2036,7 @@ async fn udp_after_a_switch(switch: Switch) {
         rig.engine.stop_listeners().await;
     }
     if switch.move_port {
-        rig.mixed = free_port();
+        rig.mixed = port_to_bind_later();
     }
     let lan = if switch.open_to_lan {
         "allow-lan: true\n"

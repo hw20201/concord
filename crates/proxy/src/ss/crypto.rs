@@ -88,20 +88,23 @@ pub(crate) struct CryptoIo<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> CryptoIo<S> {
-    pub(crate) fn new(stream: S, key: &SsKey, context: SharedContext) -> Self {
+    fn with_type(stream: S, stream_type: StreamType, key: &SsKey, context: SharedContext) -> Self {
         let requirements = buffer_requirements(key.kind);
         CryptoIo {
-            inner: CryptoStream::from_stream(
-                &context,
-                stream,
-                StreamType::Client,
-                key.kind,
-                key.key(),
-            ),
+            inner: CryptoStream::from_stream(&context, stream, stream_type, key.kind, key.key()),
             context,
             tail: Tail::new(requirements.mtu),
             requirements,
         }
+    }
+
+    pub(crate) fn new(stream: S, key: &SsKey, context: SharedContext) -> Self {
+        Self::with_type(stream, StreamType::Client, key, context)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn server(stream: S, key: &SsKey, context: SharedContext) -> Self {
+        Self::with_type(stream, StreamType::Server, key, context)
     }
 }
 
@@ -144,7 +147,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for CryptoIo<S> {
 impl<S: Stream> Stream for CryptoIo<S> {
     concord_common::stream_policy!(
         own: into_split, write_requirements, peer_addr;
-        default: read_requirements, poll_read_buffer, poll_write_buffer, raw_socket, tcp,
+        default: read_requirements, poll_read_buffer, poll_write_buffer, tcp,
             needs_handshake, direct, into_tcp);
 
     fn write_requirements(&self) -> BufferRequirements {
@@ -357,7 +360,7 @@ impl<S: Stream> AsyncWrite for ClientStream<S> {
 impl<S: Stream> Stream for ClientStream<S> {
     concord_common::stream_policy!(
         own: into_split, write_requirements, poll_write_buffer, peer_addr;
-        default: read_requirements, poll_read_buffer, raw_socket, tcp, needs_handshake, direct, into_tcp);
+        default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct, into_tcp);
 
     fn write_requirements(&self) -> BufferRequirements {
         self.requirements

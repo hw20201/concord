@@ -23,7 +23,6 @@
   "routing-mark": 0,
   "geo-auto-update": false,
   "geo-update-interval": 24,
-  "geodata-loader": "memconservative",
   "tcp-concurrent": false,
   "find-process-mode": "strict",
   "global-ua": "clash.meta/1.10.0",
@@ -33,6 +32,13 @@
   "proxy-providers": null,
   "rule-providers": null,
   "sub-rules": null,
+  "listeners": [
+    {
+      "name": "extra",
+      "type": "mixed",
+      "port": 7894
+    }
+  ],
   "proxies": [
     {
       "name": "ts",
@@ -101,7 +107,6 @@
   "tun": {
     "enable": false,
     "device": "",
-    "stack": "Mips",
     "dns-mode": "",
     "dns-hijack": [
       "0.0.0.0:53"
@@ -140,10 +145,8 @@
     "store-fake-ip": false
   },
   "experimental": {
-    "fingerprints": null,
-    "quic-go-disable-gso": true,
-    "quic-go-disable-ecn": true,
-    "dialer-ip4p-convert": false
+    "dialer-ip4p-convert": false,
+    "quic-go-disable-gso": true
   },
   "tls": {
     "certificate": "",
@@ -165,13 +168,6 @@
     "h2": false,
     "limits": {}
   },
-  "listeners": [
-    {
-      "name": "extra",
-      "type": "mixed",
-      "port": 7894
-    }
-  ],
   "unknown-future-key": {
     "nested": [
       1,

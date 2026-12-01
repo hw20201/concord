@@ -6,25 +6,27 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use url::Url;
 
 use crate::common::{
-    CarrierEndpoint, DialPolicy, ServiceEndpoint, SocksCredentials, first_raw_query_value,
-    format_host_port, parse_host_port, parse_socks_value, query_first,
+    CarrierEndpoint, DialPolicy, ServiceEndpoint, SocksCredentials, decode_query_component,
+    format_host_port, parse_host_port, parse_rate, parse_socks_value, query_first,
+    query_first_with_unlisted,
 };
-use crate::transport::{MorphCipher, MorphKeys};
+use crate::protocol::Credentials;
+use crate::transport::{MorphKeys, parse_morph};
 
-const VECTOR_QUERY_KEYS: &[&str] = &[
-    "in",
+const VECTOR_CLIENT_QUERY_KEYS: &[&str] = &[
     "sni",
     "pin",
     "rate",
     "etar",
     "morph",
+    "grade",
     "cipher",
     // Concord: per-node timeouts and prelude policies, read by the client
-    // configuration below; the prelude keys are read by `MorphKeys::from_url`.
+    // configuration below; only the selected carrier's prelude key is parsed.
     "handshake-timeout",
     "setup-timeout",
     "tcp-prelude",
@@ -56,7 +58,6 @@ pub struct PortalClientConfig {
     pub(crate) setup_timeout: Duration,
     pub(crate) remote: ServiceEndpoint,
     pub(crate) net: CarrierMode,
-    pub(crate) morph: bool,
     pub(crate) morph_keys: Option<MorphKeys>,
     pub(crate) sni: Option<String>,
     pub(crate) pin: Option<String>,
@@ -100,26 +101,18 @@ impl PortalClientConfig {
                 }
             }
             "nowhere" => match query.get("net").map(String::as_str) {
-                None | Some("tcp") => CarrierMode::Tcp,
-                Some("udp") => CarrierMode::Udp,
+                None | Some("tcp" | "udp") => CarrierMode::Tcp,
                 Some(_) => bail!("share link net must be tcp or udp"),
             },
             _ => bail!("unsupported client URL scheme"),
         };
-        let cipher = MorphCipher::parse(query.get("cipher").map(String::as_str))?;
-        let morph = match query.get("morph").map(String::as_str) {
-            Some("0") => false,
-            None | Some("1") => true,
-            Some(_) => bail!("{context}: morph must be 0 or 1"),
-        };
-        if morph {
-            match net {
-                CarrierMode::Tcp => crate::transport::validate_tcp_prelude_env()?,
-                CarrierMode::Udp => crate::transport::validate_udp_prelude_env()?,
-            }
-        }
+        let morph = parse_morph(query).map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
+        // Concord: let the selected carrier's URL policy override its environment
+        // without validating the unused carrier or prechecking the environment.
         let morph_keys = morph
-            .then(|| MorphKeys::from_url(url, cipher))
+            .map(|(grade, cipher)| {
+                MorphKeys::from_url_for_carrier(url, cipher, grade, net.carrier())
+            })
             .transpose()?;
         let sni = query
             .get("sni")
@@ -157,7 +150,6 @@ impl PortalClientConfig {
                 .unwrap_or_else(crate::common::flow_setup_timeout),
             remote,
             net,
-            morph,
             morph_keys,
             sni,
             pin,
@@ -165,32 +157,48 @@ impl PortalClientConfig {
         })
     }
 
-    // Concord: public so Concord's proxy crate can parse a `vector://` URL into a client
-    // configuration and credentials without the `Vector` runtime.
-    pub fn from_probe_url(url: &Url) -> Result<(Self, crate::protocol::Credentials)> {
+    fn parse_vector_url(
+        url: &Url,
+    ) -> Result<(Self, Credentials, [i32; 2], Option<SocksListenConfig>)> {
         if url.scheme() != "vector" {
             bail!("probe requires vector://");
         }
-        let query = query_first(url, VECTOR_QUERY_KEYS)?;
-        validate_options(&query)?;
-        if first_raw_query_value(url, "in").is_some() {
-            SocksListenConfig::from_url(url)?;
-        }
-        let credentials = crate::protocol::Credentials::new(url)?;
-        Ok((Self::parse(url, &query)?, credentials))
+        let mut socks = None;
+        let query = query_first_with_unlisted(url, VECTOR_CLIENT_QUERY_KEYS, |key, raw| {
+            if key == "in" && socks.is_none() {
+                let ingress = SocksListenConfig::parse(raw);
+                if ingress.is_err() {
+                    decode_query_component(raw, "query value")?;
+                }
+                socks = Some(ingress);
+            }
+            Ok(())
+        })?;
+        let rates = [parse_rate(&query, "rate")?, parse_rate(&query, "etar")?];
+        let socks = socks.transpose()?;
+        let credentials = Credentials::new(url)?;
+        let portal = Self::parse(url, &query)?;
+        Ok((portal, credentials, rates, socks))
+    }
+
+    // Concord: public so Concord's proxy crate can parse a `vector://` URL into a client
+    // configuration and credentials without the `Vector` runtime.
+    pub fn from_probe_url(url: &Url) -> Result<(Self, Credentials)> {
+        let (portal, credentials, _, _) = Self::parse_vector_url(url)?;
+        Ok((portal, credentials))
     }
 
     pub(crate) fn from_fingerprint_url(url: &Url) -> Result<Self> {
         if url.scheme() != "nowhere" {
             bail!("fingerprint requires a nowhere:// share link");
         }
-        crate::protocol::Credentials::validated_shared_key(url, "Fingerprint configuration")?;
+        Credentials::validated_shared_key(url, "Fingerprint configuration")?;
         if !url.path().is_empty() {
             bail!("share links require HOST:PORT without carrier paths");
         }
         let mut clean = url.clone();
         clean.set_fragment(None);
-        let query = query_first(&clean, &["net", "morph", "cipher", "sni"])?;
+        let query = query_first(&clean, &["net", "morph", "grade", "cipher", "sni"])?;
         if !query.contains_key("morph") {
             bail!("fingerprint requires morph=0 or morph=1");
         }
@@ -223,9 +231,7 @@ pub(crate) struct SocksListenConfig {
 }
 
 impl SocksListenConfig {
-    fn from_url(url: &Url) -> Result<Self> {
-        let raw = first_raw_query_value(url, "in")
-            .ok_or_else(|| anyhow!("Vector configuration: in parameter is required"))?;
+    fn parse(raw: &str) -> Result<Self> {
         let (endpoint, credentials) = parse_socks_value(raw)?;
         let (host, port) = parse_host_port(&endpoint, "SOCKS ingress", true)?;
         Ok(Self {
@@ -256,15 +262,19 @@ impl std::ops::Deref for VectorConfig {
 }
 
 impl VectorConfig {
-    pub(super) fn from_url(url: &Url) -> Result<Self> {
-        let (portal, _) = PortalClientConfig::from_probe_url(url)?;
-        let query = query_first(url, VECTOR_QUERY_KEYS)?;
-        Ok(Self {
-            portal,
-            rate_mbps: parse_rate(query.get("rate").map(String::as_str), "rate")?,
-            etar_mbps: parse_rate(query.get("etar").map(String::as_str), "etar")?,
-            socks: SocksListenConfig::from_url(url)?,
-        })
+    pub(super) fn from_url(url: &Url) -> Result<(Self, Credentials)> {
+        let (portal, credentials, [rate_mbps, etar_mbps], socks) =
+            PortalClientConfig::parse_vector_url(url)?;
+        let socks = socks.context("Vector configuration: in parameter is required")?;
+        Ok((
+            Self {
+                portal,
+                rate_mbps,
+                etar_mbps,
+                socks,
+            },
+            credentials,
+        ))
     }
 
     pub(crate) fn portal_client_config(&self) -> PortalClientConfig {
@@ -273,23 +283,16 @@ impl VectorConfig {
 
     pub(super) fn effective_url(&self) -> String {
         format!(
-            "vector://{}?in={}&sni={}&pin={}&morph={}{}&rate={}&etar={}",
+            "vector://{}?in={}&sni={}&pin={}&{}&rate={}&etar={}",
             self.endpoint(),
             self.socks.endpoint(),
             self.sni.as_deref().unwrap_or(self.host()),
             self.pin.as_deref().unwrap_or("none"),
-            u8::from(self.morph),
-            self.morph_keys.as_ref().map_or("", MorphKeys::cipher_query),
+            MorphKeys::effective_query(self.morph_keys.as_ref()),
             self.rate_mbps,
             self.etar_mbps,
         )
     }
-}
-
-fn validate_options(query: &HashMap<String, String>) -> Result<()> {
-    parse_rate(query.get("rate").map(String::as_str), "rate")?;
-    parse_rate(query.get("etar").map(String::as_str), "etar")?;
-    Ok(())
 }
 
 // Concord: a timeout query value in milliseconds; absent or 0 leaves the
@@ -304,17 +307,6 @@ fn timeout_ms(query: &HashMap<String, String>, key: &str, context: &str) -> Resu
         .filter(|value| *value <= 300_000)
         .ok_or_else(|| anyhow!("{context}: {key} must be between 0 and 300000 milliseconds"))?;
     Ok(if value == 0 { None } else { Some(value) })
-}
-
-fn parse_rate(value: Option<&str>, name: &str) -> Result<i32> {
-    match value {
-        None => Ok(0),
-        Some(s) => s
-            .parse()
-            .ok()
-            .filter(|v| *v >= 0)
-            .ok_or_else(|| anyhow!("{name} must be a non-negative integer")),
-    }
 }
 
 #[cfg(test)]

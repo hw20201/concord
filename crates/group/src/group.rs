@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,9 +13,10 @@ use indexmap::IndexMap;
 use tokio::time::Instant;
 
 use crate::check::Check;
-use crate::health::{NodeHealth, StatusRanges};
-use crate::node::{Ghost, Item, Leaf, Node};
-use crate::priority::Priority;
+use crate::health::{HealthWatch, NodeHealth, StatusRanges};
+pub use crate::members::{Emptiness, Members};
+use crate::node::{Item, Leaf, Node};
+use crate::priority::{Priority, normalize_factor};
 use crate::provider::ProxyProvider;
 use crate::shared::Shared;
 use crate::smart::Owner;
@@ -36,40 +37,28 @@ pub enum Policy {
     Relay,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Emptiness {
-    NotEmpty,
-    /// Nothing to pick, and the empty fallback answers.
-    Fallback,
-    /// Every member that would match is a node the core dropped.
-    Quarantined,
+#[cfg(test)]
+std::thread_local! {
+    static URL_TEST_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FASTEST_MID_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-pub struct Members {
-    nodes: Vec<Node>,
-    ghosts: Vec<Arc<Ghost>>,
-    index: HashMap<Arc<str>, usize>,
-    versions: Vec<u32>,
-    emptiness: Emptiness,
+#[cfg(test)]
+pub(crate) fn take_url_test_scans() -> usize {
+    URL_TEST_SCANS.with(|scans| scans.replace(0))
 }
 
-impl Members {
-    pub fn nodes(&self) -> &[Node] {
-        &self.nodes
-    }
+#[cfg(test)]
+pub(crate) fn set_fastest_mid_scan(hook: impl FnOnce() + 'static) {
+    FASTEST_MID_SCAN.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
 
-    pub fn ghosts(&self) -> &[Arc<Ghost>] {
-        &self.ghosts
-    }
-
-    pub fn emptiness(&self) -> Emptiness {
-        self.emptiness
-    }
-
-    pub fn find(&self, name: &str) -> Option<&Node> {
-        self.index
-            .get(name)
-            .and_then(|index| self.nodes.get(*index))
+#[cfg(test)]
+fn fire_fastest_mid_scan() {
+    let hook = FASTEST_MID_SCAN.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -121,7 +110,7 @@ struct FastState {
 
 struct Cached {
     epoch: u64,
-    members: usize,
+    members_id: u64,
     pin: Option<Arc<str>>,
     node: Node,
 }
@@ -136,7 +125,10 @@ struct FailState {
 pub struct Group {
     parts: GroupParts,
     members: ArcSwap<Members>,
-    rebuild: Mutex<()>,
+    next_members_id: AtomicU64,
+    health_watch: Arc<HealthWatch>,
+    // Also guards a saved pick awaiting the first external provider contents.
+    rebuild: Mutex<Option<String>>,
     health: NodeHealth,
     fast: Mutex<FastState>,
     fail: Mutex<FailState>,
@@ -155,15 +147,11 @@ impl Group {
             _ => None,
         };
         let group = Group {
-            members: ArcSwap::from_pointee(Members {
-                nodes: Vec::new(),
-                ghosts: Vec::new(),
-                index: HashMap::new(),
-                versions: vec![u32::MAX; parts.uses.len()],
-                emptiness: Emptiness::Fallback,
-            }),
+            members: ArcSwap::from_pointee(Members::empty(parts.uses.len())),
+            next_members_id: AtomicU64::new(1),
+            health_watch: HealthWatch::new(),
             parts,
-            rebuild: Mutex::new(()),
+            rebuild: Mutex::default(),
             health: NodeHealth::default(),
             fast: Mutex::new(FastState::default()),
             fail: Mutex::new(FailState::default()),
@@ -224,6 +212,15 @@ impl Group {
         matches!(self.parts.policy, Policy::LoadBalance(_))
     }
 
+    pub(crate) fn is_smart(&self) -> bool {
+        self.smart.is_some()
+    }
+
+    pub(crate) fn current_members_id_if_fresh(&self) -> Option<u64> {
+        let members = self.members.load();
+        self.is_current(&members).then(|| members.id())
+    }
+
     /// Select, url-test, smart and fallback take a manual pick.
     pub fn is_selectable(&self) -> bool {
         matches!(
@@ -245,6 +242,17 @@ impl Group {
 
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.parts.shared
+    }
+
+    pub(crate) fn health_watch(&self) -> &Arc<HealthWatch> {
+        &self.health_watch
+    }
+
+    fn watches_health(&self) -> bool {
+        matches!(
+            self.parts.policy,
+            Policy::UrlTest { .. } | Policy::Smart { .. } | Policy::Fallback
+        )
     }
 
     pub(crate) fn test_timeout(&self) -> Duration {
@@ -273,23 +281,64 @@ impl Group {
         if self.is_current(&current) {
             return current;
         }
-        let _guard = lock(&self.rebuild);
+        let mut pending = lock(&self.rebuild);
         let current = self.members.load_full();
         if self.is_current(&current) {
             return current;
         }
         let next = Arc::new(self.compute());
+        if let Some(pick) = pending.as_deref() {
+            if self.lists(&next, pick) {
+                self.parts
+                    .shared
+                    .selections
+                    .restore_provider_pick(&self.parts.name, pick);
+                *pending = None;
+            } else if !self.awaiting_provider(&next) {
+                *pending = None;
+            }
+        }
         self.members.store(next.clone());
         next
     }
 
+    pub(crate) fn lists(&self, members: &Members, proxy: &str) -> bool {
+        members.find(proxy).is_some()
+            || (members.emptiness() == Emptiness::Fallback
+                && self.empty_fallback().name().as_ref() == proxy)
+    }
+
+    fn awaiting_provider(&self, members: &Members) -> bool {
+        self.parts
+            .uses
+            .iter()
+            .zip(members.versions())
+            .any(|(p, version)| p.is_external() && *version == 0)
+    }
+
+    pub(crate) fn restore_pick(&self, proxy: &str) -> bool {
+        let members = self.members();
+        if self.lists(&members, proxy) {
+            return true;
+        }
+        if self.awaiting_provider(&members) {
+            *lock(&self.rebuild) = Some(proxy.to_owned());
+        }
+        false
+    }
+
+    pub(crate) fn cancel_pending_pick(&self) {
+        *lock(&self.rebuild) = None;
+    }
+
     fn is_current(&self, members: &Members) -> bool {
-        self.parts.uses.len() == members.versions.len()
+        let versions = members.versions();
+        self.parts.uses.len() == versions.len()
             && self
                 .parts
                 .uses
                 .iter()
-                .zip(&members.versions)
+                .zip(versions)
                 .all(|(provider, version)| provider.version() == *version)
     }
 
@@ -368,10 +417,13 @@ impl Group {
                 Item::Ghost(ghost) => ghosts.push(ghost),
             }
         }
-        let mut index = HashMap::with_capacity(nodes.len());
-        for (position, node) in nodes.iter().enumerate() {
-            index.entry(node.name().clone()).or_insert(position);
-        }
+        let factors: Box<[f64]> = match &parts.policy {
+            Policy::Smart { priority, .. } if !priority.is_empty() => nodes
+                .iter()
+                .map(|node| normalize_factor(priority.factor(node.name())))
+                .collect(),
+            _ => Box::new([]),
+        };
         let emptiness = if !nodes.is_empty() {
             Emptiness::NotEmpty
         } else if (!ghosts.is_empty() || parts.refused) && !parts.explicit_fallback {
@@ -379,13 +431,16 @@ impl Group {
         } else {
             Emptiness::Fallback
         };
-        Members {
-            nodes,
-            ghosts,
-            index,
-            versions,
-            emptiness,
-        }
+        let id = self.next_members_id.fetch_add(1, Ordering::Relaxed);
+        let watch = if self.watches_health() {
+            for node in &nodes {
+                node.health().watch(&self.health_watch);
+            }
+            Some(Arc::clone(&self.health_watch))
+        } else {
+            None
+        };
+        Members::new(id, nodes, ghosts, factors, versions, emptiness, watch)
     }
 
     fn join(&self, sections: Vec<(Option<Arc<str>>, Vec<Item>)>, has_own: bool) -> Vec<Item> {
@@ -420,9 +475,11 @@ impl Group {
     /// The names the host lists: the members, or the empty fallback standing in
     /// for none, or nothing when the group refuses.
     pub fn listing(&self, members: &Members) -> Vec<Arc<str>> {
-        match members.emptiness {
+        #[cfg(test)]
+        LISTING_CALLS.with(|calls| calls.set(calls.get() + 1));
+        match members.emptiness() {
             Emptiness::NotEmpty => members
-                .nodes
+                .nodes()
                 .iter()
                 .map(|node| node.name().clone())
                 .collect(),
@@ -436,13 +493,23 @@ impl Group {
             self.touch();
         }
         let members = self.members();
-        match members.emptiness {
+        self.pick_with_members(&members, flow, host, touch)
+    }
+
+    fn pick_with_members(
+        self: &Arc<Self>,
+        members: &Arc<Members>,
+        flow: &FlowMeta,
+        host: Option<&str>,
+        touch: Touch,
+    ) -> Pick {
+        match members.emptiness() {
             Emptiness::Fallback => {
                 return Pick::Node(Node::Leaf(self.parts.empty_fallback.clone()));
             }
             Emptiness::Quarantined => {
                 let shown = members
-                    .ghosts
+                    .ghosts()
                     .first()
                     .map(|ghost| ghost.name.clone())
                     .unwrap_or_default();
@@ -472,7 +539,7 @@ impl Group {
                     if let Some(node) = members.find(&chosen) {
                         return Pick::Node(node.clone());
                     }
-                    let ghost = members.ghosts.iter().find(|ghost| ghost.name == chosen);
+                    let ghost = members.ghosts().iter().find(|ghost| ghost.name == chosen);
                     if ghost.is_some() || self.parts.quarantined.contains(&*chosen) {
                         return Pick::Rejected {
                             reason: Arc::from(format!(
@@ -484,13 +551,12 @@ impl Group {
                 }
                 Pick::Node(first.clone())
             }
-            Policy::UrlTest { tolerance } => {
-                Pick::Node(self.url_test_pick(&members, *tolerance, &Priority::default()))
-            }
-            Policy::Smart { priority, .. } => {
-                let index = self.smart.as_ref().map_or(0, |owner| {
-                    owner.pick(self, &members, priority, flow, host, touch)
-                });
+            Policy::UrlTest { tolerance } => Pick::Node(self.url_test_pick(members, *tolerance)),
+            Policy::Smart { .. } => {
+                let index = self
+                    .smart
+                    .as_ref()
+                    .map_or(0, |owner| owner.pick(self, members, flow, host, touch));
                 Pick::Node(nodes.get(index).unwrap_or(first).clone())
             }
             Policy::Fallback => {
@@ -525,32 +591,51 @@ impl Group {
         }
     }
 
-    fn url_test_pick(&self, members: &Arc<Members>, tolerance: u16, priority: &Priority) -> Node {
+    #[cfg(test)]
+    pub(crate) fn url_test_pick_with(&self, members: &Arc<Members>, tolerance: u16) -> Node {
+        self.url_test_pick(members, tolerance)
+    }
+
+    fn url_test_pick(&self, members: &Arc<Members>, tolerance: u16) -> Node {
         let shared = &self.parts.shared;
         let url = self.parts.url.as_str();
-        let pin = shared.selections.get(&self.parts.name);
-        let epoch = shared.health_epoch.load(Ordering::Acquire);
-        let ptr = Arc::as_ptr(members) as usize;
+        let members_id = members.id();
         let mut state = lock(&self.fast);
+        let pin = shared.selections.get(&self.parts.name);
+        let epoch = self.health_watch.epoch();
         if let Some(cached) = &state.cached
             && cached.epoch == epoch
-            && cached.members == ptr
+            && cached.members_id == members_id
             && cached.pin == pin
         {
             return cached.node.clone();
         }
+        #[cfg(test)]
+        URL_TEST_SCANS.with(|scans| scans.set(scans.get() + 1));
         let nodes = members.nodes();
-        let chosen = self.fastest(&mut state, nodes, pin.as_deref(), url, tolerance, priority);
-        let changed = state
+        let stale_members = state
             .cached
             .as_ref()
-            .is_none_or(|cached| !cached.node.same(&chosen));
-        state.cached = Some(Cached {
-            epoch,
-            members: ptr,
-            pin,
-            node: chosen.clone(),
-        });
+            .is_some_and(|cached| cached.members_id > members_id);
+        let chosen = if stale_members {
+            let mut prev = state.node.clone();
+            self.fastest(&mut prev, nodes, pin.as_deref(), url, tolerance)
+        } else {
+            self.fastest(&mut state.node, nodes, pin.as_deref(), url, tolerance)
+        };
+        let changed = !stale_members
+            && state
+                .cached
+                .as_ref()
+                .is_none_or(|cached| !cached.node.same(&chosen));
+        if !stale_members {
+            state.cached = Some(Cached {
+                epoch,
+                members_id,
+                pin,
+                node: chosen.clone(),
+            });
+        }
         drop(state);
         if changed {
             shared.request_refresh();
@@ -560,34 +645,31 @@ impl Group {
 
     fn fastest(
         &self,
-        state: &mut FastState,
+        previous: &mut Option<Node>,
         nodes: &[Node],
         pin: Option<&str>,
         url: &str,
         tolerance: u16,
-        priority: &Priority,
     ) -> Node {
         if let Some(pin) = pin
             && let Some(node) = nodes
                 .iter()
-                .find(|node| node.health().alive_for(url) && node.name().as_ref() == pin)
+                .find(|node| node.name().as_ref() == pin && node.health().alive_for(url))
         {
-            state.node = Some(node.clone());
+            *previous = Some(node.clone());
             return node.clone();
         }
         let mut fast = nodes
             .first()
             .cloned()
             .unwrap_or_else(|| Node::Leaf(self.parts.empty_fallback.clone()));
-        let score = |node: &Node| priority.score(node.name(), node.health().last_delay_for(url));
+        let score = |node: &Node| f64::from(node.health().last_delay_for(url));
         let mut best = score(&fast);
+        #[cfg(test)]
+        fire_fastest_mid_scan();
         let mut previous_exists = false;
         for (index, node) in nodes.iter().enumerate() {
-            if state
-                .node
-                .as_ref()
-                .is_some_and(|previous| previous.same(node))
-            {
+            if previous.as_ref().is_some_and(|prev| prev.same(node)) {
                 previous_exists = true;
             }
             if index == 0 || !node.health().alive_for(url) {
@@ -599,22 +681,29 @@ impl Group {
                 best = delay;
             }
         }
-        let keep = state.node.as_ref().filter(|previous| {
+        let keep = previous.as_ref().filter(|prev| {
             previous_exists
-                && previous.health().alive_for(url)
-                && score(previous) <= score(&fast) + f64::from(tolerance)
+                && prev.health().alive_for(url)
+                && score(prev) <= score(&fast) + f64::from(tolerance)
         });
         let chosen = keep.cloned().unwrap_or(fast);
-        state.node = Some(chosen.clone());
+        *previous = Some(chosen.clone());
         chosen
     }
 
     /// The name the host shows as the current pick; empty for load balancing.
     pub fn now(self: &Arc<Self>, flow: &FlowMeta) -> String {
+        self.now_with_members_id(flow).0
+    }
+
+    pub(crate) fn now_with_members_id(self: &Arc<Self>, flow: &FlowMeta) -> (String, u64) {
         if self.is_load_balance() {
-            return String::new();
+            return (String::new(), 0);
         }
-        self.pick(flow, None, Touch::No).name().to_string()
+        let members = self.members();
+        let id = members.id();
+        let pick = self.pick_with_members(&members, flow, None, Touch::No);
+        (pick.name().to_string(), id)
     }
 
     /// What `proxy.list` shows as `fixed`: a manual pick of an url-test or fallback.
@@ -639,7 +728,8 @@ impl Group {
     /// Counts a failed dial through this group. True when enough failed within
     /// the test window, or one was refused outright, that the group should test
     /// its members now. Running out of descriptors or memory says nothing about
-    /// the members, and a test would only ask for more.
+    /// the members, and a test would only ask for more; nor does a dial that was
+    /// kept off a node.
     pub(crate) fn dial_failed(&self, child: Option<OutboundKind>, err: &io::Error) -> bool {
         if child.is_some_and(|kind| {
             matches!(
@@ -651,8 +741,10 @@ impl Group {
                     | OutboundKind::Pass
                     | OutboundKind::PassRule
             )
-        }) || matches!(CoreError::of(err), Some(CoreError::UdpUnsupported(_)))
-            || is_local_exhaustion(err)
+        }) || matches!(
+            CoreError::of(err),
+            Some(CoreError::UdpUnsupported(_) | CoreError::BarredNode(_))
+        ) || is_local_exhaustion(err)
         {
             return false;
         }
@@ -694,4 +786,14 @@ impl Group {
         fail.checking = false;
         fail.count = 0;
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LISTING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_listing_calls() -> usize {
+    LISTING_CALLS.with(|calls| calls.replace(0))
 }

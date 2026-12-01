@@ -200,9 +200,9 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
                 .ok_or_else(|| ConfigError::new(format!("unsupported RCode type: {name}")))?;
             make(UpstreamScheme::Rcode(code), name, 0, String::new())
         }
-        "ts" | "tailscale" | "et" | "easytier" => {
+        "et" | "easytier" | "ts" | "tailscale" => {
             return Err(ConfigError::new(format!(
-                "unsupported DNS scheme {scheme}://, tailscale and easytier are not supported by this core"
+                "unsupported DNS scheme {scheme}://, it names a node this core sets aside"
             )));
         }
         other => {
@@ -212,12 +212,18 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
     Ok(upstream)
 }
 
-/// A tailscale or easytier server is reached through a node of that type, which this core sets
-/// aside, so the server is skipped; a list left with none answers REFUSED rather than letting the
-/// names go to another resolver.
-fn overlay(server: &str) -> bool {
+/// An easytier or tailscale server is asked through a node of that type, which this core has no
+/// DNS client for, so the server is skipped; a list left with none answers REFUSED rather than
+/// letting the names go to another resolver.
+fn overlay(server: &str) -> Option<&'static str> {
     let scheme = server.split_once("://").map_or("", |(scheme, _)| scheme);
-    ["ts", "tailscale", "et", "easytier"].contains(&scheme.to_ascii_lowercase().as_str())
+    match scheme.to_ascii_lowercase().as_str() {
+        "et" | "easytier" => Some("easytier DNS is not supported by this core"),
+        "ts" | "tailscale" => Some(
+            "DNS through a tailscale node is not supported by this core; the node still carries connections",
+        ),
+        _ => None,
+    }
 }
 
 fn fake_ip_range(text: &str, key: &str, v4: bool) -> Result<Option<IpCidr>> {
@@ -234,6 +240,27 @@ fn fake_ip_range(text: &str, key: &str, v4: bool) -> Result<Option<IpCidr>> {
     Ok(Some(cidr))
 }
 
+fn only_set_aside(servers: &[String]) -> bool {
+    !servers.is_empty() && servers.iter().all(|server| overlay(server).is_some())
+}
+
+fn fallback(
+    servers: &[String],
+    nameserver: &[String],
+    notes: &mut Vec<Ignored>,
+) -> Result<Vec<Upstream>> {
+    let fallback = parse_upstreams(servers, "dns.fallback", notes)?;
+    if fallback.is_empty() || !only_set_aside(nameserver) {
+        return Ok(fallback);
+    }
+    notes.push(Ignored {
+        code: "not_applied",
+        key: "dns.fallback".to_string(),
+        why: "dns.nameserver has no server this core asks, so its names are refused and not sent to the fallback".to_string(),
+    });
+    Ok(Vec::new())
+}
+
 pub fn parse_upstreams(
     servers: &[String],
     what: &str,
@@ -242,12 +269,12 @@ pub fn parse_upstreams(
     let mut out: Vec<Upstream> = Vec::with_capacity(servers.len());
     let mut skipped = false;
     for (index, server) in servers.iter().enumerate() {
-        if overlay(server) {
+        if let Some(why) = overlay(server) {
             skipped = true;
             notes.push(Ignored {
                 code: "not_applied",
                 key: format!("{what}[{index}]"),
-                why: format!("{server}: tailscale and easytier DNS are not supported by this core"),
+                why: format!("{server}: {why}"),
             });
             continue;
         }
@@ -599,7 +626,7 @@ impl DnsConfig {
             ..DnsConfig::default()
         };
         dns.nameserver = parse_upstreams(&nameserver_text, "dns.nameserver", &mut notes)?;
-        dns.fallback = parse_upstreams(&f.strings("fallback")?, "dns.fallback", &mut notes)?;
+        dns.fallback = fallback(&f.strings("fallback")?, &nameserver_text, &mut notes)?;
         dns.nameserver_policy = parse_policy(
             f.object("nameserver-policy")?,
             "dns.nameserver-policy",
@@ -633,7 +660,8 @@ impl DnsConfig {
             ));
         }
         dns.default_nameserver = parse_upstreams(&defaults, "dns.default-nameserver", &mut notes)?;
-        for (index, text) in defaults.iter().enumerate() {
+        let asked = |(_, text): &(usize, &String)| overlay(text).is_none();
+        for (index, text) in defaults.iter().enumerate().filter(asked) {
             if !parse_upstream(text).is_ok_and(|ns| ns.is_pure_ip()) {
                 return Err(ConfigError::new(format!(
                     "dns.default-nameserver[{index}]: default nameserver should be pure IP: {text}"

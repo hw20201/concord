@@ -34,6 +34,9 @@ mod udpbuf;
 mod utun;
 mod watch;
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) static SPAWN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -45,11 +48,14 @@ pub use certs::{certs_from_dirs, system_root_certs};
 pub use clock::{local_utc_offset, set_system_time};
 pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
-pub use home::HomeDir;
+pub use home::{
+    CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, framed,
+    is_setuid_elevated, is_setuid_elevated_for,
+};
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_limit, open_fd_count, raise_fd_limit};
-pub use mem::{release_free_memory, resident_memory};
+pub use mem::{disable_thp, release_free_memory, resident_memory};
 pub use native::NativePlatform;
 pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -60,7 +66,7 @@ pub use sigpipe::ignore_sigpipe;
 pub use sockopt::{
     KEEP_ALIVE, SEND_TCP_VECTORED, TRY_SEND_VECTORED, bind_to_interface, enable_tfo,
     is_global_unicast, mptcp_protocol, preconnect, prepare_udp_socket, raw_socket_of, send_space,
-    send_tcp_vectored, set_routing_mark, try_send_vectored,
+    send_tcp_vectored, set_brutal, set_routing_mark, try_send_vectored, with_foreign_socket,
 };
 pub use sparse::SparseBuf;
 #[cfg(any(target_os = "linux", target_os = "android"))]

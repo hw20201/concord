@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_api::{Control, ControlService, Delivery, Origin, Reload, valid_status_ranges};
+use concord_common::Tasks;
 use concord_proto::types::{
     ConfigPatchParams, ConnectionCloseParams, CoreEvent, DelayRunEvent, DelayRunParams,
     DelayTestParams, DnsQueryParams, Empty, EventsWatchParams, GeoUpdateParams, ProviderKind,
@@ -15,7 +16,6 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body as _, Incoming};
 use serde_json::{Map, Value, json};
-use tokio_util::sync::CancellationToken;
 
 use crate::http::{
     Body, bad_request, empty, error, json, not_found, parse_body, query, segments, unsupported,
@@ -23,9 +23,11 @@ use crate::http::{
 use crate::shapes::{self, Catalog};
 use crate::stream;
 
+const DEFAULT_CONNECTIONS_INTERVAL_MS: u64 = 1000;
+
 pub struct Routes {
     pub control: Arc<Control>,
-    pub stop: CancellationToken,
+    pub sessions: Tasks,
 }
 
 impl Routes {
@@ -43,17 +45,18 @@ impl Routes {
             })),
             (&Method::GET, ["traffic"]) => {
                 let values = stream::traffic(&self.control).await;
-                stream::respond(request, values, self.stop.clone())
+                stream::respond(request, values, &self.sessions)
             }
             (&Method::GET, ["memory"]) => {
                 let values = stream::memory(self.control.clone());
-                stream::respond(request, values, self.stop.clone())
+                stream::respond(request, values, &self.sessions)
             }
             (&Method::GET, ["logs"]) => self.logs(request).await,
             (_, ["configs", ..]) => self.configs(request, &method, &path[1..]).await,
             (_, ["proxies", rest @ ..]) => self.proxies(request, &method, rest).await,
             (&Method::GET, ["group", rest @ ..]) => self.groups(request, rest).await,
-            (&Method::GET, ["rules"]) => self.rules().await,
+            (&Method::GET, ["rules"]) => self.rules(),
+            (&Method::PATCH, ["rules", "disable"]) => self.disable_rules(request).await,
             (_, ["connections", rest @ ..]) => self.connections(request, &method, rest).await,
             (_, ["providers", "proxies", rest @ ..]) => {
                 self.proxy_providers(request, &method, rest).await
@@ -70,8 +73,7 @@ impl Routes {
                 empty(StatusCode::NO_CONTENT)
             }
             (&Method::GET, ["dns", "query"]) => self.dns_query(&request).await,
-            (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..])
-            | (&Method::PATCH, ["rules", "disable"]) => unsupported(),
+            (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..]) => unsupported(),
             (
                 _,
                 []
@@ -93,7 +95,7 @@ impl Routes {
         };
         let structured = query(request.uri(), "format").as_deref() == Some("structured");
         let values = stream::logs(&self.control, level, structured).await;
-        stream::respond(request, values, self.stop.clone())
+        stream::respond(request, values, &self.sessions)
     }
 
     async fn catalog(&self) -> Option<Catalog> {
@@ -276,7 +278,7 @@ impl Routes {
             proxies: members,
             url: query(request.uri(), "url"),
             timeout: Some(timeout),
-            concurrency: None,
+            concurrency: Some(GROUP_DELAY_CONCURRENCY),
             expected,
             watch: Default::default(),
         };
@@ -300,11 +302,20 @@ impl Routes {
         json(&delays)
     }
 
-    async fn rules(&self) -> Response<Body> {
-        match self.control.rule_list(Empty {}).await {
-            Ok(list) => json(&shapes::rules(&list.rules)),
-            Err(_) => json(&json!({ "rules": [] })),
+    fn rules(&self) -> Response<Body> {
+        json(&shapes::rules(&self.control.rule_views()))
+    }
+
+    /// `hub/route/rules.go:75-99`: `{ "<index>": true/false }`, ignoring negative or
+    /// out-of-range indices and resetting on config reload or restart.
+    async fn disable_rules(&self, request: Request<Incoming>) -> Response<Body> {
+        let Some(updates) = read_json(request).await.and_then(shapes::rule_disables) else {
+            return bad_request();
+        };
+        if !updates.is_empty() {
+            self.control.rule_disable(&updates);
         }
+        empty(StatusCode::NO_CONTENT)
     }
 
     async fn connections(
@@ -316,7 +327,7 @@ impl Routes {
         match (method, rest) {
             (&Method::GET, []) if crate::http::is_websocket(request.headers()) => {
                 let period = match query(request.uri(), "interval") {
-                    None => 1000,
+                    None => DEFAULT_CONNECTIONS_INTERVAL_MS,
                     Some(text) => match text.parse::<u64>() {
                         Ok(millis) if millis > 0 => millis,
                         _ => return bad_request(),
@@ -324,12 +335,9 @@ impl Routes {
                 };
                 let values =
                     stream::connections(self.control.clone(), Duration::from_millis(period));
-                stream::respond(request, values, self.stop.clone())
+                stream::respond(request, values, &self.sessions)
             }
-            (&Method::GET, []) => {
-                let mut table = stream::Table::new(self.control.clone());
-                json(&table.snapshot().await)
-            }
+            (&Method::GET, []) => json(&stream::connection_snapshot(&self.control).await),
             (&Method::DELETE, []) => {
                 let params = ConnectionCloseParams {
                     ids: None,
@@ -625,6 +633,7 @@ impl Routes {
 const GEO_KINDS: [&str; 3] = ["MMDB", "ASN", "GEOSITE"];
 /// `groupbase.go:259`.
 const ALL_TIMED_OUT: &str = "get delay: all proxies timeout";
+const GROUP_DELAY_CONCURRENCY: u32 = 10;
 
 fn method_not_allowed() -> Response<Body> {
     empty(StatusCode::METHOD_NOT_ALLOWED)
@@ -705,7 +714,6 @@ fn patch_params(body: &Map<String, Value>, host_owned: bool) -> Result<ConfigPat
                     .get("device")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                stack: tun.get("stack").and_then(Value::as_str).map(str::to_string),
                 auto_route: tun.get("auto-route").and_then(Value::as_bool),
             });
         }
@@ -843,6 +851,21 @@ mod tests {
         ));
         let params = patch_params(&body, false).ok().unwrap();
         assert_eq!(params.tun.map(|tun| tun.enable), Some(true));
+    }
+
+    #[test]
+    fn a_tun_stack_patches_nothing() {
+        let without = patch_params(&object(json!({ "tun": { "enable": true } })), false).ok();
+        for stack in [
+            json!("System"),
+            json!("bogus"),
+            json!(""),
+            json!(1),
+            json!({}),
+        ] {
+            let body = object(json!({ "tun": { "enable": true, "stack": stack } }));
+            assert_eq!(patch_params(&body, false).ok(), without, "{stack}");
+        }
     }
 
     #[test]

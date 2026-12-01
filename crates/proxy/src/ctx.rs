@@ -1,3 +1,4 @@
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -47,19 +48,52 @@ impl BuildCtx {
     }
 
     /// mihomo's `C.Path.Resolve` and `IsSafePath`: a relative path joins the home
-    /// directory, and where the platform confines profile files the file must lie inside it,
-    /// so a profile cannot point a node at a key or certificate of the user's elsewhere.
+    /// directory, and the file must lie inside it, so a profile cannot point a node at a
+    /// key or certificate of the user's elsewhere.
     pub(crate) fn resolve_file(&self, path: &str) -> Result<PathBuf, BuildError> {
         let Some(home) = &self.home else {
             return Ok(PathBuf::from(path));
         };
-        if !HomeDir::CONFINES_PROFILE_FILES {
-            return Ok(home.join(path));
-        }
-        home.confine(path).map_err(|_| {
+        home.confine_profile_file(path).map_err(|_| {
             BuildError::invalid(format!("path is not subpath of home directory: {path}"))
         })
     }
+
+    pub(crate) fn read_file(&self, path: &str) -> Result<Vec<u8>, BuildError> {
+        read_profile_file(self.home.as_deref(), path)
+            .map_err(|err| BuildError::invalid(format!("{path}: {err}")))
+    }
+}
+
+fn read_profile_file(home: Option<&HomeDir>, path: &str) -> io::Result<Vec<u8>> {
+    match home {
+        Some(home) => {
+            let resolved = home.confine_profile_file(path).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path is not subpath of home directory: {path}"),
+                )
+            })?;
+            home.read(&resolved)
+        }
+        None => std::fs::read(path),
+    }
+}
+
+/// Tries in-memory PEM parsing first; on failure, confines and reads the file through
+/// `HomeDir` so elevated runs stay handle-relative and a path containing `"-----BEGIN"`
+/// can never bypass confinement.
+pub(crate) fn read_pem_or_file(
+    home: Option<&HomeDir>,
+    value: &str,
+    is_valid_pem: fn(&[u8]) -> bool,
+) -> io::Result<String> {
+    if is_valid_pem(value.as_bytes()) {
+        return Ok(value.to_owned());
+    }
+    let bytes = read_profile_file(home, value)?;
+    String::from_utf8(bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8: {err}")))
 }
 
 #[derive(Debug, thiserror::Error)]

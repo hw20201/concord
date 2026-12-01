@@ -1,3 +1,4 @@
+use concord_common::sync::lock;
 use concord_common::{LogLevel, RouteView};
 use concord_config::general::ControllerCors;
 use concord_tun::Congestion;
@@ -109,7 +110,6 @@ impl Engine {
             tun: TunView {
                 enable: applied.tun.enable,
                 device: applied.tun.device.clone(),
-                stack: applied.tun.stack_name.clone(),
                 auto_route: applied.tun.auto_route,
                 auto_detect_interface: applied.tun.auto_detect_interface,
                 dns_hijack: applied.tun.dns_hijack.clone(),
@@ -119,6 +119,7 @@ impl Engine {
                 .outbounds()
                 .map(|outbounds| outbounds.selections())
                 .unwrap_or_default(),
+            fell_back: applied.fell_back,
         })
     }
 
@@ -126,15 +127,42 @@ impl Engine {
         let Some(runtime) = self.runtime() else {
             return Vec::new();
         };
+        let activity = runtime.program.rules_activity();
         runtime
             .program
             .rules()
-            .map(|(rule, target)| RuleView {
+            .zip(activity)
+            .map(|((rule, target), stats)| RuleView {
                 kind: rule.type_name.to_string(),
                 payload: rule.payload.to_string(),
                 target: target.to_string(),
+                disabled: stats.disabled,
+                hit_count: stats.hit_count,
+                hit_at: stats.hit_at,
+                miss_count: stats.miss_count,
+                miss_at: stats.miss_at,
             })
             .collect()
+    }
+
+    pub fn set_rule_stats_enabled(&self, enabled: bool) {
+        let mut flag = lock(&self.rule_stats_enabled);
+        *flag = enabled;
+        let moved = self
+            .runtime()
+            .is_some_and(|runtime| runtime.program.set_stats_enabled(enabled));
+        drop(flag);
+        if moved {
+            self.route.moved();
+        }
+    }
+
+    pub fn disable_rules(&self, updates: &[(usize, bool)]) {
+        if let Some(runtime) = self.runtime()
+            && runtime.program.set_disabled(updates.iter().copied())
+        {
+            self.route.moved();
+        }
     }
 
     pub fn warnings(&self) -> Vec<WarningView> {

@@ -96,6 +96,8 @@ use std::task::{Context, Poll};
 #[derive(Debug)]
 pub struct SendStream<B> {
     inner: proto::StreamRef<B>,
+    // Concord: flush sequence number of the latest direct write on split-I/O clients.
+    direct_flush_target: u64,
 }
 
 /// A stream identifier, as described in [Section 5.1.1] of RFC 7540.
@@ -221,7 +223,10 @@ pub struct Pong {
 
 impl<B: Buf> SendStream<B> {
     pub(crate) fn new(inner: proto::StreamRef<B>) -> Self {
-        SendStream { inner }
+        SendStream {
+            inner,
+            direct_flush_target: 0,
+        }
     }
 
     /// Requests capacity to send data.
@@ -356,6 +361,15 @@ impl<B: Buf> SendStream<B> {
         self.inner.send_reset(reason)
     }
 
+    // Concord: Chromium's stream cancel.
+    /// Resets the stream as `send_reset` does, first sending an empty DATA frame with
+    /// END_STREAM and `padding` octets of padding (the pad-length octet included, at least 1)
+    /// when both flow-control windows hold it and the connection window holds at least 72
+    /// octets, as Chromium cancels a stream. The padding counts against both windows.
+    pub fn send_reset_padded(&mut self, reason: Reason, padding: u8) {
+        self.inner.send_reset_padded(reason, padding.max(1))
+    }
+
     /// Polls to be notified when the client resets this stream.
     ///
     /// If stream is still open, this returns `Poll::Pending`, and
@@ -379,6 +393,54 @@ impl<B: Buf> SendStream<B> {
     /// If the lock on the stream store has been poisoned.
     pub fn stream_id(&self) -> StreamId {
         StreamId::from_internal(self.inner.stream_id())
+    }
+
+    // Concord: lets a caller reset a stream it never ends only once its DATA has gone out.
+    /// Ready once none of the DATA queued on this stream waits to be handed to the
+    /// connection, or the stream is closed; `send_reset` drops whatever is still queued.
+    pub fn poll_drained(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.inner.poll_drained(cx)
+    }
+
+    // Concord: opt-in split-I/O direct-write API.
+    /// Returns true when this stream belongs to a split-I/O client connection.
+    pub fn has_direct_writer(&self) -> bool {
+        self.inner.has_direct_writer()
+    }
+
+    /// Writes at most one DATA frame bounded by peer frame size and flow control
+    /// directly to the split outbound writer, returning `Ready(n)` once accepted into
+    /// the sink (flushing inline when non-blocking) so `AsyncWrite` callers can safely
+    /// cancel or replace their buffer after `Pending`.
+    pub fn poll_write_direct<F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        len: usize,
+        end_of_stream: bool,
+        make_buf: F,
+    ) -> Poll<Result<usize, crate::Error>>
+    where
+        F: FnOnce(usize) -> B,
+    {
+        self.inner.poll_write_direct(
+            cx,
+            &mut self.direct_flush_target,
+            len,
+            end_of_stream,
+            make_buf,
+        )
+    }
+
+    /// Polls any in-flight direct write to completion on the split outbound writer.
+    pub fn poll_flush_direct(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
+        self.inner
+            .poll_flush_direct(cx, &mut self.direct_flush_target)
+    }
+}
+
+impl<B> Drop for SendStream<B> {
+    fn drop(&mut self) {
+        self.inner.abandon_direct_write();
     }
 }
 

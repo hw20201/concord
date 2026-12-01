@@ -40,8 +40,6 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tun_device: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub tun_stack: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tun_auto_route: Option<bool>,
     }
 
@@ -53,7 +51,6 @@ dto! {
     pub struct TunState {
         pub enable: bool,
         pub device: String,
-        pub stack: String,
         pub auto_route: bool,
         pub auto_detect_interface: bool,
         pub dns_hijack: Vec<String>,
@@ -96,6 +93,9 @@ dto! {
         pub tun: TunState,
         /// The pick of each group that has one.
         pub selections: BTreeMap<String, String>,
+        /// True while the built-in empty fallback is in force after a rejected apply.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub fell_back: bool,
     }
 }
 
