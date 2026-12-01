@@ -703,6 +703,15 @@ fn parse_nowhere(f: &mut Fields<'_>) -> R<NowhereOpts> {
             )));
         }
     };
+    let grade = match f.opt_string("grade")?.as_deref() {
+        None | Some("full") => NowhereMorphGrade::Full,
+        Some("core") => NowhereMorphGrade::Core,
+        Some(_) => {
+            return Err(Fail::Hard(ConfigError::new(
+                "nowhere: grade must be full or core",
+            )));
+        }
+    };
     let tcp_prelude = prelude(f, "tcp-prelude")?;
     let udp_prelude = prelude(f, "udp-prelude")?;
     let handshake_timeout = timeout_ms(f, "handshake-timeout")?;
@@ -733,6 +742,7 @@ fn parse_nowhere(f: &mut Fields<'_>) -> R<NowhereOpts> {
         pin,
         morph,
         cipher,
+        grade,
         tcp_prelude,
         udp_prelude,
         handshake_timeout,

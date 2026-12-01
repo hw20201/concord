@@ -18,7 +18,7 @@ use concord_common::{
     Address, BoxStream, DialCx, IpVersion, Outbound, OutboundInfo, OutboundKind, PacketSession,
     SockOpts, SocketFactory, Tasks,
 };
-use concord_config::proxy::{NowhereCipher, NowhereOpts, ProxyDef};
+use concord_config::proxy::{NowhereCipher, NowhereMorphGrade, NowhereOpts, ProxyDef};
 use nowhere::{OpenFlowError, PortalClient, Stats, Target};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -183,6 +183,9 @@ fn vector_url(opts: &NowhereOpts, host: &str) -> String {
     }
     if opts.cipher != NowhereCipher::ChaCha {
         query.push(format!("cipher={}", opts.cipher.as_str()));
+    }
+    if opts.grade != NowhereMorphGrade::Full {
+        query.push(format!("grade={}", opts.grade.as_str()));
     }
     let sni = if opts.sni.is_empty() {
         opts.server.clone()

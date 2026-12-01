@@ -455,6 +455,24 @@ impl NowhereCipher {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NowhereMorphGrade {
+    #[default]
+    Full,
+    Core,
+}
+
+impl NowhereMorphGrade {
+    pub const ALL: [Self; 2] = [Self::Full, Self::Core];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Core => "core",
+        }
+    }
+}
+
 /// Nowhere (NW3): the TLS carrier is always on with the fixed ALPN, and the
 /// certificate is always verified, so there is no `TlsOpts` here; `pin` is the
 /// leaf certificate's SHA-256. Timeouts are milliseconds, 0 leaving the
@@ -470,6 +488,7 @@ pub struct NowhereOpts {
     pub pin: String,
     pub morph: bool,
     pub cipher: NowhereCipher,
+    pub grade: NowhereMorphGrade,
     pub tcp_prelude: String,
     pub udp_prelude: String,
     pub handshake_timeout: u32,
