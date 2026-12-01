@@ -98,8 +98,14 @@ func TestAQueryStaysWithWhatTheTailnetHoldsAndNeverReachesItsDefaultResolvers(t 
 	testReset()
 	h := startNode(t, nodeJSON(t, "", true))
 	defer stopAndWatch(t, h)
-	n := testNode(h)
-	<-n.startDone
+	running := testNode(h)
+	<-running.startDone
+	n := &node{
+		server:    running.server,
+		ctx:       running.ctx,
+		startDone: running.startDone,
+		started:   running.started,
+	}
 	manager, ok := n.server.Sys().DNSManager.GetOK()
 	if !n.started || !ok {
 		t.Fatalf("the node did not start: %s", testLastFailure())
