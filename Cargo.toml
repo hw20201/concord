@@ -31,7 +31,7 @@ members = [
     "tools/bench",
     "xtask",
 ]
-exclude = ["vendor/boring", "vendor/h3", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tun-rs", "vendor/nowhere"]
+exclude = ["vendor/boring", "vendor/h3", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tun-rs", "vendor/nowhere", "vendor/x25519-dalek"]
 
 [workspace.package]
 version = "0.1.0"
@@ -306,3 +306,4 @@ shadowsocks = { path = "vendor/shadowsocks" }
 mio = { path = "vendor/mio" }
 
 rustls = { path = "vendor/rustls" }
+x25519-dalek = { path = "vendor/x25519-dalek" }

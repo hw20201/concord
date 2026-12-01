@@ -24,6 +24,7 @@ boring = { path = "../vendor/boring" }
 h2 = { path = "../vendor/h2" }
 mio = { path = "../vendor/mio" }
 rustls = { path = "../vendor/rustls" }
+x25519-dalek = { path = "../vendor/x25519-dalek" }
 
 [[bin]]
 name = "config_raw"

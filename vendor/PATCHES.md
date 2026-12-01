@@ -46,6 +46,17 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | shadowsocks | AEAD-2022 padding of 1 to 900 bytes under 900-byte payloads | None | PR citing sing-shadowsocks |
 | shadowsocks | `set_clock`; split halves; owned in-place writes | None | Last, as one design discussion: the largest and most Concord-specific |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
+| x25519-dalek | Keep the 2.x API on curve25519-dalek 5.1 | RustSec RUSTSEC-2026-0620 | Remove when age and gotatun accept X25519 3.x or upstream releases this compatibility update |
+
+## x25519-dalek 2.0.1
+
+The package archive checksum is `c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277`.
+
+- `Cargo.toml`: use `curve25519-dalek` 5.1 and its Rust 1.85 minimum while preserving the X25519 2.x API,
+  features and `rand_core` 0.6 contract used by age and gotatun. Only the dependency manifest changes;
+  all arithmetic and test sources remain the published 2.0.1 release. This is a Concord-specific
+  compatibility patch until those consumers can move to X25519 3.x. The workspace lockfile uses the
+  official 5.1.0 curve release that fixes RUSTSEC-2026-0620.
 
 ## boring 5.4.0
 
