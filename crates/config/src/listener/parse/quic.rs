@@ -1,6 +1,6 @@
 use super::masquerade::masquerade;
 use super::{R, client_auth, mux_option, server_tls, skip};
-use crate::error::Result;
+use crate::error::{ConfigError, Result};
 use crate::lenient::Fields;
 use crate::listener::{
     Hysteria2Obfs, Hysteria2RealmServer, Hysteria2Server, Hysteria2ServerRealm, MuxServer,
@@ -18,17 +18,20 @@ pub(super) fn quic_tls(f: &mut Fields<'_>) -> R<ServerTls> {
     let certificate = f.string("certificate")?;
     let private_key = f.string("private-key")?;
     let (client_auth, client_auth_cert) = client_auth(f)?;
-    let ech_key = f.string("ech-key")?;
-    if !ech_key.is_empty() {
-        return skip("option 'ech-key' is not supported on QUIC listeners yet");
+    if let Some(reason) = quic_ech_refusal(f)? {
+        return skip(reason);
     }
     Ok(ServerTls {
         certificate,
         private_key,
         client_auth,
         client_auth_cert,
-        ech_key,
     })
+}
+
+pub(super) fn quic_ech_refusal(f: &mut Fields<'_>) -> Result<Option<&'static str>> {
+    Ok((!f.string("ech-key")?.is_empty())
+        .then_some("option 'ech-key' is not supported on QUIC listeners yet"))
 }
 
 pub(super) fn tuic_server(
@@ -37,9 +40,17 @@ pub(super) fn tuic_server(
     bbr_profile: String,
     mux: MuxServer,
 ) -> Result<TuicServer> {
+    let users = f.string_map("users")?;
+    for uuid in users.keys() {
+        if let Err(err) = uuid::Uuid::parse_str(uuid) {
+            return Err(ConfigError::new(format!(
+                "invalid tuic user uuid {uuid:?}: {err}"
+            )));
+        }
+    }
     Ok(TuicServer {
         tokens: f.strings("token")?,
-        users: f.string_map("users")?,
+        users,
         tls,
         alpn: f.strings("alpn")?,
         congestion: f.string("congestion-controller")?,

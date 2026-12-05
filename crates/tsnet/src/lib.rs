@@ -9,6 +9,7 @@
 //! the library sees IP packets only.
 
 use std::ffi::{c_char, c_void};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -19,11 +20,17 @@ use concord_common::RawSocket;
 mod host;
 mod rx_ring;
 mod stage;
+#[cfg(feature = "test-support")]
+mod test_support;
 
 pub use host::{Conns, Event, Host, Io, LoadError};
+#[cfg(any(test, feature = "test-support"))]
+pub use rx_ring::testing as rx_ring_testing;
 pub use rx_ring::{RX_SLOTS, RX_STRIDE, RxRing};
+#[cfg(feature = "test-support")]
+pub use test_support::{StubFfiHooks, clear_stub_library_hooks, install_stub_library};
 
-const ABI_VERSION: i32 = 6;
+const ABI_VERSION: i32 = 8;
 /// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
@@ -34,6 +41,8 @@ const EVENT_ERROR: i32 = 5;
 const EVENT_DEBUG: i32 = 6;
 const EVENT_FAILED: i32 = 7;
 const EVENT_NETMAP: i32 = 8;
+const CONTROL_OK: i32 = 0;
+const CONTROL_TIMEOUT: i32 = 2;
 const IO_TIMEOUT: i64 = -1;
 const IO_FAILED: i64 = -2;
 const IO_CLOSED: i64 = -3;
@@ -71,8 +80,7 @@ struct Callbacks {
         unsafe extern "C" fn(*const c_void, i64, *const u8, usize, *const c_char, usize) -> i64,
     conn_deadline: unsafe extern "C" fn(*const c_void, i64, i32, i64),
     conn_close: unsafe extern "C" fn(*const c_void, i64),
-    control_reply:
-        unsafe extern "C" fn(*const c_void, u64, *const c_char, usize, *const c_char, usize),
+    control_reply: unsafe extern "C" fn(*const c_void, u64, i32, *const c_char, usize),
 }
 
 type StartFn =
@@ -98,7 +106,7 @@ pub struct Library {
     control: ControlFn,
     link_changed: LinkFn,
     stop: StopFn,
-    _lib: libloading::Library,
+    _lib: Option<libloading::Library>,
 }
 
 static LOADED: OnceLock<Result<Library, LoadError>> = OnceLock::new();
@@ -246,6 +254,10 @@ struct Bound {
 
 impl Bound {
     fn into_library(self, lib: libloading::Library) -> Library {
+        self.with_optional_lib(Some(lib))
+    }
+
+    fn with_optional_lib(self, lib: Option<libloading::Library>) -> Library {
         Library {
             start: self.start,
             rx_ring_acquire: self.rx_ring_acquire,
@@ -349,27 +361,19 @@ impl Node {
             return Err(StartError(String::from_utf8_lossy(why).into_owned()));
         }
         // SAFETY: `handle` belongs to this live node; Go increments the ring's refcount once and
-        // refuses any second acquisition.
-        let raw_ring = unsafe { (lib.rx_ring_acquire)(handle) };
-        let Some(raw_ring) = std::ptr::NonNull::new(raw_ring) else {
-            // SAFETY: stop the half-started node before freeing callbacks and shared state.
-            unsafe {
-                (lib.stop)(handle);
-                drop(Box::from_raw(callbacks));
-                drop(Box::from_raw(shared));
-            }
-            return Err(StartError(
-                "the Tailscale library did not provide an RX ring".to_string(),
-            ));
-        };
-        // SAFETY: `raw_ring` is non-null with its own refcount and matching `'static` library
-        // functions.
+        // refuses any second acquisition. If Go provides no ring, return a ringless `Node` so the
+        // caller tears it down through `Node::drop` (`close_all` before `cts_stop`) off-lock
+        // rather than calling `cts_stop` synchronously inside `start`.
         let rx_ring =
-            unsafe { RxRing::from_raw(raw_ring, handle, lib.rx_ring_release, lib.rx_space) };
+            std::ptr::NonNull::new(unsafe { (lib.rx_ring_acquire)(handle) }).map(|raw_ring| {
+                // SAFETY: `raw_ring` is non-null with its own refcount and matching `'static`
+                // library functions.
+                unsafe { RxRing::from_raw(raw_ring, handle, lib.rx_ring_release, lib.rx_space) }
+            });
         Ok(Node {
             lib,
             handle,
-            rx_ring: Some(rx_ring),
+            rx_ring,
             callbacks,
             shared,
         })
@@ -563,21 +567,24 @@ unsafe extern "C" fn on_dns_answer(
 unsafe extern "C" fn on_control_reply(
     user: *const c_void,
     id: u64,
+    result: i32,
     reply: *const c_char,
     len: usize,
-    err: *const c_char,
-    err_len: usize,
 ) {
     guarded((), || {
         // SAFETY: `user` belongs to a live node.
         let host = &unsafe { shared(user) }.host;
-        if err_len > 0 {
-            // SAFETY: Go passes `err_len` bytes valid for this call.
-            host.control_reply(id, Err(unsafe { text(err, err_len) }));
-        } else {
-            // SAFETY: Go passes `len` bytes valid for this call.
-            host.control_reply(id, Ok(unsafe { text(reply, len) }));
-        }
+        // SAFETY: Go passes `len` bytes valid for this call.
+        let text = unsafe { text(reply, len) };
+        let failed = |kind| Err(io::Error::new(kind, text));
+        host.control_reply(
+            id,
+            match result {
+                CONTROL_OK => Ok(text),
+                CONTROL_TIMEOUT => failed(io::ErrorKind::TimedOut),
+                _ => failed(io::ErrorKind::Other),
+            },
+        );
     });
 }
 
@@ -730,8 +737,8 @@ mod tests {
         let Err(err) = bound else {
             panic!("expected version mismatch");
         };
-        assert!(matches!(err, LoadError::Version { found: 5 }));
-        assert!(err.to_string().contains("ABI 5"));
+        assert!(matches!(err, LoadError::Version { found: 7 }));
+        assert!(err.to_string().contains("ABI 7"));
         assert!(err.to_string().contains(&format!("needs {ABI_VERSION}")));
         assert!(!unloaded.load(Ordering::SeqCst));
     }
@@ -772,6 +779,8 @@ mod tests {
             ("CTS_EVENT_DEBUG", EVENT_DEBUG),
             ("CTS_EVENT_FAILED", EVENT_FAILED),
             ("CTS_EVENT_NETMAP", EVENT_NETMAP),
+            ("CTS_CONTROL_OK", CONTROL_OK),
+            ("CTS_CONTROL_TIMEOUT", CONTROL_TIMEOUT),
             ("CTS_IO_READ", IO_READ),
             ("CTS_IO_WRITE", IO_WRITE),
         ] {
@@ -780,6 +789,52 @@ mod tests {
         assert_eq!(define("CTS_IO_TIMEOUT"), IO_TIMEOUT);
         assert_eq!(define("CTS_IO_FAILED"), IO_FAILED);
         assert_eq!(define("CTS_IO_CLOSED"), IO_CLOSED);
+    }
+
+    #[test]
+    fn a_control_result_decides_the_reply_whatever_its_text_is() {
+        type Got = Vec<Result<String, io::ErrorKind>>;
+        #[derive(Default)]
+        struct Replies(std::sync::Mutex<Got>);
+        impl Host for Replies {
+            fn control_reply(&self, _: u64, reply: io::Result<&str>) {
+                let reply = reply.map(str::to_string).map_err(|err| err.kind());
+                concord_common::sync::lock(&self.0).push(reply);
+            }
+            fn readable(&self) {}
+            fn writable(&self) {}
+            fn prepare_socket(&self, _: RawSocket, _: bool, _: bool, _: Option<&str>) -> bool {
+                true
+            }
+            fn event(&self, _: Event<'_>) {}
+            fn dns_answer(&self, _: u64, _: Result<&[u8], &str>) {}
+            fn lookup(&self, _: &str) -> Option<Vec<std::net::IpAddr>> {
+                None
+            }
+            fn verbose(&self) -> bool {
+                false
+            }
+            fn conns(&self) -> &dyn Conns {
+                unreachable!()
+            }
+        }
+        let replies = Arc::new(Replies::default());
+        let shared = Shared {
+            host: replies.clone(),
+        };
+        let user = (&raw const shared).cast::<c_void>();
+        for (result, text) in [(CONTROL_TIMEOUT, ""), (1, ""), (1, "i/o timeout")] {
+            // SAFETY: `shared` and `text` outlive the call.
+            unsafe { on_control_reply(user, 1, result, text.as_ptr().cast(), text.len()) };
+        }
+        assert_eq!(
+            *concord_common::sync::lock(&replies.0),
+            [
+                Err(io::ErrorKind::TimedOut),
+                Err(io::ErrorKind::Other),
+                Err(io::ErrorKind::Other)
+            ]
+        );
     }
 
     unsafe extern "C" fn stub_abi_current() -> i32 {
@@ -869,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_abi_v6_layout_binds_all_symbols() {
+    fn matching_current_abi_layout_binds_all_symbols() {
         let res = Library::bind_with(|name| match name {
             "cts_abi_version" => Ok(stub_abi_current as *const c_void),
             "cts_rx_ring_layout" => Ok(stub_layout_expected as *const c_void),
@@ -888,6 +943,130 @@ mod tests {
                 cause: "unexpected symbol".to_string(),
             }),
         });
-        assert!(res.is_ok(), "matching ABI v6 layout should bind cleanly");
+        assert!(res.is_ok(), "matching ABI v8 layout should bind cleanly");
+    }
+
+    #[test]
+    fn node_start_missing_rx_ring_returns_ringless_node_and_drop_closes_conns_before_stop() {
+        use std::net::IpAddr;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        use concord_common::sync::lock;
+
+        static STOPPED_HANDLE: AtomicI64 = AtomicI64::new(0);
+        static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn stub_start_ok(
+            _: *const c_char,
+            _: usize,
+            _: *const Callbacks,
+            _: *mut c_char,
+            _: *mut usize,
+        ) -> i64 {
+            42
+        }
+        unsafe extern "C" fn stub_acquire_null(_: i64) -> *mut rx_ring::RawRxRing {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn stub_stop_record(handle: i64) {
+            STOPPED_HANDLE.store(handle, Ordering::SeqCst);
+            lock(&EVENTS).push("cts_stop");
+        }
+
+        struct RecordingHost;
+        impl Host for RecordingHost {
+            fn readable(&self) {}
+            fn writable(&self) {}
+            fn prepare_socket(&self, _: RawSocket, _: bool, _: bool, _: Option<&str>) -> bool {
+                true
+            }
+            fn event(&self, _: Event<'_>) {}
+            fn dns_answer(&self, _: u64, _: Result<&[u8], &str>) {}
+            fn control_reply(&self, _: u64, _: io::Result<&str>) {}
+            fn lookup(&self, _: &str) -> Option<Vec<IpAddr>> {
+                None
+            }
+            fn verbose(&self) -> bool {
+                false
+            }
+            fn conns(&self) -> &dyn Conns {
+                struct RecordingConns;
+                impl Conns for RecordingConns {
+                    fn open(&self, _: bool, _: &str, _: Option<Duration>) -> Option<i64> {
+                        None
+                    }
+                    fn read(&self, _: i64, _: &mut [u8], _: &mut [u8]) -> (Io, usize) {
+                        (Io::Closed, 0)
+                    }
+                    fn write(&self, _: i64, _: &[u8], _: &str) -> Io {
+                        Io::Closed
+                    }
+                    fn deadline(&self, _: i64, _: bool, _: bool, _: Option<Duration>) {}
+                    fn close(&self, _: i64) {}
+                    fn close_all(&self) {
+                        lock(&EVENTS).push("close_all");
+                    }
+                }
+                static CONNS: RecordingConns = RecordingConns;
+                &CONNS
+            }
+        }
+
+        let bound = Library::bind_with(|name| match name {
+            "cts_abi_version" => Ok(stub_abi_current as *const c_void),
+            "cts_rx_ring_layout" => Ok(stub_layout_expected as *const c_void),
+            "cts_start" => Ok(stub_start_ok as *const c_void),
+            "cts_rx_ring_acquire" => Ok(stub_acquire_null as *const c_void),
+            "cts_rx_ring_release" => Ok(stub_release as *const c_void),
+            "cts_rx_space" => Ok(stub_space as *const c_void),
+            "cts_send" => Ok(stub_send as *const c_void),
+            "cts_query_dns" => Ok(stub_query as *const c_void),
+            "cts_control" => Ok(stub_control as *const c_void),
+            "cts_link_changed" => Ok(stub_link as *const c_void),
+            "cts_stop" => Ok(stub_stop_record as *const c_void),
+            other => Err(LoadError::Symbol {
+                name: LIBRARY_NAME.to_string(),
+                symbol: other,
+                cause: "unexpected symbol".to_string(),
+            }),
+        })
+        .expect("stub library should bind");
+        let lib: &'static Library = Box::leak(Box::new(bound.with_optional_lib(None)));
+        let host = Arc::new(RecordingHost);
+        STOPPED_HANDLE.store(0, Ordering::SeqCst);
+        lock(&EVENTS).clear();
+
+        let mut node = Node::start(lib, "{}", host.clone())
+            .expect("Node::start must return a ringless Node instead of synchronously stopping");
+        assert_eq!(
+            STOPPED_HANDLE.load(Ordering::SeqCst),
+            0,
+            "Node::start must not synchronously call cts_stop when RX ring acquisition fails"
+        );
+        assert!(
+            node.take_rx_ring().is_none(),
+            "missing RX ring must leave Node with rx_ring == None"
+        );
+        assert!(
+            lock(&EVENTS).is_empty(),
+            "neither close_all nor cts_stop may run inside Node::start"
+        );
+
+        drop(node);
+        assert_eq!(
+            STOPPED_HANDLE.load(Ordering::SeqCst),
+            42,
+            "Node::drop must stop the handle"
+        );
+        assert_eq!(
+            *lock(&EVENTS),
+            vec!["close_all", "cts_stop"],
+            "Node::drop must close_all before cts_stop"
+        );
+        assert_eq!(
+            Arc::strong_count(&host),
+            1,
+            "Node::drop must free callbacks and shared host state"
+        );
     }
 }

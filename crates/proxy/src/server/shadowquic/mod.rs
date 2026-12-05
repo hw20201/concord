@@ -1,6 +1,7 @@
 //! The ShadowQUIC server: `mihomo Alpha 3c0d10a5` `listener/shadowquic/server.go` and
 //! `transport/shadowquic/server.go` over QUIC JLS (`metacubex/jls-quic-go`, `metacubex/jls-tls`).
 
+mod classify;
 mod crypto;
 mod forwarder;
 mod socket;
@@ -8,31 +9,28 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::any::Any;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use concord_common::InboundKind;
-use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
+use concord_common::serve::{InboundCx, Peer, ServeFuture};
 use concord_config::listener::ShadowQuicServer;
 use concord_quic::{
-    BbrProfile, Brutal, CONN_WINDOW, CappedFrame, DatagramHub, ObfsSpec, QuicStream,
-    SERVER_STREAMS, STREAM_WINDOW, SwitchFactory, Transport, bbr_factory, bbr_window, or_default,
+    BbrProfile, Brutal, CONN_WINDOW, DatagramHub, ObfsSpec, QuicStream, SERVER_STREAMS,
+    STREAM_WINDOW, SwitchFactory, Transport, bbr_factory, bbr_window, or_default,
 };
 use concord_tls::JlsAuth;
 use concord_tls::server::{JlsQuicOptions, JlsQuicServer, JlsReplays};
 use quinn::congestion::ControllerFactory;
 use quinn::{AsyncUdpSocket, Incoming, RecvStream, SendStream};
 use tokio::io::AsyncReadExt;
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use self::crypto::{JlsQuicHandshakeData, JlsQuicShared};
 use self::forwarder::{JlsForwarder, UpstreamTarget};
 use self::socket::JlsUdpSocket;
-use super::jls::random_p256_cert;
-use super::mux::{Mux, MuxServe};
+use super::certs::jls_p256;
+use super::mux::Mux;
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerError, bounded, flows, packets};
 use crate::addr_codec::SOCKS;
@@ -55,7 +53,6 @@ const BRUTAL_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct ShadowQuic {
     shared_crypto: Arc<JlsQuicShared>,
     upstream: UpstreamTarget,
-    socket_key: u64,
     congestion: String,
     send_bps: u64,
     receive_bps: u64,
@@ -67,7 +64,6 @@ pub(super) struct ShadowQuic {
     mtu_discovery: bool,
     cwnd: u32,
     bbr_profile: String,
-    mux: Arc<MuxServe>,
 }
 
 impl ShadowQuic {
@@ -75,7 +71,7 @@ impl ShadowQuic {
         server: &ShadowQuicServer,
         replays: Arc<JlsReplays>,
     ) -> Result<Self, ServerError> {
-        let (cert_der, cert_key) = random_p256_cert()?;
+        let (cert_der, cert_key) = jls_p256()?;
         let users = server
             .users
             .iter()
@@ -104,14 +100,10 @@ impl ShadowQuic {
                 .then(|| Arc::from(server.jls_upstream.proxy.as_str())),
             rate_limit: server.jls_upstream.rate_limit,
         };
-        let mut hasher = DefaultHasher::new();
-        upstream.hash(&mut hasher);
-        let socket_key = hasher.finish();
 
         Ok(Self {
             shared_crypto,
             upstream,
-            socket_key,
             congestion: server.congestion.clone(),
             send_bps: parse_bps(&server.up),
             receive_bps: parse_bps(&server.down),
@@ -130,7 +122,6 @@ impl ShadowQuic {
                 server.cwnd
             },
             bbr_profile: server.bbr_profile.clone(),
-            mux: MuxServe::new(&server.mux),
         })
     }
 
@@ -142,16 +133,12 @@ impl ShadowQuic {
         )
     }
 
-    fn connection_config(
+    fn build_server_config(
         &self,
-        fwd: &Arc<JlsForwarder>,
-        congestion: Option<Arc<dyn ControllerFactory + Send + Sync>>,
+        crypto: crypto::JlsQuicServerConfig,
+        congestion: Arc<dyn ControllerFactory + Send + Sync>,
     ) -> quinn::ServerConfig {
-        let crypto = Arc::new(CappedFrame::new(
-            Arc::new(self.shared_crypto.bind(fwd.clone())),
-            self.datagram_frame,
-        ));
-        let mut config = quinn::ServerConfig::with_crypto(crypto);
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         config.transport_config(
             Transport {
                 stream_window: self.stream_window,
@@ -162,63 +149,61 @@ impl ShadowQuic {
                 datagram_frame: self.datagram_frame,
                 streams: Some(SERVER_STREAMS),
                 mtu_discovery: self.mtu_discovery,
-                congestion: congestion.or_else(|| Some(self.initial_controller())),
+                congestion: Some(congestion),
             }
             .build(),
         );
         config
     }
 
-    /// `transport/shadowquic/server.go:130-143`: configures Brutal or falls back to BBR.
+    /// `transport/shadowquic/server.go:119-146`: configures Brutal or falls back to BBR.
     fn apply_brutal(
         &self,
         conn: &quinn::Connection,
         controllers: &SwitchFactory,
         client_rx: u64,
-    ) -> Option<bool> {
-        if self.receive_bps > 0 && self.ignore_client_bandwidth && client_rx == 0 {
-            return None;
-        }
-        let ignore_only_client = self.receive_bps == 0 && self.ignore_client_bandwidth;
-        if !ignore_only_client && client_rx > 0 {
-            let rate = if self.send_bps > 0 && client_rx > self.send_bps {
-                self.send_bps
-            } else {
-                client_rx
-            };
-            controllers.replace_brutal(Brutal::shadowquic(rate, conn.rtt(), Instant::now()));
-            Some(false)
-        } else {
-            controllers.rebuild(bbr_factory(
-                BbrProfile::parse(&self.bbr_profile),
-                bbr_window(self.cwnd),
-            ));
-            Some(true)
+    ) -> BrutalNegotiation {
+        match (
+            self.receive_bps > 0,
+            self.ignore_client_bandwidth,
+            client_rx,
+        ) {
+            (true, true, 0) => BrutalNegotiation::Skipped,
+            (false, true, _) | (_, _, 0) => {
+                controllers.rebuild(bbr_factory(
+                    BbrProfile::parse(&self.bbr_profile),
+                    bbr_window(self.cwnd),
+                ));
+                BrutalNegotiation::Bbr
+            }
+            (_, _, rx) => {
+                let rate = if self.send_bps > 0 {
+                    rx.min(self.send_bps)
+                } else {
+                    rx
+                };
+                controllers.replace_brutal(Brutal::shadowquic(rate, conn.rtt(), Instant::now()));
+                BrutalNegotiation::Brutal
+            }
         }
     }
 }
 
-impl QuicService for ShadowQuic {
-    fn run(
-        self: Arc<Self>,
-        socket: std::net::UdpSocket,
-        current: watch::Receiver<Current>,
-    ) -> std::io::Result<ServeFuture> {
-        quic::run(self, socket, current)
-    }
-
-    fn socket_key(&self) -> u64 {
-        self.socket_key
-    }
+enum BrutalNegotiation {
+    Skipped,
+    Brutal,
+    Bbr,
 }
 
 impl QuicServer for ShadowQuic {
-    fn config(&self) -> quinn::ServerConfig {
-        unreachable!("ShadowQuic builds per-socket configs via bind_socket/reload_config")
-    }
+    type SocketState = Arc<JlsForwarder>;
 
     fn obfs(&self) -> &ObfsSpec {
         &ObfsSpec::None
+    }
+
+    fn same_socket(&self, next: &Self) -> bool {
+        self.upstream == next.upstream
     }
 
     fn bind_socket(
@@ -226,25 +211,24 @@ impl QuicServer for ShadowQuic {
         raw: Arc<dyn AsyncUdpSocket>,
         cx: &Arc<InboundCx>,
         stop: CancellationToken,
-    ) -> BoundSocket {
+    ) -> BoundSocket<Arc<JlsForwarder>> {
         let fwd = JlsForwarder::new(&raw, self.upstream.clone(), cx.clone(), stop);
         let mut endpoint_config = quinn::EndpointConfig::default();
         let cid_fwd = fwd.clone();
         endpoint_config.cid_generator(move || Box::new(cid_fwd.cid_generator()));
-        let server_config = self.connection_config(&fwd, None);
         let socket = Arc::new(JlsUdpSocket::new(raw, fwd.clone()));
         BoundSocket {
             socket,
             endpoint_config,
-            server_config: Some(server_config),
-            cookie: Some(fwd),
+            state: fwd,
         }
     }
 
-    fn reload_config(&self, cookie: &Arc<dyn Any + Send + Sync>) -> Option<quinn::ServerConfig> {
-        let fwd = cookie.clone().downcast::<JlsForwarder>().ok()?;
-        fwd.update_upstream(self.upstream.clone());
-        Some(self.connection_config(&fwd, None))
+    fn server_config(&self, fwd: &Arc<JlsForwarder>) -> quinn::ServerConfig {
+        self.build_server_config(
+            self.shared_crypto.endpoint_config(fwd.clone()),
+            self.initial_controller(),
+        )
     }
 
     fn connection(
@@ -252,23 +236,16 @@ impl QuicServer for ShadowQuic {
         incoming: Incoming,
         peer: Peer,
         cx: Arc<InboundCx>,
-    ) -> ServeFuture {
-        self.connection_for_socket(incoming, peer, cx, None)
-    }
-
-    fn connection_for_socket(
-        self: Arc<Self>,
-        incoming: Incoming,
-        peer: Peer,
-        cx: Arc<InboundCx>,
-        cookie: Option<Arc<dyn Any + Send + Sync>>,
+        fwd: Arc<JlsForwarder>,
     ) -> ServeFuture {
         Box::pin(async move {
-            let Some(fwd) = cookie.and_then(|c| c.downcast::<JlsForwarder>().ok()) else {
-                return;
-            };
             let controllers = SwitchFactory::new(self.initial_controller());
-            let config = Arc::new(self.connection_config(&fwd, Some(controllers.clone())));
+            let crypto = self.shared_crypto.incoming_config(
+                fwd.clone(),
+                incoming.remote_address(),
+                incoming.initial_src_cid(),
+            );
+            let config = Arc::new(self.build_server_config(crypto, controllers.clone()));
             let Ok(connecting) = incoming.accept_with(config) else {
                 return;
             };
@@ -344,8 +321,14 @@ impl Conn {
                 let inbound =
                     self.cx
                         .inbound(InboundKind::ShadowQuic, self.peer.local, self.user.clone());
-                let mux = Mux::new(&self.server.mux);
-                flows::tcp(Box::new(stream), target, inbound, self.peer, &self.cx, &mux);
+                flows::tcp(
+                    Box::new(stream),
+                    target,
+                    inbound,
+                    self.peer,
+                    &self.cx,
+                    &Mux::None,
+                );
             }
             ASSOCIATE_DATAGRAM | ASSOCIATE_STREAM => {
                 let Some(_) = bounded(async { SOCKS.read(&mut recv).await.ok() }).await else {
@@ -389,12 +372,15 @@ impl Conn {
                 else {
                     return;
                 };
-                let Some(rx_auto) =
-                    self.server
+                let rx_auto =
+                    match self
+                        .server
                         .apply_brutal(&self.conn, &self.controllers, client_rx)
-                else {
-                    return;
-                };
+                    {
+                        BrutalNegotiation::Skipped => return,
+                        BrutalNegotiation::Brutal => false,
+                        BrutalNegotiation::Bbr => true,
+                    };
                 let _ = send
                     .write_all(&brutal_response(self.server.receive_bps, rx_auto))
                     .await;

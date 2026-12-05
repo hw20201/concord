@@ -228,21 +228,36 @@ impl Claims {
     }
 
     pub fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
+        let ip = self.foreign(ip)?;
+        self.peers.get(&ip).cloned().or_else(|| self.route_of(ip))
+    }
+
+    /// The accepted subnet route that holds `ip`.
+    pub fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.route_of(self.foreign(ip)?)
+    }
+
+    fn foreign(&self, ip: IpAddr) -> Option<IpAddr> {
         let ip = unmap(ip);
-        if self.own.contains(&ip) {
-            return None;
-        }
-        if let Some(peer) = self.peers.get(&ip) {
-            return Some(peer.clone());
-        }
-        self.routes
-            .iter()
-            .find(|route| route.holds(ip))
-            .map(|route| route.label.clone())
+        (!self.own.contains(&ip)).then_some(ip)
+    }
+
+    fn route_of(&self, ip: IpAddr) -> Option<Arc<str>> {
+        let route = self.routes.iter().find(|route| route.holds(ip))?;
+        Some(route.label.clone())
     }
 
     pub fn has_subnets(&self) -> bool {
         !self.routes.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.local.is_empty()
+            && self.forwarded.is_empty()
+            && self.hosts.is_empty()
+            && self.search.is_empty()
+            && self.peers.is_empty()
+            && self.routes.is_empty()
     }
 
     pub fn suffixes(&self) -> &[String] {

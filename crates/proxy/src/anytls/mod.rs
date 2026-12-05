@@ -28,7 +28,7 @@ use tokio::io::AsyncWriteExt;
 
 use self::padding::{Padding, Size};
 use self::pool::Pool;
-use self::session::Session;
+use self::session::{ClientSession, Session};
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
@@ -53,8 +53,8 @@ struct AnyTls {
 }
 
 impl AnyTls {
-    async fn connect_session(&self, cx: &DialCx<'_>) -> io::Result<Arc<Session>> {
-        let ticket = self.pool.ticket();
+    async fn connect_session(&self, cx: &DialCx<'_>) -> io::Result<ClientSession> {
+        let ticket = cx.barred().is_none().then(|| self.pool.ticket());
         let mut conn = self.link.open(cx).await?;
         let planned = match self.padding.load().sizes(0).first() {
             Some(Size::Bytes(len)) => (*len).min(usize::from(u16::MAX)),
@@ -67,24 +67,30 @@ impl AnyTls {
         conn.write_all(&auth).await?;
         conn.flush().await?;
         let seq = self.sessions.fetch_add(1, Ordering::AcqRel) + 1;
-        let session = Session::start(conn, seq, &self.pool, self.padding.clone(), &self.metadata);
-        if !self.pool.register(session.clone(), ticket) {
-            session.close();
-            return Err(overtaken());
+        let pool = if ticket.is_some() {
+            self.pool.clone()
+        } else {
+            Pool::new(true, 0, self.pool.tasks.clone())
+        };
+        let session = Session::start(conn, seq, &pool, self.padding.clone(), &self.metadata);
+        if let Some(ticket) = ticket {
+            if !pool.register(session.clone(), ticket) {
+                session.close();
+                return Err(overtaken());
+            }
+            pool.start_cleaner(self.check_interval, self.idle_timeout);
         }
-        self.pool
-            .start_cleaner(self.check_interval, self.idle_timeout);
         Ok(session)
     }
 
     async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let mut head = Vec::new();
         SOCKS.write(dst, &mut head)?;
-        let idle = if self.pool.disable_reuse() {
-            None
-        } else {
-            self.pool.take_idle()
-        };
+        let idle = cx
+            .barred()
+            .is_none()
+            .then(|| self.pool.take_idle())
+            .flatten();
         let session = match idle {
             Some(session) => session,
             None => self.connect_session(cx).await?,
@@ -141,7 +147,7 @@ impl ServerPadding {
         tasks: &concord_common::Tasks,
         accept: impl Fn(AnyTlsStream) + Send + Sync + 'static,
     ) {
-        Session::serve(conn, self.0.clone(), tasks, Box::new(accept));
+        Session::start_server(conn, self.0.clone(), tasks, Box::new(accept));
     }
 }
 

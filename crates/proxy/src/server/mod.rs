@@ -16,6 +16,8 @@ mod quic;
 mod quic_testing;
 mod reality;
 mod realm;
+#[cfg(test)]
+mod replay_tests;
 mod salt;
 mod shadowquic;
 mod shadowtls;
@@ -29,27 +31,18 @@ mod vmess;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, QuicService, StreamService};
+use concord_common::serve::{HANDSHAKE_TIMEOUT, OnUdp, Protocol, StreamService};
 use concord_common::{BoxStream, ClockOffset, HostResolver, InboundKind, Tasks};
-use concord_config::listener::{ClientAuth, ListenerKind, Security, ServerTls, SimpleObfsMode};
+use concord_config::listener::{ListenerKind, SimpleObfsMode};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
-use concord_tls::server::{
-    ClientAuth as TlsClientAuth, JlsReplays, RealityReplays, ServerOptions, ServerTlsError,
-    TlsServer,
-};
+use concord_tls::server::{JlsReplays, RealityReplays, ServerTlsError};
 use concord_transport::ObfsMode;
-use concord_transport::{XhttpServer, XhttpServerOptions};
-
-use self::certs::ServerCerts;
-use concord_transport::server::HttpCarriers;
 use tokio::io::BufReader;
 
-use self::front::{AuthFront, Front, Fronted, Wrap};
-use self::jls::JlsFront;
+use self::certs::TlsSetup;
+use self::front::{AuthFront, Front, Fronted};
 use self::mux::MuxServe;
-use self::reality::RealityFront;
-use self::shadowtls::ShadowFront;
 use crate::BuildError;
 use crate::util::lock;
 
@@ -60,9 +53,9 @@ pub enum ServerError {
     Invalid(String),
     #[error(transparent)]
     Build(#[from] BuildError),
-    #[error("{path}: {source}")]
+    #[error("{diagnostic_name}: {source}")]
     File {
-        path: String,
+        diagnostic_name: String,
         source: std::io::Error,
     },
     #[error(transparent)]
@@ -100,8 +93,8 @@ pub struct Carried(Mutex<HashMap<Keep, Arc<Kept>>>);
 struct Kept {
     vmess: Arc<vmess::AuthIds>,
     ss: Arc<ss::Kept>,
-    snell: snell::Kept,
-    trojan_ss: trojan::Kept,
+    snell_salts: Arc<salt::SaltFilter>,
+    trojan_salts: Arc<salt::SaltFilter>,
     realm: realm::Kept,
     mieru: Arc<mieru::Replays>,
     self_signed: certs::SelfSigned,
@@ -123,49 +116,29 @@ impl Carried {
 pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol>, ServerError> {
     let (kind, stream) = match kind {
         ListenerKind::Trojan(server) => {
-            let front = front(
-                server.tls.as_ref(),
-                server.security.as_ref(),
-                &server.carriers,
-                env,
-            )?;
+            let front = Front::build(&server.security, &server.carriers, env)?;
             let kept = env.carried.of(env.keep);
             let conn = trojan::Trojan::new(&server.users)
-                .with_ss(server.ss.as_ref(), &kept.trojan_ss)?
+                .with_ss(server.ss.as_ref(), &kept.trojan_salts)?
                 .with_mux(MuxServe::new(&server.mux));
             (InboundKind::Trojan, Fronted::service(front, conn))
         }
         ListenerKind::Vless(server) => {
-            let front = front(
-                server.tls.as_ref(),
-                server.security.as_ref(),
-                &server.carriers,
-                env,
-            )?;
+            let front = Front::build(&server.security, &server.carriers, env)?;
             let conn = vless::Vless::new(&server.users)
                 .with_decryption(server.decryption.as_deref())?
                 .with_mux(MuxServe::new(&server.mux));
             (InboundKind::Vless, Fronted::service(front, conn))
         }
         ListenerKind::AnyTls(server) => {
-            let front = front(
-                server.tls.as_ref(),
-                server.security.as_ref(),
-                &Default::default(),
-                env,
-            )?;
+            let front = Front::build(&server.security, &Default::default(), env)?;
             (
                 InboundKind::AnyTls,
                 Fronted::service(front, anytls::AnyTls::new(server)?),
             )
         }
         ListenerKind::Vmess(server) => {
-            let front = front(
-                server.tls.as_ref(),
-                server.security.as_ref(),
-                &server.carriers,
-                env,
-            )?;
+            let front = Front::build(&server.security, &server.carriers, env)?;
             let conn = vmess::Vmess::new(
                 &server.users,
                 env.carried.of(env.keep).vmess.clone(),
@@ -180,11 +153,15 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
             let udp = server
                 .udp
                 .then(|| OnUdp::Datagram(Arc::new(ss::SsDatagrams(service.clone()))));
-            let stream: Arc<dyn StreamService> =
-                match AuthFront::from_security(server.security.as_ref(), &kept.jls)? {
-                    Some(front) => Arc::new(ss::Shadowed(front, service)),
-                    None => service,
-                };
+            let stream: Arc<dyn StreamService> = match server
+                .security
+                .as_ref()
+                .map(|def| AuthFront::new(def, env))
+                .transpose()?
+            {
+                Some(front) => Arc::new(ss::Shadowed(front, service)),
+                None => service,
+            };
             return Ok(Some(Protocol {
                 kind: InboundKind::Shadowsocks,
                 stream: Some(stream),
@@ -193,13 +170,17 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         }
         ListenerKind::Snell(server) => {
             let kept = env.carried.of(env.keep);
-            let front = AuthFront::from_security(server.security.as_ref(), &kept.jls)?;
-            let service: Arc<dyn StreamService> = snell::build(server, &kept.snell, front)?;
+            let front = server
+                .security
+                .as_ref()
+                .map(|def| AuthFront::new(def, env))
+                .transpose()?;
+            let service: Arc<dyn StreamService> = snell::build(server, &kept.snell_salts, front)?;
             (InboundKind::Snell, service)
         }
         ListenerKind::Tuic(server) => {
             let kept = env.carried.of(env.keep);
-            let tls = TlsSetup::new(&server.tls, Some(&kept.self_signed), env)?;
+            let tls = TlsSetup::new(&server.tls, &kept.self_signed, env)?;
             return Ok(Some(quic_protocol(
                 InboundKind::Tuic,
                 tuic::Tuic::new(server, tls)?,
@@ -207,7 +188,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         }
         ListenerKind::Hysteria2(server) => {
             let kept = env.carried.of(env.keep);
-            let tls = TlsSetup::new(&server.tls, Some(&kept.self_signed), env)?;
+            let tls = TlsSetup::new(&server.tls, &kept.self_signed, env)?;
             return Ok(Some(quic_protocol(
                 InboundKind::Hysteria2,
                 hysteria2::Hysteria2::new(server, tls, env)?,
@@ -220,7 +201,7 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
         }
         ListenerKind::Mieru(server) => {
             let kept = env.carried.of(env.keep);
-            return Ok(Some(mieru::build(server, &kept.mieru, env.clock)?));
+            return Ok(Some(mieru::build(server, &kept.mieru)?));
         }
         ListenerKind::ShadowQuic(server) => {
             let kept = env.carried.of(env.keep);
@@ -236,125 +217,11 @@ pub fn build(kind: &ListenerKind, env: &ServerEnv<'_>) -> Result<Option<Protocol
     }))
 }
 
-fn quic_protocol<S: QuicService + 'static>(kind: InboundKind, service: S) -> Protocol {
+fn quic_protocol<S: quic::QuicServer>(kind: InboundKind, service: S) -> Protocol {
     Protocol {
         kind,
         stream: None,
-        udp: Some(OnUdp::Endpoint(Arc::new(service))),
-    }
-}
-
-fn front(
-    tls: Option<&ServerTls>,
-    security: Option<&Security>,
-    carriers: &concord_config::listener::HttpCarriers,
-    env: &ServerEnv<'_>,
-) -> Result<Front, ServerError> {
-    let xhttp = carriers.xhttp.as_ref().map(build_xhttp).transpose()?;
-    let carriers = HttpCarriers {
-        ws_path: carriers.ws_path.clone(),
-        grpc_service_name: carriers.grpc_service_name.clone(),
-        xhttp,
-    };
-    let wrap = match security {
-        Some(Security::ShadowTls(shadow)) => Some(Wrap::ShadowTls(ShadowFront::new(shadow))),
-        Some(Security::Reality(reality)) => Some(Wrap::Reality(RealityFront::new(
-            reality,
-            env.carried.of(env.keep).reality.clone(),
-            env.clock.clone(),
-        )?)),
-        Some(Security::Jls(jls)) => Some(Wrap::Jls(JlsFront::new(
-            jls,
-            env.carried.of(env.keep).jls.clone(),
-        )?)),
-        None => None,
-    };
-    let Some(tls) = tls else {
-        return Ok(Front {
-            tls: None,
-            wrap,
-            carriers,
-        });
-    };
-    let setup = TlsSetup::new(tls, None, env)?;
-    let server = TlsServer::new(&setup.options(carriers.alpn()))?;
-    Ok(Front {
-        tls: Some((server, setup.certs)),
-        wrap,
-        carriers,
-    })
-}
-
-fn build_xhttp(
-    cfg: &concord_config::listener::XhttpServer,
-) -> Result<Arc<XhttpServer>, ServerError> {
-    XhttpServer::new(XhttpServerOptions {
-        path: cfg.path.clone(),
-        host: cfg.host.clone(),
-        mode: cfg.mode.clone(),
-        x_padding_bytes: cfg.x_padding_bytes.clone(),
-        x_padding_obfs_mode: cfg.x_padding_obfs_mode,
-        x_padding_key: cfg.x_padding_key.clone(),
-        x_padding_header: cfg.x_padding_header.clone(),
-        x_padding_placement: cfg.x_padding_placement.clone(),
-        x_padding_method: cfg.x_padding_method.clone(),
-        uplink_http_method: cfg.uplink_http_method.clone(),
-        session_placement: cfg.session_placement.clone(),
-        session_key: cfg.session_key.clone(),
-        seq_placement: cfg.seq_placement.clone(),
-        seq_key: cfg.seq_key.clone(),
-        uplink_data_placement: cfg.uplink_data_placement.clone(),
-        uplink_data_key: cfg.uplink_data_key.clone(),
-        uplink_chunk_size: cfg.uplink_chunk_size.clone(),
-        no_sse_header: cfg.no_sse_header,
-        sc_stream_up_server_secs: cfg.sc_stream_up_server_secs.clone(),
-        sc_max_buffered_posts: cfg.sc_max_buffered_posts.clone(),
-        sc_max_each_post_bytes: cfg.sc_max_each_post_bytes.clone(),
-    })
-    .map_err(|err| ServerError::Invalid(err.to_string()))
-}
-
-/// A listener's certificate and how it asks clients for theirs.
-struct TlsSetup {
-    certs: ServerCerts,
-    client_auth: TlsClientAuth,
-    client_ca: Option<Vec<u8>>,
-}
-
-impl TlsSetup {
-    fn new(
-        tls: &ServerTls,
-        self_signed: Option<&certs::SelfSigned>,
-        env: &ServerEnv<'_>,
-    ) -> Result<Self, ServerError> {
-        let mut certs = certs::load(&tls.certificate, &tls.private_key, self_signed, env)?;
-        if !tls.ech_key.is_empty() {
-            certs = certs.with_ech(certs::load_ech(&tls.ech_key, env)?);
-        }
-        let client_ca = (!tls.client_auth_cert.is_empty())
-            .then(|| certs::read_pem(&tls.client_auth_cert, env.home))
-            .transpose()?;
-        Ok(TlsSetup {
-            certs,
-            client_auth: match tls.client_auth {
-                ClientAuth::None => TlsClientAuth::None,
-                ClientAuth::Request => TlsClientAuth::Request,
-                ClientAuth::RequireAny => TlsClientAuth::RequireAny,
-                ClientAuth::VerifyIfGiven => TlsClientAuth::VerifyIfGiven,
-                ClientAuth::RequireAndVerify => TlsClientAuth::RequireAndVerify,
-            },
-            client_ca,
-        })
-    }
-
-    fn options(&self, alpn: Vec<Vec<u8>>) -> ServerOptions<'_> {
-        ServerOptions {
-            certs: self.certs.certs.clone(),
-            client_auth: self.client_auth,
-            client_ca_pem: self.client_ca.as_deref(),
-            alpn,
-            ech_keys: self.certs.ech_keys.clone(),
-        }
+        udp: Some(OnUdp::Endpoint(quic::endpoint(service))),
     }
 }
 

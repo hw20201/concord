@@ -1,23 +1,23 @@
 //! A listener's `reality-config` in front of its protocol (`listener/reality/reality.go`).
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx};
-use concord_common::{Address, ClockOffset};
+use concord_common::{Address, ClockOffset, addr::split_inner_host_port};
 use concord_config::listener::{RealityLimit, RealityServer as RealityDef};
 use concord_tls::Tls13Stream;
 use concord_tls::server::{FallbackLimit, RealityReplays, RealityServer, RealityServerOptions};
-use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ED25519, SerialNumber};
-use time::{Date, Month, OffsetDateTime, Time};
 use tokio::net::TcpStream;
 
-use super::{ServerError, inner};
+use super::front::authenticated;
+use super::{ServerError, certs, inner};
 
 pub(super) struct RealityFront {
     server: RealityServer,
-    dest: String,
+    dest: Option<Address>,
     proxy: Option<Arc<str>>,
 }
 
@@ -27,7 +27,7 @@ impl RealityFront {
         replays: Arc<RealityReplays>,
         clock: Arc<ClockOffset>,
     ) -> Result<Arc<Self>, ServerError> {
-        let (cert_der, cert_key) = server_cert()?;
+        let (cert_der, cert_key) = certs::reality_ed25519()?;
         let options = RealityServerOptions {
             private_key: def.private_key,
             server_names: def.server_names.iter().cloned().collect(),
@@ -42,7 +42,7 @@ impl RealityFront {
             .map_err(|err| ServerError::Invalid(err.to_string()))?;
         Ok(Arc::new(RealityFront {
             server,
-            dest: def.dest.clone(),
+            dest: split_inner_host_port(&def.dest).map(|(host, port)| Address::new(host, port)),
             proxy: (!def.proxy.is_empty()).then(|| Arc::from(def.proxy.as_str())),
         }))
     }
@@ -62,16 +62,14 @@ impl RealityFront {
     {
         let tasks = cx.tasks.clone();
         tasks.spawn(async move {
-            let Some(dst) = Address::parse(&self.dest) else {
-                tracing::debug!("reality: dest {:?}", self.dest);
+            let Some(dst) = self.dest.clone() else {
+                tracing::debug!("reality: {}", io::ErrorKind::InvalidInput);
                 return;
             };
             let dest = inner::dial(&cx, dst, self.proxy.clone(), Some(src));
-            match self.server.serve(Box::new(stream), dest).await {
-                Ok(stream) => {
-                    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, then(stream, cx.clone())).await;
-                }
-                Err(err) => tracing::debug!("reality: {err}"),
+            let outcome = self.server.serve(Box::new(stream), dest).await;
+            if let Some(stream) = authenticated(outcome, "reality") {
+                let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, then(stream, cx)).await;
             }
         });
     }
@@ -85,39 +83,18 @@ fn limit(limit: &RealityLimit) -> FallbackLimit {
     }
 }
 
-/// One Ed25519 certificate for the process, shaped as Go's `realityServerCert`
-/// (`reality.go:200-205`): serial 0, no names, the zero time for its validity.
-fn server_cert() -> Result<&'static (Vec<u8>, Vec<u8>), ServerError> {
-    static CERT: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-    if let Some(cert) = CERT.get() {
-        return Ok(cert);
-    }
-    let invalid = |err: rcgen::Error| ServerError::Invalid(format!("REALITY certificate: {err}"));
-    let key = KeyPair::generate_for(&PKCS_ED25519).map_err(invalid)?;
-    let mut params = CertificateParams::default();
-    params.distinguished_name = DistinguishedName::new();
-    params.serial_number = Some(SerialNumber::from(vec![0]));
-    let zero = Date::from_calendar_date(1, Month::January, 1)
-        .map(|date| OffsetDateTime::new_utc(date, Time::MIDNIGHT))
-        .map_err(|err| ServerError::Invalid(format!("REALITY certificate: {err}")))?;
-    params.not_before = zero;
-    params.not_after = zero;
-    let cert = params.self_signed(&key).map_err(invalid)?;
-    Ok(CERT.get_or_init(|| (cert.der().to_vec(), key.serialize_der())))
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use concord_common::{InboundKind, Tasks};
+    use concord_common::InboundKind;
     use concord_test_support::tcp_pair;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use concord_config::listener::{ListenerKind, Security, VlessServer, VlessUser};
+    use concord_config::listener::{ListenerKind, Security, TcpSecurity, VlessServer, VlessUser};
 
-    use super::super::quic_testing::Flows;
+    use super::super::quic_testing::{Flows, inbound_cx};
     use super::super::{Carried, Keep, ServerEnv, build};
     use super::*;
 
@@ -140,12 +117,7 @@ mod tests {
         let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let flows = Arc::new(Flows::default());
         flows.forward();
-        let cx = Arc::new(InboundCx {
-            name: "in".into(),
-            special: None,
-            handler: flows.clone(),
-            tasks: Tasks::default(),
-        });
+        let cx = inbound_cx(flows.clone());
         let def = def(dest.local_addr().unwrap().to_string());
         let front = RealityFront::new(&def, Arc::default(), Arc::default()).unwrap();
         let (mut client, served) = tcp_pair().await;
@@ -169,6 +141,24 @@ mod tests {
         assert_eq!(flows.kinds(), [InboundKind::Inner]);
     }
 
+    #[tokio::test]
+    async fn a_bad_dest_keeps_the_listener_but_closes_each_connection() {
+        let flows = Arc::new(Flows::default());
+        let cx = inbound_cx(flows.clone());
+        let front =
+            RealityFront::new(&def("a.test".into()), Arc::default(), Arc::default()).unwrap();
+        for _ in 0..2 {
+            let (mut client, served) = tcp_pair().await;
+            let src = served.peer_addr().unwrap();
+            front.clone().serve(served, src, cx.clone(), |_, _| async {
+                panic!("bad dest reached the authenticated handler")
+            });
+            let mut byte = [0];
+            assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+        }
+        assert!(flows.opened().is_empty());
+    }
+
     /// `reference-choices` `REALITY replay filter`: a reload keeps what the last server let in.
     #[test]
     fn a_listener_built_again_shares_the_hellos_its_name_kept() {
@@ -177,7 +167,7 @@ mod tests {
         let keep = Keep::Named("in".into());
         let env = ServerEnv {
             home: &Arc::new(concord_platform::HomeDir::new(dir.path())),
-            tasks: &Tasks::default(),
+            tasks: &crate::testing::test_tasks(),
             keep: &keep,
             carried: &carried,
             clock: &Arc::new(ClockOffset::default()),
@@ -191,8 +181,7 @@ mod tests {
                 flow: String::new(),
             }],
             decryption: None,
-            tls: None,
-            security: Some(Security::Reality(def("a.test:443".into()))),
+            security: TcpSecurity::Wrapped(Security::Reality(def("a.test:443".into()))),
             carriers: Default::default(),
             mux: Default::default(),
         });
@@ -204,10 +193,45 @@ mod tests {
 
     #[test]
     fn the_certificate_is_made_once_with_serial_zero_and_no_names() {
-        let (der, _) = server_cert().unwrap();
-        assert!(std::ptr::eq(server_cert().unwrap(), server_cert().unwrap()));
-        let serial_zero = [0x02, 0x01, 0x00];
-        assert!(der.windows(3).any(|window| window == serial_zero));
-        assert!(!der.windows(3).any(|window| window == [0x06, 0x03, 0x55]));
+        use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
+        use rcgen::{KeyPair, PublicKeyData};
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use time::{Date, Month, OffsetDateTime, Time};
+
+        let (der, key) = certs::reality_ed25519().unwrap();
+        assert!(std::ptr::eq(
+            certs::reality_ed25519().unwrap(),
+            certs::reality_ed25519().unwrap()
+        ));
+        let (rest, cert) = x509_parser::prelude::parse_x509_certificate(der).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(cert.raw_serial(), [0]);
+        assert!(cert.subject().iter().next().is_none());
+        assert!(cert.issuer().iter().next().is_none());
+        assert!(cert.extensions().is_empty());
+        assert_eq!(
+            cert.signature_algorithm.algorithm.to_id_string(),
+            "1.3.101.112"
+        );
+        assert_eq!(
+            cert.public_key().algorithm.algorithm.to_id_string(),
+            "1.3.101.112"
+        );
+        assert_eq!(cert.public_key().subject_public_key.data.len(), 32);
+        UnparsedPublicKey::new(&ED25519, cert.public_key().subject_public_key.as_ref())
+            .verify(cert.tbs_certificate.as_ref(), cert.signature_value.as_ref())
+            .unwrap();
+
+        Ed25519KeyPair::from_pkcs8(key).unwrap();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.as_slice()));
+        let parsed_key = KeyPair::try_from(&key_der).unwrap();
+        assert_eq!(parsed_key.subject_public_key_info(), cert.public_key().raw);
+
+        let zero = OffsetDateTime::new_utc(
+            Date::from_calendar_date(1, Month::January, 1).unwrap(),
+            Time::MIDNIGHT,
+        );
+        assert_eq!(cert.validity().not_before.to_datetime(), zero);
+        assert_eq!(cert.validity().not_after.to_datetime(), zero);
     }
 }

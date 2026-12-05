@@ -109,7 +109,10 @@ fn def(value: serde_json::Value) -> ProxyDef {
 
 #[test]
 fn build_keeps_the_node_identity() {
-    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        crate::testing::test_tasks(),
+    );
     let proxy = def(
         json!({"name": "n", "type": "nowhere", "server": "n.example", "port": 443,
             "password": "0123456789abcdef0123456789abcdef", "udp": true}),

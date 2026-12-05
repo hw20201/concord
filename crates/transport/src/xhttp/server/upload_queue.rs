@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use bytes::{Buf, Bytes};
@@ -27,15 +27,24 @@ impl std::fmt::Display for PushError {
     }
 }
 
+enum StreamReader {
+    Unset,
+    Installed(Option<BoxRead>),
+}
+
 struct QueueState {
     packets: HashMap<u64, Bytes>,
     next_seq: u64,
     buf: Bytes,
-    reader: Option<BoxRead>,
-    has_reader: bool,
-    closed: bool,
+    reader: StreamReader,
     max_packets: usize,
     reader_waker: Option<Waker>,
+}
+
+impl QueueState {
+    fn past_window(&self) -> bool {
+        self.packets.len() > self.max_packets
+    }
 }
 
 struct Inner {
@@ -57,9 +66,7 @@ impl UploadQueue {
                     packets: HashMap::new(),
                     next_seq: 0,
                     buf: Bytes::new(),
-                    reader: None,
-                    has_reader: false,
-                    closed: false,
+                    reader: StreamReader::Unset,
                     max_packets,
                     reader_waker: None,
                 }),
@@ -76,25 +83,24 @@ impl UploadQueue {
         }
     }
 
-    pub(crate) fn closed_token(&self) -> CancellationToken {
-        self.inner.closed.clone()
+    pub(crate) fn closed_token(&self) -> &CancellationToken {
+        &self.inner.closed
     }
 
-    pub(crate) fn push_reader(&self, reader: BoxRead) -> Result<(), PushError> {
-        let waker = {
-            let mut state = lock(&self.inner.state);
-            if state.closed {
-                return Err(PushError::Closed);
-            }
-            if state.has_reader {
-                return Err(PushError::ReaderExists);
-            }
-            state.has_reader = true;
-            state.reader = Some(reader);
-            state.reader_waker.take()
-        };
-        if let Some(w) = waker {
-            w.wake();
+    /// Hands back the waiting reader's waker for the caller to wake once it holds no lock.
+    pub(super) fn install_reader(&self, reader: BoxRead) -> Result<Option<Waker>, PushError> {
+        let mut state = lock(&self.inner.state);
+        self.check_upload(&state)?;
+        state.reader = StreamReader::Installed(Some(reader));
+        Ok(state.reader_waker.take())
+    }
+
+    fn check_upload(&self, state: &QueueState) -> Result<(), PushError> {
+        if self.inner.closed.is_cancelled() {
+            return Err(PushError::Closed);
+        }
+        if !matches!(state.reader, StreamReader::Unset) {
+            return Err(PushError::ReaderExists);
         }
         Ok(())
     }
@@ -104,18 +110,10 @@ impl UploadQueue {
         loop {
             let notified = self.inner.popped.notified();
             tokio::pin!(notified);
-            let must_wait = {
+            {
                 let mut state = lock(&self.inner.state);
-                if state.closed {
-                    return Err(PushError::Closed);
-                }
-                if state.has_reader {
-                    return Err(PushError::ReaderExists);
-                }
-                if state.packets.len() > state.max_packets {
-                    notified.as_mut().enable();
-                    true
-                } else {
+                self.check_upload(&state)?;
+                if !state.past_window() {
                     let prev = state.packets.insert(seq, payload).map_or(0, |b| b.len());
                     let waker = state.reader_waker.take();
                     drop(state);
@@ -124,41 +122,33 @@ impl UploadQueue {
                     }
                     return Ok(prev);
                 }
-            };
-            if must_wait {
-                notified.await;
+                notified.as_mut().enable();
             }
+            notified.await;
         }
     }
 
     /// Marks the queue closed while allowing already-ordered buffered bytes to drain before EOF,
     /// matching mihomo `transport/xhttp/upload_queue.go:109-121`.
     pub(crate) fn close(&self) {
-        let waker = {
-            let mut state = lock(&self.inner.state);
-            state.closed = true;
-            state.reader = None;
-            state.reader_waker.take()
-        };
-        self.inner.closed.cancel();
-        self.inner.popped.notify_waiters();
-        if let Some(w) = waker {
-            w.wake();
-        }
+        self.finish_close(lock(&self.inner.state));
     }
 
     /// Closes the queue and drops all buffered payloads immediately (used on pre-auth eviction,
     /// reader drop, and listener shutdown).
     pub(crate) fn close_discard(&self) {
-        let waker = {
-            let mut state = lock(&self.inner.state);
-            state.closed = true;
-            state.packets.clear();
-            state.buf = Bytes::new();
-            state.reader = None;
-            state.reader_waker.take()
-        };
+        let mut state = lock(&self.inner.state);
+        state.packets.clear();
+        state.buf = Bytes::new();
+        self.finish_close(state);
+    }
+
+    fn finish_close(&self, mut state: MutexGuard<'_, QueueState>) {
+        let reader = std::mem::replace(&mut state.reader, StreamReader::Unset);
         self.inner.closed.cancel();
+        let waker = state.reader_waker.take();
+        drop(state);
+        drop(reader);
         self.inner.popped.notify_waiters();
         if let Some(w) = waker {
             w.wake();
@@ -198,7 +188,7 @@ impl UploadQueueReader {
             Poll::Ready(res) => Poll::Ready(res),
             Poll::Pending => {
                 let mut state = lock(&self.inner.state);
-                if state.closed {
+                if self.inner.closed.is_cancelled() {
                     drop(state);
                     self.stream_reader = None;
                     return Poll::Ready(Ok(()));
@@ -237,18 +227,17 @@ impl AsyncRead for UploadQueueReader {
                 this.inner.popped.notify_waiters();
                 continue;
             }
-            if let Some(reader) = state.reader.take() {
-                if state.closed {
-                    return Poll::Ready(Ok(()));
-                }
+            if this.inner.closed.is_cancelled() {
+                return Poll::Ready(Ok(()));
+            }
+            if let StreamReader::Installed(slot) = &mut state.reader
+                && let Some(reader) = slot.take()
+            {
                 drop(state);
                 this.stream_reader = Some(reader);
                 return this.poll_stream_reader(cx, buf);
             }
-            if state.closed {
-                return Poll::Ready(Ok(()));
-            }
-            if state.packets.len() > state.max_packets {
+            if state.past_window() {
                 return Poll::Ready(Err(io::Error::other("packet queue is too large")));
             }
             state.reader_waker = Some(cx.waker().clone());

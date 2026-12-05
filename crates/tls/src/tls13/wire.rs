@@ -1,7 +1,38 @@
 use std::io;
 
+pub(crate) use concord_common::tls_wire::{
+    EXT_SERVER_NAME, Extensions, MAX_HANDSHAKE_MESSAGE as MAX_HANDSHAKE, Truncated,
+};
+
+use super::schedule::CT_HANDSHAKE;
 use crate::TlsError;
-use crate::error::invalid_data;
+use crate::error::{invalid_data, refused};
+use crate::record_io::RECORD_HEADER_LEN;
+
+pub(crate) const EXT_STATUS_REQUEST: u16 = 5;
+pub(crate) const EXT_SUPPORTED_GROUPS: u16 = 10;
+pub(crate) const EXT_EC_POINT_FORMATS: u16 = 11;
+pub(crate) const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
+pub(crate) const EXT_ALPN: u16 = 16;
+pub(crate) const EXT_SCT: u16 = 18;
+pub(crate) const EXT_PADDING: u16 = 21;
+pub(crate) const EXT_EXTENDED_MASTER_SECRET: u16 = 23;
+pub(crate) const EXT_COMPRESS_CERTIFICATE: u16 = 27;
+pub(crate) const EXT_RECORD_SIZE_LIMIT: u16 = 28;
+pub(crate) const EXT_DELEGATED_CREDENTIALS: u16 = 34;
+pub(crate) const EXT_SESSION_TICKET: u16 = 35;
+pub(crate) const EXT_PRE_SHARED_KEY: u16 = 41;
+pub(crate) const EXT_EARLY_DATA: u16 = 42;
+pub(crate) const EXT_SUPPORTED_VERSIONS: u16 = 43;
+pub(crate) const EXT_COOKIE: u16 = 44;
+pub(crate) const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
+pub(crate) const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 50;
+pub(crate) const EXT_KEY_SHARE: u16 = 51;
+pub(crate) const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 57;
+pub(crate) const EXT_ECH: u16 = 0xfe0d;
+pub(crate) const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
+pub(crate) const TLS12: u16 = 0x0303;
+pub(crate) const TLS13: u16 = 0x0304;
 
 pub(crate) const HS_SERVER_HELLO: u8 = 2;
 pub(crate) const HS_NEW_SESSION_TICKET: u8 = 4;
@@ -10,17 +41,20 @@ pub(crate) const HS_CERTIFICATE: u8 = 11;
 pub(crate) const HS_CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const HS_FINISHED: u8 = 20;
 pub(crate) const CLOSE_NOTIFY: u8 = 0;
-pub(crate) const MAX_HANDSHAKE: usize = 65_536;
 pub(crate) const MAX_CERTIFICATE_MESSAGE: usize = 262_144;
 
-/// Zero-allocation truncation marker for wire iterators and `Option`-based parsers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Truncated;
+pub(crate) fn truncated_io_error(_: Truncated) -> io::Error {
+    invalid_data("truncated tls message")
+}
 
-impl Truncated {
-    pub(crate) fn into_io_error(self) -> io::Error {
-        invalid_data("truncated tls message")
-    }
+pub(crate) fn handshake_record(payload: &[u8], overflow: &'static str) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(payload.len()).map_err(|_| invalid_data(overflow))?;
+    let mut out = Vec::with_capacity(RECORD_HEADER_LEN + payload.len());
+    out.push(CT_HANDSHAKE);
+    out.extend_from_slice(&TLS12.to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
 }
 
 pub(crate) fn put_len16(out: &mut Vec<u8>, len: usize) -> Result<(), TlsError> {
@@ -95,31 +129,34 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
-        self.try_take(len).ok_or_else(|| Truncated.into_io_error())
+        self.try_take(len)
+            .ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn u8(&mut self) -> io::Result<u8> {
-        self.try_u8().ok_or_else(|| Truncated.into_io_error())
+        self.try_u8().ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn u16(&mut self) -> io::Result<u16> {
-        self.try_u16().ok_or_else(|| Truncated.into_io_error())
+        self.try_u16().ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn u24(&mut self) -> io::Result<usize> {
-        self.try_u24().ok_or_else(|| Truncated.into_io_error())
+        self.try_u24().ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn vec8(&mut self) -> io::Result<&'a [u8]> {
-        self.try_vec8().ok_or_else(|| Truncated.into_io_error())
+        self.try_vec8().ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn vec16(&mut self) -> io::Result<&'a [u8]> {
-        self.try_vec16().ok_or_else(|| Truncated.into_io_error())
+        self.try_vec16()
+            .ok_or_else(|| truncated_io_error(Truncated))
     }
 
     pub(crate) fn vec24(&mut self) -> io::Result<&'a [u8]> {
-        self.try_vec24().ok_or_else(|| Truncated.into_io_error())
+        self.try_vec24()
+            .ok_or_else(|| truncated_io_error(Truncated))
     }
 }
 
@@ -129,42 +166,6 @@ pub(crate) fn put_u24(out: &mut Vec<u8>, value: usize) {
         u8::try_from((value >> 8) & 0xff).unwrap_or(0),
         u8::try_from(value & 0xff).unwrap_or(0),
     ]);
-}
-
-/// Zero-allocation iterator over a raw TLS extensions slice.
-/// Owns cursor termination: any truncated header or overflowing length yields one `Err(Truncated)`
-/// and empties the cursor.
-pub(crate) struct Extensions<'a> {
-    cursor: Cursor<'a>,
-}
-
-impl<'a> Extensions<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self {
-            cursor: Cursor::new(data),
-        }
-    }
-}
-
-impl<'a> Iterator for Extensions<'a> {
-    type Item = Result<(u16, &'a [u8]), Truncated>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor.is_empty() {
-            return None;
-        }
-        match self
-            .cursor
-            .try_u16()
-            .and_then(|kind| self.cursor.try_vec16().map(|data| (kind, data)))
-        {
-            Some(entry) => Some(Ok(entry)),
-            None => {
-                self.cursor = Cursor::new(&[]);
-                Some(Err(Truncated))
-            }
-        }
-    }
 }
 
 /// Parsed ordinary ServerHello `KeyShareEntry` (`group: u16` + `key_exchange: vec16`).
@@ -202,151 +203,179 @@ impl<'a> KeyShareEntry<'a> {
     }
 }
 
-trait ServerHelloPolicy {
-    type Error;
-
-    fn truncated(&self) -> Self::Error;
-
-    fn check_version(&self, _version: u16) -> Result<(), Self::Error> {
-        Ok(())
+/// Validates a non-empty, even-length `u16`-prefixed vector of big-endian `u16` values
+/// (e.g. `supported_groups`, `signature_algorithms`, `signature_algorithms_cert`) with no
+/// trailing bytes, returning the borrowed 2-byte chunks.
+pub(crate) fn u16_list_chunks(data: &[u8]) -> Option<&[[u8; 2]]> {
+    let mut ext = Cursor::new(data);
+    let list = ext.try_vec16()?;
+    if !ext.is_empty() || list.is_empty() || !list.len().is_multiple_of(2) {
+        return None;
     }
-
-    fn check_random(&self, _random: &[u8; 32]) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn check_compression(&self, _compression: u8) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn finish_extensions<'a>(
-        &self,
-        extensions: Option<&'a [u8]>,
-        trailing: &'a [u8],
-    ) -> Result<&'a [u8], Self::Error>;
+    Some(list.as_chunks::<2>().0)
 }
 
-struct OutboundTls13Policy<'a> {
-    hrr_random: &'a [u8; 32],
-}
+/// Zero-allocation iterator over a client ALPN `ProtocolNameList` (RFC 7301 §3.1).
+/// Yields `Some(proto)` for each non-empty protocol slice, or `None` on truncation
+/// or a zero-length protocol entry.
+pub(crate) struct AlpnProtocols<'a>(Cursor<'a>);
 
-impl ServerHelloPolicy for OutboundTls13Policy<'_> {
-    type Error = io::Error;
+impl<'a> Iterator for AlpnProtocols<'a> {
+    type Item = Option<&'a [u8]>;
 
-    fn truncated(&self) -> io::Error {
-        Truncated.into_io_error()
-    }
-
-    fn check_version(&self, version: u16) -> io::Result<()> {
-        if version != 0x0303 {
-            return Err(invalid_data("REALITY: unexpected ServerHello version"));
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
         }
-        Ok(())
-    }
-
-    fn check_random(&self, random: &[u8; 32]) -> io::Result<()> {
-        if random == self.hrr_random {
-            return Err(invalid_data("REALITY: HelloRetryRequest is not supported"));
-        }
-        Ok(())
-    }
-
-    fn check_compression(&self, compression: u8) -> io::Result<()> {
-        if compression != 0 {
-            return Err(invalid_data("REALITY: invalid ServerHello compression"));
-        }
-        Ok(())
-    }
-
-    fn finish_extensions<'a>(
-        &self,
-        extensions: Option<&'a [u8]>,
-        _trailing: &'a [u8],
-    ) -> io::Result<&'a [u8]> {
-        extensions.ok_or_else(|| self.truncated())
+        let Some(proto) = self.0.try_vec8().filter(|p| !p.is_empty()) else {
+            self.0 = Cursor::new(&[]);
+            return Some(None);
+        };
+        Some(Some(proto))
     }
 }
 
-struct GoUnmarshalPolicy;
-
-impl ServerHelloPolicy for GoUnmarshalPolicy {
-    type Error = Truncated;
-
-    fn truncated(&self) -> Truncated {
-        Truncated
+/// Parses a client ALPN extension payload (`u16` non-empty `ProtocolNameList`, exact).
+pub(crate) fn parse_alpn_list(data: &[u8]) -> Option<AlpnProtocols<'_>> {
+    let mut ext = Cursor::new(data);
+    let list = ext.try_vec16()?;
+    if !ext.is_empty() || list.is_empty() {
+        return None;
     }
+    Some(AlpnProtocols(Cursor::new(list)))
+}
 
-    fn finish_extensions<'a>(
-        &self,
-        extensions: Option<&'a [u8]>,
-        trailing: &'a [u8],
-    ) -> Result<&'a [u8], Truncated> {
-        if trailing.is_empty() {
-            Ok(extensions.unwrap_or_default())
-        } else {
-            Err(Truncated)
+/// Parses a server-selected ALPN extension payload (RFC 7301 §3.1: `ProtocolNameList`
+/// containing exactly one non-empty protocol and no trailing bytes).
+pub(crate) fn parse_alpn_single(data: &[u8]) -> Option<&[u8]> {
+    let mut protos = parse_alpn_list(data)?;
+    let proto = protos.next()??;
+    protos.next().is_none().then_some(proto)
+}
+
+/// Zero-allocation iterator over `OfferedPsks.identities` (RFC 8446 §4.2.11).
+pub(crate) struct PskIdentities<'a>(Cursor<'a>);
+
+impl<'a> Iterator for PskIdentities<'a> {
+    type Item = Option<&'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
         }
+        let Some(label) = self.0.try_vec16().filter(|id| !id.is_empty()) else {
+            self.0 = Cursor::new(&[]);
+            return Some(None);
+        };
+        if self.0.try_take(4).is_none() {
+            self.0 = Cursor::new(&[]);
+            return Some(None);
+        }
+        Some(Some(label))
     }
 }
 
-/// Zero-allocation borrowed view of a TLS ServerHello message with a single ordered field parser
-/// shared across outbound TLS 1.3 and Go `serverHelloMsg.unmarshal` framing policies.
+/// Zero-allocation iterator over `OfferedPsks.binders` (RFC 8446 §4.2.11).
+/// Yields borrowed slices into the original message so callers can derive exact byte offsets.
+pub(crate) struct PskBinders<'a>(Cursor<'a>);
+
+impl<'a> Iterator for PskBinders<'a> {
+    type Item = Option<&'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let Some(binder) = self.0.try_vec8().filter(|b| !b.is_empty()) else {
+            self.0 = Cursor::new(&[]);
+            return Some(None);
+        };
+        Some(Some(binder))
+    }
+}
+
+/// Parses a `pre_shared_key` ClientHello extension payload (RFC 8446 §4.2.11: non-empty
+/// identities list followed by non-empty binders list, exact).
+pub(crate) fn parse_psk_offer(data: &[u8]) -> Option<(PskIdentities<'_>, PskBinders<'_>)> {
+    let mut ext = Cursor::new(data);
+    let identities = ext.try_vec16()?;
+    let binders = ext.try_vec16()?;
+    if !ext.is_empty() || identities.is_empty() || binders.is_empty() {
+        return None;
+    }
+    Some((
+        PskIdentities(Cursor::new(identities)),
+        PskBinders(Cursor::new(binders)),
+    ))
+}
+
+/// Zero-allocation borrowed view of a TLS ServerHello message, read once for both the outbound
+/// TLS 1.3 checks and Go's `serverHelloMsg.unmarshal` framing.
 pub(crate) struct ServerHelloView<'a> {
     pub(crate) legacy_version: u16,
     pub(crate) random: &'a [u8; 32],
     pub(crate) session_id: &'a [u8],
     pub(crate) cipher_suite: u16,
     pub(crate) compression_method: u8,
-    extensions: &'a [u8],
+    extensions: Option<&'a [u8]>,
 }
 
 impl<'a> ServerHelloView<'a> {
-    fn parse_body<P: ServerHelloPolicy>(body: &'a [u8], policy: &P) -> Result<Self, P::Error> {
+    /// The view and what follows the extensions block; `None` when a field is cut short.
+    fn parse_body(body: &'a [u8]) -> Option<(Self, &'a [u8])> {
         let mut cursor = Cursor::new(body);
-        let legacy_version = cursor.try_u16().ok_or_else(|| policy.truncated())?;
-        policy.check_version(legacy_version)?;
-        let random = cursor
-            .try_take_array::<32>()
-            .ok_or_else(|| policy.truncated())?;
-        policy.check_random(random)?;
-        let session_id = cursor.try_vec8().ok_or_else(|| policy.truncated())?;
-        let cipher_suite = cursor.try_u16().ok_or_else(|| policy.truncated())?;
-        let compression_method = cursor.try_u8().ok_or_else(|| policy.truncated())?;
-        policy.check_compression(compression_method)?;
-        let (extensions, trailing) = if cursor.is_empty() {
-            (None, &[][..])
+        let legacy_version = cursor.try_u16()?;
+        let random = cursor.try_take_array::<32>()?;
+        let session_id = cursor.try_vec8()?;
+        let cipher_suite = cursor.try_u16()?;
+        let compression_method = cursor.try_u8()?;
+        let extensions = if cursor.is_empty() {
+            None
         } else {
-            let raw = cursor.try_vec16().ok_or_else(|| policy.truncated())?;
-            (Some(raw), cursor.rest())
+            Some(cursor.try_vec16()?)
         };
-        let extensions = policy.finish_extensions(extensions, trailing)?;
-        Ok(Self {
+        let view = Self {
             legacy_version,
             random,
             session_id,
             cipher_suite,
             compression_method,
             extensions,
-        })
+        };
+        Some((view, cursor.rest()))
     }
 
     /// Outbound handshake framing: validates type `HS_SERVER_HELLO`, exact 24-bit handshake
     /// length, rejects bytes after the handshake message, checks legacy version, HelloRetryRequest
-    /// random, and compression method at their wire positions, requires an extensions block, and
-    /// tolerates trailing bytes after the extensions vector inside the handshake body.
+    /// random and compression method, requires an extensions block, and tolerates trailing bytes
+    /// after the extensions vector inside the handshake body.
     pub(crate) fn parse_outbound_tls13(
         message: &'a [u8],
         hrr_random: &[u8; 32],
     ) -> io::Result<Self> {
         let mut outer = Cursor::new(message);
         if outer.u8()? != HS_SERVER_HELLO {
-            return Err(invalid_data("REALITY: expected ServerHello"));
+            return Err(refused("expected ServerHello"));
         }
         let body = outer.vec24()?;
         if !outer.is_empty() {
-            return Err(invalid_data("REALITY: trailing bytes after ServerHello"));
+            return Err(refused("trailing bytes after ServerHello"));
         }
-        Self::parse_body(body, &OutboundTls13Policy { hrr_random })
+        let truncated = || truncated_io_error(Truncated);
+        let (view, _) = Self::parse_body(body).ok_or_else(truncated)?;
+        if view.legacy_version != TLS12 {
+            return Err(refused("unexpected ServerHello version"));
+        }
+        if view.random == hrr_random {
+            return Err(refused("HelloRetryRequest is not supported"));
+        }
+        if view.compression_method != 0 {
+            return Err(refused("invalid ServerHello compression"));
+        }
+        if view.extensions.is_none() {
+            return Err(truncated());
+        }
+        Ok(view)
     }
 
     /// Go `serverHelloMsg.unmarshal` framing (`handshake_messages.go:905-920`): skips the
@@ -355,11 +384,12 @@ impl<'a> ServerHelloView<'a> {
     pub(crate) fn parse_go_unmarshal(message: &'a [u8]) -> Option<Self> {
         let mut outer = Cursor::new(message);
         outer.try_take(4)?;
-        Self::parse_body(outer.rest(), &GoUnmarshalPolicy).ok()
+        let (view, trailing) = Self::parse_body(outer.rest())?;
+        trailing.is_empty().then_some(view)
     }
 
     pub(crate) fn extensions(&self) -> Extensions<'a> {
-        Extensions::new(self.extensions)
+        Extensions::new(self.extensions.unwrap_or_default())
     }
 }
 
@@ -428,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn server_hello_view_separates_outbound_and_go_unmarshal_policies() {
+    fn server_hello_view_separates_outbound_and_go_unmarshal_framing() {
         let mut body = vec![3, 3];
         body.extend_from_slice(&[0x55; 32]);
         body.push(4);

@@ -3,7 +3,7 @@ use base64::engine::general_purpose::STANDARD;
 use concord_config::proxy::{NowhereCipher, NowhereOpts};
 use concord_config::share_link::{decode_subscription, encode_link};
 use concord_config::{
-    Capabilities, Map, ProxyKind, ProxyParse, parse_provider_content, parse_proxy,
+    Capabilities, Map, ProxyKind, ProxyParse, parse_provider_content_bounded, parse_proxy,
 };
 use serde_json::{Value, json};
 
@@ -65,7 +65,7 @@ fn nowhere_rejects_invalid_cipher_values_even_when_morph_is_disabled() {
             map.insert("morph".into(), json!(morph));
             map.insert("cipher".into(), cipher.clone());
             let error = parse_proxy(&map, &Capabilities::full()).unwrap_err();
-            assert!(error.message.contains("cipher"), "{cipher:?}: {error:?}");
+            assert!(error.message().contains("cipher"), "{cipher:?}: {error:?}");
             assert!(encode_link(&map).is_empty(), "{cipher:?}");
         }
     }
@@ -89,7 +89,12 @@ fn nowhere_cipher_survives_share_links_and_every_subscription_encoding() {
                 assert_eq!(opts(&decoded[0]), expected);
                 let yaml = json!({"proxies": [map]}).to_string();
                 for subscription in [link.clone(), STANDARD.encode(&link), yaml] {
-                    let imported = parse_provider_content(subscription.as_bytes(), None).unwrap();
+                    let imported = parse_provider_content_bounded(
+                        subscription.as_bytes(),
+                        None,
+                        concord_common::budget::DEFAULT_RESOURCE_LIMIT,
+                    )
+                    .unwrap();
                     assert_eq!(imported.len(), 1);
                     assert_eq!(opts(&imported[0]), expected, "{subscription}");
                 }
@@ -113,7 +118,16 @@ fn nowhere_share_links_preserve_invalid_cipher_values_for_rejection() {
         assert_eq!(imported.len(), 1);
         assert!(imported[0].contains_key("cipher"));
         let error = parse_proxy(&imported[0], &Capabilities::full()).unwrap_err();
-        assert_eq!(error.message, "nowhere: cipher must be chacha or aes");
+        assert_eq!(error.message(), "nowhere: cipher must be chacha or aes");
+    }
+}
+
+#[test]
+fn nowhere_share_links_reject_malformed_queries_instead_of_defaulting_security_options() {
+    for query in ["cipher=%", "pin=%", "cipher=aes;pin=valid"] {
+        let link =
+            format!("nowhere://0123456789abcdef0123456789abcdef@n.example:443?{query}#fixture");
+        assert!(decode_subscription(&link).is_err(), "{query}");
     }
 }
 

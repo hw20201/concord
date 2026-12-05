@@ -5,90 +5,89 @@ use std::time::{Duration, UNIX_EPOCH};
 use concord_common::{BoxStream, ClockOffset};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
 
+use tokio_util::sync::CancellationToken;
+
 use super::answer::answer;
 use super::auth::RealityAuth;
 use super::cert::RealityCert;
-use super::dest::{DestRead, DestReader, REALITY_SIZE};
-use super::fallback::{self, relay, upload_beside};
+use super::dest::{DestRead, DestReader, REALITY_SIZE, dest_gone};
+use super::fallback::{self, relay};
 use super::hello::ClientHello;
 use super::limit::FallbackLimit;
 use super::mirror::{MAX_USELESS, MirroredHello, mirror_client_hello};
-use crate::ciphers::tls13_keys;
-use crate::record::RecordStream;
-use crate::record_io::RecordIo;
+use crate::server::ServeOutcome;
 use crate::tls13::finish::{
     FINISHED_TIMEOUT, Finished, FinishedDue, Refusal, complete_finished, read_finished,
 };
-use crate::tls13::schedule::Suite;
 use crate::tls13::stream::Tls13Stream;
 
 type Half<T> = (ReadHalf<T>, WriteHalf<T>);
 
-/// What ends the wait for the client's hello: the hello, or `dest` speaking first.
-enum First {
-    Hello(Option<MirroredHello>),
-    Dest(io::Result<usize>),
-}
-
 /// A listener's REALITY settings, as `RealityConfig` holds them (`reality.go:97-116`).
 pub struct RealityServer {
-    pub(crate) auth: RealityAuth,
-    pub(crate) cert: RealityCert,
-    pub(crate) upload: FallbackLimit,
-    pub(crate) download: FallbackLimit,
+    pub(super) auth: RealityAuth,
+    pub(super) cert: RealityCert,
+    pub(super) upload: FallbackLimit,
+    pub(super) download: FallbackLimit,
     /// mihomo's `ntp.Now` (`listener/reality/reality.go:42`), which the client's time is
     /// checked against.
-    pub(crate) clock: Arc<ClockOffset>,
+    pub(super) clock: Arc<ClockOffset>,
 }
 
 /// Go's `RealityServer` (`reality.go:345-596`) on a client and the `dest` dialed for it.
-/// `Err` when the connection fell back or failed; both are then closed whole, as Go closes
+/// A relayed or failed connection is closed whole, as Go closes
 /// them on every way out but the handshake's end (`:577-586`).
-pub(crate) async fn serve(
+pub(super) async fn serve(
     client: BoxStream,
     dest: BoxStream,
     server: &RealityServer,
-) -> io::Result<Tls13Stream> {
-    let (mut client, mut dest) = (split(client), split(dest));
+) -> io::Result<ServeOutcome<Tls13Stream>> {
+    let (mut client_read, client_write) = split(client);
+    let (mut dest_read, mut dest_write) = split(dest);
     let mut buf = vec![0; REALITY_SIZE];
-    let mut mirror = Box::pin(mirror_client_hello(&mut client.0, &mut dest.1));
-    let first = tokio::select! {
+    let mirror = async move {
+        let hello = mirror_client_hello(&mut client_read, &mut dest_write).await?;
+        io::Result::Ok((client_read, dest_write, hello))
+    };
+    tokio::pin!(mirror);
+    let read = tokio::select! {
         biased;
-        hello = &mut mirror => First::Hello(hello?),
-        read = dest.0.read(&mut buf) => First::Dest(read),
-    };
-    let hello = match first {
-        First::Hello(hello) => hello,
-        First::Dest(Ok(read)) if read > 0 => {
-            let saved = buf.get(..read).unwrap_or_default().to_vec();
-            let answered = fallback::answer(&mut dest.0, &mut client.1, saved, &server.download);
-            tokio::pin!(answered);
-            let mut spoke = None;
-            let hello = tokio::select! {
-                hello = &mut mirror => hello,
-                done = &mut answered => {
-                    spoke = Some(done);
-                    (&mut mirror).await
-                }
+        hello = &mut mirror => {
+            let (client_read, dest_write, hello) = hello?;
+            let client = (client_read, client_write);
+            let dest = (dest_read, dest_write);
+            return match hello {
+                Some(mirrored) => authenticate(client, dest, mirrored, server).await,
+                None => fall_back(client, dest, Vec::new(), server).await,
             };
-            drop(mirror);
-            hello?;
-            let answered = async {
-                match spoke {
-                    Some(spoke) => spoke,
-                    None => answered.await,
-                }
-            };
-            upload_beside(&mut client.0, &mut dest.1, &server.upload, answered).await;
-            return Err(fell_back());
         }
-        First::Dest(_) => return Err(dest_gone()),
+        read = dest_read.read(&mut buf) => read,
     };
-    drop(mirror);
-    match hello {
-        Some(mirrored) => authenticate(client, dest, mirrored, server).await,
-        None => fall_back(client, dest, Vec::new(), server).await,
-    }
+    let saved = read
+        .ok()
+        .and_then(|read| buf.get(..read))
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(dest_gone)?;
+    let ended = CancellationToken::new();
+    let up = async {
+        let (mut client_read, mut dest_write, _) = mirror.await?;
+        fallback::forward(&mut client_read, &mut dest_write, &server.upload, &ended).await;
+        io::Result::Ok(())
+    };
+    let down = async {
+        let mut client_write = client_write;
+        fallback::answer_prefixed(
+            &mut dest_read,
+            &mut client_write,
+            saved,
+            &server.download,
+            &ended,
+        )
+        .await;
+        Ok(())
+    };
+    tokio::try_join!(up, down)?;
+    Ok(ServeOutcome::Relayed)
 }
 
 async fn authenticate(
@@ -96,15 +95,14 @@ async fn authenticate(
     mut dest: Half<BoxStream>,
     mirrored: MirroredHello,
     server: &RealityServer,
-) -> io::Result<Tls13Stream> {
-    let Ok(hello) = ClientHello::parse(&mirrored.message) else {
+) -> io::Result<ServeOutcome<Tls13Stream>> {
+    let Some(hello) = ClientHello::parse(&mirrored.message) else {
         return fall_back(client, dest, Vec::new(), server).await;
     };
     let Some(authenticated) = server.auth.authenticate(&hello, || unix(&server.clock)) else {
         return fall_back(client, dest, Vec::new(), server).await;
     };
     let mut reader = DestReader::default();
-    let mut saved = Vec::new();
     let mut buf = vec![0; REALITY_SIZE];
     loop {
         let read = match dest.0.read(&mut buf).await {
@@ -112,15 +110,14 @@ async fn authenticate(
             _ => return Err(dest_gone()),
         };
         let chunk = buf.get(..read).unwrap_or_default();
-        saved.extend_from_slice(chunk);
         match reader.push(chunk) {
             DestRead::More => {}
             DestRead::Ready => break,
             // `reality.go:562`: once dest's ServerHello is taken, a bad answer is not relayed.
-            DestRead::Refused if reader.server_hello().is_some() => {
+            DestRead::Refused(None) => {
                 return Err(io::Error::other("REALITY: dest's answer refused"));
             }
-            DestRead::Refused => return fall_back(client, dest, saved, server).await,
+            DestRead::Refused(Some(saved)) => return fall_back(client, dest, saved, server).await,
         }
     }
     let answer = answer(&hello, &reader, &authenticated.auth_key, &server.cert)?;
@@ -137,7 +134,9 @@ async fn authenticate(
     )
     .await?;
     drop(dest);
-    established(client, suite, group, finished)
+    finished
+        .into_stream(client, suite, group, None)
+        .map(ServeOutcome::Established)
 }
 
 async fn fall_back(
@@ -145,7 +144,7 @@ async fn fall_back(
     mut dest: Half<BoxStream>,
     saved: Vec<u8>,
     server: &RealityServer,
-) -> io::Result<Tls13Stream> {
+) -> io::Result<ServeOutcome<Tls13Stream>> {
     relay(
         (&mut client.0, &mut client.1),
         (&mut dest.0, &mut dest.1),
@@ -154,29 +153,7 @@ async fn fall_back(
         &server.download,
     )
     .await;
-    Err(fell_back())
-}
-
-fn established(
-    client: BoxStream,
-    suite: Suite,
-    group: u16,
-    finished: Finished,
-) -> io::Result<Tls13Stream> {
-    let Finished {
-        secrets,
-        leftover,
-        server_key,
-    } = finished;
-    let keys = tls13_keys(
-        suite,
-        secrets.server,
-        secrets.client,
-        server_key.next_sequence(),
-        0,
-    )?;
-    let records = RecordStream::new(RecordIo::new(client), keys, None, leftover, Vec::new());
-    Ok(Tls13Stream::new(records.serving(), group))
+    Ok(ServeOutcome::Relayed)
 }
 
 /// Go's `readClientFinished` (`reality.go:552`), bounded by [`FINISHED_TIMEOUT`], while `dest`
@@ -232,14 +209,6 @@ fn unix(clock: &ClockOffset) -> Duration {
     clock.now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
-fn fell_back() -> io::Error {
-    io::Error::other("REALITY: processed invalid connection")
-}
-
-fn dest_gone() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "REALITY: dest closed")
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -253,14 +222,14 @@ mod tests {
     use super::super::testing::{reality_cert, record, sealed_hello, server_hello};
     use super::*;
     use crate::fingerprints::GROUP_X25519;
-    use crate::tls13::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE};
+    use crate::tls13::schedule::{CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, Suite};
     use crate::tls13::share::X25519_KEY;
 
     const NAME: &str = "reality.test";
     const SHORT_ID: [u8; 8] = [0x5e, 0x77, 0, 0, 0, 0, 0, 0];
 
     struct Served {
-        serve: JoinHandle<io::Result<Tls13Stream>>,
+        serve: JoinHandle<io::Result<ServeOutcome<Tls13Stream>>>,
         client: DuplexStream,
         dest: DuplexStream,
         hello: Vec<u8>,
@@ -349,7 +318,9 @@ mod tests {
         got
     }
 
-    async fn ended(serve: JoinHandle<io::Result<Tls13Stream>>) -> io::Result<Tls13Stream> {
+    async fn ended(
+        serve: JoinHandle<io::Result<ServeOutcome<Tls13Stream>>>,
+    ) -> io::Result<ServeOutcome<Tls13Stream>> {
         let ended = tokio::time::timeout(Duration::from_secs(60), serve).await;
         ended.expect("serve went on").unwrap()
     }
@@ -405,7 +376,7 @@ mod tests {
         assert_eq!(read_len(&mut client, 6).await, b"answer");
         drop(dest);
         drop(client);
-        assert!(ended(serve).await.is_err());
+        assert!(matches!(ended(serve).await, Ok(ServeOutcome::Relayed)));
     }
 
     /// `reality.go:562-572`: before a ServerHello is taken, the client gets what dest sent.
@@ -501,7 +472,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_dest_that_closes_first_ends_the_handshake() {
         use crate::tls13::flight::ServerFlight;
-        use crate::tls13::schedule::Suite;
         let flight = ServerFlight::new(Suite::Aes128Gcm, &[5; 32], b"hello", b"server");
         let client_key = flight.client_key().unwrap();
         let cert = super::super::testing::reality_cert();
@@ -528,7 +498,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn what_dest_still_owed_is_read_before_dest_is_judged() {
         use crate::tls13::flight::ServerFlight;
-        use crate::tls13::schedule::Suite;
         let flight = ServerFlight::new(Suite::Aes128Gcm, &[5; 32], b"hello", b"server");
         let client_key = flight.client_key().unwrap();
         let cert = super::super::testing::reality_cert();
@@ -554,7 +523,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_reality_client_has_fifteen_seconds_for_its_finished() {
         use crate::tls13::flight::ServerFlight;
-        use crate::tls13::schedule::Suite;
 
         let flight = ServerFlight::new(Suite::Aes128Gcm, &[5; 32], b"hello", b"server");
         let client_key = flight.client_key().unwrap();
@@ -587,5 +555,119 @@ mod tests {
             .expect("expected TimedOut");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(start.elapsed(), FINISHED_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mirror_flush_error_aborts_serve_on_both_handoff_paths() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailFirstFlushStream {
+            inner: DuplexStream,
+            failed: bool,
+        }
+
+        impl AsyncRead for FailFirstFlushStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for FailFirstFlushStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if !self.failed {
+                    self.failed = true;
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        impl concord_common::Stream for FailFirstFlushStream {
+            concord_common::stream_policy!(
+                default: read_requirements, write_requirements, poll_read_buffer,
+                    poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp,
+                    into_split
+            );
+        }
+
+        for dest_speaks_first in [false, true] {
+            let mut key = [0; 32];
+            aws_lc_rs::rand::fill(&mut key).unwrap();
+            let public = agreement::PrivateKey::from_private_key(&X25519, &key)
+                .unwrap()
+                .compute_public_key()
+                .unwrap()
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let auth = RealityAuth::new(
+                &key,
+                HashSet::from([NAME.to_owned()]),
+                HashSet::from([SHORT_ID]),
+                Duration::ZERO,
+                Arc::default(),
+            )
+            .unwrap();
+            let server = RealityServer {
+                auth,
+                cert: reality_cert(),
+                upload: FallbackLimit::default(),
+                download: FallbackLimit::default(),
+                clock: Arc::new(ClockOffset::default()),
+            };
+            let (near_client, mut client) = duplex(1 << 16);
+            let (near_dest, mut dest) = duplex(1 << 16);
+            let wrapped_dest = FailFirstFlushStream {
+                inner: near_dest,
+                failed: false,
+            };
+            let handle = tokio::spawn(async move {
+                serve(Box::new(near_client), Box::new(wrapped_dest), &server).await
+            });
+            let hello = record(
+                CT_HANDSHAKE,
+                &sealed_hello(
+                    public,
+                    [7; 32],
+                    NAME,
+                    SHORT_ID,
+                    unix(&ClockOffset::default()).as_secs(),
+                ),
+            );
+            if dest_speaks_first {
+                dest.write_all(b"banner").await.unwrap();
+                assert_eq!(read_len(&mut client, 6).await, b"banner");
+            }
+            client.write_all(&hello).await.unwrap();
+            let err = ended(handle)
+                .await
+                .err()
+                .expect("serve must reject after mirror flush error");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "dest_speaks_first={dest_speaks_first}: expected dest_gone, got {err}"
+            );
+        }
     }
 }

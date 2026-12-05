@@ -6,16 +6,30 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/metacubex/http/httptest"
+	"github.com/metacubex/tailscale/client/local"
+	"github.com/metacubex/tailscale/ipn/ipnauth"
+	"github.com/metacubex/tailscale/ipn/localapi"
+	"github.com/metacubex/tailscale/ipn/store/mem"
+	"github.com/metacubex/tailscale/tsnet"
+	"net"
 	"net/netip"
+	"net/url"
+	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/metacubex/tailscale/net/dns"
 	"github.com/metacubex/tailscale/types/dnstype"
 	"github.com/metacubex/tailscale/types/key"
 	"github.com/metacubex/tailscale/types/views"
+	"github.com/metacubex/tailscale/util/dnsname"
 )
 
 func routes(prefixes ...string) *views.Slice[netip.Prefix] {
@@ -54,15 +68,19 @@ func tailnet() *ipnstate.Status {
 }
 
 func TestDigestListsPeersRoutesAndNamesInAStableOrder(t *testing.T) {
-	dns := &tailcfg.DNSConfig{
-		Domains: []string{"tail.example"},
-		Routes: map[string][]*dnstype.Resolver{
+	eff := &dns.Config{
+		AcceptDNS:     true,
+		SearchDomains: []dnsname.FQDN{"tail.example."},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
 			"tail.example.": nil,
-			"corp.example":  {{Addr: "10.1.0.53"}},
+			"corp.example.": {{Addr: "10.1.0.53"}},
 		},
-		ExtraRecords: []tailcfg.DNSRecord{{Name: "db.corp.example", Value: "10.1.0.9"}},
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"db.corp.example.":    {netip.MustParseAddr("10.1.0.9")},
+			"phone.tail.example.": {netip.MustParseAddr("100.64.0.2")},
+		},
 	}
-	got := buildDigest(tailnet(), dns, &ipn.Prefs{RouteAll: true, CorpDNS: true})
+	got := buildDigest(tailnet(), eff, &ipn.Prefs{RouteAll: true, CorpDNS: true})
 	if got.State != "Running" || got.Tailnet != "example.com" || got.MagicDNSSuffix != "tail.example" {
 		t.Fatalf("header: %+v", got)
 	}
@@ -93,36 +111,43 @@ func TestDigestListsPeersRoutesAndNamesInAStableOrder(t *testing.T) {
 	}
 }
 
-func TestDigestNamesOnlyTheSuffixesTheResolverHoldsNow(t *testing.T) {
-	dns := &tailcfg.DNSConfig{
-		Domains:      []string{"tail.example", "corp.example"},
-		Routes:       map[string][]*dnstype.Resolver{"corp.example": {{Addr: "10.1.0.53"}}},
-		ExtraRecords: []tailcfg.DNSRecord{{Name: "db.corp.example", Value: "10.1.0.9"}},
-	}
-	off := buildDigest(tailnet(), dns, &ipn.Prefs{CorpDNS: true})
+func TestDigestNamesOnlyTheSuffixesInEffectiveDNSConfig(t *testing.T) {
+	off := buildDigest(tailnet(), &dns.Config{
+		AcceptDNS:     true,
+		SearchDomains: []dnsname.FQDN{"tail.example.", "corp.example."},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"corp.example.": {{Addr: "10.1.0.53"}},
+		},
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"db.corp.example.": {netip.MustParseAddr("10.1.0.9")},
+		},
+	}, &ipn.Prefs{CorpDNS: true})
 	if len(off.DNS.Local) != 0 || len(off.DNS.Forward) != 1 || off.MagicDNSSuffix != "tail.example" {
 		t.Fatalf("with MagicDNS off its suffix is no local route: %+v", off.DNS)
 	}
-	own := namesOf(&off)
-	for name, held := range map[string]bool{
-		"phone.tail.example.": true, "DB.corp.example": true,
-		"other.tail.example": false, "www.corp.example": false, "example": false,
-	} {
-		if own.holds(name) != held {
-			t.Fatalf("%s held=%v, want %v", name, !held, held)
-		}
-	}
-	dns.Proxied = true
-	on := buildDigest(tailnet(), dns, &ipn.Prefs{CorpDNS: true})
-	if len(on.DNS.Local) != 1 || !namesOf(&on).holds("other.tail.example") {
+
+	on := buildDigest(tailnet(), &dns.Config{
+		AcceptDNS:     true,
+		SearchDomains: []dnsname.FQDN{"tail.example.", "corp.example."},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"tail.example.": nil,
+			"corp.example.": {{Addr: "10.1.0.53"}},
+		},
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"db.corp.example.": {netip.MustParseAddr("10.1.0.9")},
+		},
+	}, &ipn.Prefs{CorpDNS: true})
+	if len(on.DNS.Local) != 1 || on.DNS.Local[0] != "tail.example" {
 		t.Fatalf("with MagicDNS on: %+v", on.DNS)
 	}
-	declined := buildDigest(tailnet(), dns, &ipn.Prefs{})
+
+	declined := buildDigest(tailnet(), &dns.Config{
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"db.corp.example.": {netip.MustParseAddr("10.1.0.9")},
+		},
+	}, &ipn.Prefs{})
 	if len(declined.DNS.Local)+len(declined.DNS.Forward)+len(declined.DNS.Search) != 0 || len(declined.DNS.Extra) != 1 {
 		t.Fatalf("a node that does not take the tailnet's DNS: %+v", declined.DNS)
-	}
-	if (*ownNames)(nil).holds("phone.tail.example") {
-		t.Fatal("names held before any digest")
 	}
 }
 
@@ -176,12 +201,11 @@ func TestControlOnANodeWhoseStartFailedAnswersWithAnError(t *testing.T) {
 }
 
 func TestDigestKeepsTheLastOneWhenARunningTailnetsDNSCannotBeRead(t *testing.T) {
-	unread := errors.New("local API: timeout")
-	if read, err := checkedDigest(tailnet(), nil, unread, &ipn.Prefs{}); err == nil {
+	if read, err := checkedDigest(tailnet(), nil, &ipn.Prefs{}); err == nil {
 		t.Fatalf("a digest without the tailnet's DNS was sent: %+v", read)
 	}
 	starting := &ipnstate.Status{BackendState: "Starting"}
-	if _, err := checkedDigest(starting, nil, unread, &ipn.Prefs{}); err != nil {
+	if _, err := checkedDigest(starting, nil, &ipn.Prefs{}); err != nil {
 		t.Fatalf("a tailnet with no netmap yet has no DNS to read: %v", err)
 	}
 }
@@ -206,6 +230,139 @@ func ask(t *testing.T, h int64, id uint64, request string) (string, string) {
 	return reply, why
 }
 
+func TestControlSaysARequestThatRanOutOfTimeTimedOut(t *testing.T) {
+	testReset()
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{}), started: true}
+	close(n.startDone)
+	n.backend = &fakeBackend{edit: func(rctx context.Context, exit string) error {
+		if exit == "slow" {
+			<-rctx.Done()
+		}
+		return errors.New("backend failed")
+	}}
+	h := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[h] = n
+	nodesMu.Unlock()
+	defer func() {
+		cancel()
+		nodesMu.Lock()
+		delete(nodes, h)
+		nodesMu.Unlock()
+		n.gate.close()
+	}()
+
+	ask(t, h, 1, `{"op":"set_exit_node","exit_node":"slow","timeout_ms":10}`)
+	if !testLastReplyTimedOut() {
+		t.Fatal("an untyped error past the deadline was not marked as a timeout")
+	}
+	ask(t, h, 2, `{"op":"set_exit_node","exit_node":"fast","timeout_ms":60000}`)
+	if testLastReplyTimedOut() {
+		t.Fatal("an error within the deadline was marked as a timeout")
+	}
+}
+
+func TestTimedOutLooksAtEveryWrappedCause(t *testing.T) {
+	if !timedOut(fmt.Errorf("both ports: %w, %w", errors.New("refused"), context.DeadlineExceeded)) {
+		t.Fatal("a timeout that is only the second cause was missed")
+	}
+}
+
+func TestLogoutWhoseDialTimedOutSaysSo(t *testing.T) {
+	testReset()
+	harness, err := startExitFilterHarness("dropped.test", "kept.test", "100.64.0.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer harness.close()
+	// What ts2021 returns when both ports time out, as net/http and the register request wrap it.
+	cause := &url.Error{Op: "Post", URL: deadControl, Err: fmt.Errorf("all connection attempts failed: %w", context.DeadlineExceeded)}
+	harness.control.logoutErr = fmt.Errorf("register request: %w", cause)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{}), started: true}
+	close(n.startDone)
+	// The production backend over a server whose LocalBackend only the test can build.
+	n.server = &tsnet.Server{Dir: t.TempDir(), ControlURL: deadControl, Ephemeral: true, Store: new(mem.Store)}
+	field := reflect.ValueOf(n.server).Elem().FieldByName("lb")
+	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(harness.lb))
+	n.backend = serverBackend{n}
+	h := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[h] = n
+	nodesMu.Unlock()
+	defer func() {
+		cancel()
+		nodesMu.Lock()
+		delete(nodes, h)
+		nodesMu.Unlock()
+		n.gate.close()
+	}()
+
+	if _, why := ask(t, h, 1, `{"op":"logout"}`); !testLastReplyTimedOut() {
+		t.Fatalf("a logout whose dial timed out was not marked as a timeout: %q", why)
+	}
+	// The same backend and fault through the LocalAPI, which keeps only the text.
+	handler := localapi.NewHandler(localapi.HandlerConfig{
+		Actor:    ipnauth.Self,
+		Backend:  harness.lb,
+		Logf:     func(string, ...any) {},
+		EventBus: harness.bus,
+	})
+	handler.PermitRead, handler.PermitWrite = true, true
+	api := httptest.NewServer(handler)
+	defer api.Close()
+	client := &local.Client{OmitAuth: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", api.Listener.Addr().String())
+	}}
+	err = client.Logout(context.Background())
+	if err == nil || timedOut(err) || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("the LocalAPI answered %v", err)
+	}
+	if harness.control.logouts != 2 {
+		t.Fatalf("the control client was asked to log out %d times, want 2", harness.control.logouts)
+	}
+}
+
+// blockedLogout holds a logout until the node cancels it, then records that it returned.
+type blockedLogout struct {
+	localBackend
+	entered  chan struct{}
+	returned *atomic.Bool
+}
+
+func (b blockedLogout) logout(ctx context.Context) error {
+	close(b.entered)
+	<-ctx.Done()
+	time.Sleep(50 * time.Millisecond)
+	b.returned.Store(true)
+	return ctx.Err()
+}
+
+func TestStopCancelsAndWaitsForAControlRequestInFlight(t *testing.T) {
+	testReset()
+	ctx, cancel := context.WithCancel(context.Background())
+	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{}), started: true, tun: testTun()}
+	close(n.startDone)
+	var returned atomic.Bool
+	blocked := blockedLogout{&fakeBackend{}, make(chan struct{}), &returned}
+	n.backend = blocked
+	h := nextID.Add(1)
+	nodesMu.Lock()
+	nodes[h] = n
+	nodesMu.Unlock()
+	if testControl(h, 1, `{"op":"logout"}`) != 0 {
+		t.Fatal("logout was refused")
+	}
+	<-blocked.entered
+	before := testReplies()
+	testStop(h)
+	if !returned.Load() || testReplies() != before+1 {
+		t.Fatal("cts_stop returned with a control request still running or unanswered")
+	}
+}
+
 func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
 	testReset()
 	h := startNode(t, nodeJSON(t, "", true))
@@ -222,7 +379,7 @@ func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
 		return string(prefs.AutoExitNode)
 	}
 
-	if reply, why := ask(t, h, 41, `{"op":"set_exit_node","exit_node":"auto:any"}`); reply != "{}" || why != "" {
+	if reply, why := ask(t, h, 41, `{"op":"set_exit_node","exit_node":" auto:any "}`); reply != "{}" || why != "" {
 		t.Fatalf("set_exit_node: %q %q", reply, why)
 	}
 	if got := autoExit(); got != "any" {
@@ -230,6 +387,12 @@ func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
 	}
 	if reply, why := ask(t, h, 42, `{"op":"traffic"}`); reply != "[]" || why != "" {
 		t.Fatalf("traffic with no peers: %q %q", reply, why)
+	}
+	if reply, why := ask(t, h, 45, `{"op":"set_exit_node","exit_node":"nonexistent"}`); reply != "" || why == "" {
+		t.Fatalf("selecting an unknown exit node: %q %q", reply, why)
+	}
+	if got := autoExit(); got != "any" {
+		t.Fatalf("failed selection changed the running exit node preference to %q", got)
 	}
 	if reply, why := ask(t, h, 43, `{"op":"set_exit_node","exit_node":""}`); reply != "{}" || why != "" {
 		t.Fatalf("clearing the exit node: %q %q", reply, why)

@@ -149,10 +149,7 @@ impl CompileError {
     /// Set when the failure is an absent geo file, which the caller may download and retry.
     pub fn invalid_geo_file(&self) -> Option<GeoFile> {
         match self {
-            CompileError::Geo {
-                source: GeoError::Invalid { file, .. },
-                ..
-            } => Some(*file),
+            CompileError::Geo { source, .. } => source.invalid_file(),
             _ => None,
         }
     }
@@ -229,7 +226,14 @@ impl fmt::Display for CompileError {
     }
 }
 
-impl std::error::Error for CompileError {}
+impl std::error::Error for CompileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CompileError::Geo { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 pub struct RouteProgram {
     /// Index 0 is the main list, `n + 1` the n-th sub-rule list.
@@ -292,10 +296,6 @@ impl RouteProgram {
             self.stats_active.store(false, Ordering::Release);
             self.stats.swap(None).is_some_and(|old| old.has_disabled())
         }
-    }
-
-    pub fn stats_enabled(&self) -> bool {
-        self.stats_active.load(Ordering::Relaxed)
     }
 
     /// Toggles temporary disable state for top-level rules by index. Out-of-range indices

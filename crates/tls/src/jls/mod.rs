@@ -13,9 +13,28 @@ use aes_gcm::{AesGcm, aes::Aes256};
 use aws_lc_rs::digest::{Context, SHA256};
 
 use crate::error::invalid_data;
-use crate::fingerprints::{Ext, FingerprintSpec, KeyShareKind};
+use crate::fingerprints::{
+    Ext, FingerprintSpec, GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768, KeyShareKind,
+};
+use crate::tls13::share::{
+    GROUP_SECP256R1_MLKEM768, GROUP_SECP384R1, GROUP_SECP384R1_MLKEM1024, GROUP_SECP521R1,
+};
+
+use crate::tls13::wire::{TLS12, TLS13};
 
 pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `jls-tls` `defaults.go:16-21`: the groups a jls-tls endpoint offers and accepts, in
+/// preference order.
+const DEFAULT_GROUPS: [u16; 7] = [
+    GROUP_X25519_MLKEM768,
+    GROUP_SECP256R1_MLKEM768,
+    GROUP_SECP384R1_MLKEM1024,
+    GROUP_X25519,
+    GROUP_P256,
+    GROUP_SECP384R1,
+    GROUP_SECP521R1,
+];
 
 pub(crate) static NATIVE: FingerprintSpec = FingerprintSpec {
     name: "native",
@@ -43,22 +62,19 @@ pub(crate) static NATIVE: FingerprintSpec = FingerprintSpec {
         Ext::SupportedVersions,
         Ext::KeyShare,
     ],
-    groups: &[0x11ec, 0x11eb, 0x11ed, 0x001d, 0x0017, 0x0018, 0x0019],
+    groups: &DEFAULT_GROUPS,
     key_shares: &[KeyShareKind::X25519MlKem768, KeyShareKind::X25519],
     signature_algorithms: &[
         0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503, 0x0603,
     ],
     delegated_credentials: &[],
-    versions: &[0x0304, 0x0303],
+    versions: &[TLS13, TLS12],
     alpn: &["h2", "http/1.1"],
     alps_protocols: &[],
     cert_compression: &[],
     record_size_limit: 0,
     ech_grease: None,
 };
-
-/// Proof token returned exclusively by [`JlsAuth::seal`] after sealing the ClientHello random.
-pub(crate) struct JlsSealProof(());
 
 #[derive(Clone, Debug)]
 pub struct JlsAuth {
@@ -116,7 +132,7 @@ impl JlsAuth {
     }
 
     /// Verifies that a 32-byte JLS hello `random` decrypts to a 16-byte seed under `auth_data`.
-    pub fn verify_random(&self, random: &[u8], auth_data: &[u8]) -> bool {
+    fn verify_random(&self, random: &[u8], auth_data: &[u8]) -> bool {
         if random.len() != 32 {
             return false;
         }
@@ -126,14 +142,8 @@ impl JlsAuth {
             .is_ok_and(|seed| seed.len() == 16)
     }
 
-    /// Returns whether `random` ends with a TLS 1.3 downgrade or HelloRetryRequest sentinel tail.
-    pub fn is_forbidden_random(random: &[u8]) -> bool {
-        forbidden(random)
-    }
-
-    pub(crate) fn seal(&self, hello: &mut [u8]) -> std::io::Result<JlsSealProof> {
-        self.seal_kind(hello, 1)?;
-        Ok(JlsSealProof(()))
+    pub(crate) fn seal(&self, hello: &mut [u8]) -> std::io::Result<()> {
+        self.seal_kind(hello, 1)
     }
 
     pub(crate) fn seal_server_hello(&self, hello: &mut [u8]) -> std::io::Result<()> {
@@ -150,9 +160,10 @@ impl JlsAuth {
         Ok(())
     }
 
-    pub(crate) fn verify(&self, hello: &[u8]) -> std::io::Result<bool> {
+    /// Authenticates a whole TLS 1.3 ServerHello wire message.
+    pub fn verify(&self, hello: &[u8]) -> std::io::Result<bool> {
         let auth = Self::auth_data(hello, 2)?;
-        self.verify_auth(hello, &auth)
+        Ok(self.verify_auth(hello, &auth))
     }
 
     /// Authenticates a TLS 1.3 ClientHello wire message, zeroing both its 32-byte random
@@ -168,11 +179,11 @@ impl JlsAuth {
                 .ok_or_else(|| invalid_data("jls: malformed psk binders"))?
                 .fill(0);
         }
-        self.verify_auth(hello, &auth)
+        Ok(self.verify_auth(hello, &auth))
     }
 
-    fn verify_auth(&self, hello: &[u8], auth: &[u8]) -> std::io::Result<bool> {
-        Ok(self.verify_random(hello.get(6..38).unwrap_or_default(), auth))
+    fn verify_auth(&self, hello: &[u8], auth: &[u8]) -> bool {
+        self.verify_random(hello.get(6..38).unwrap_or_default(), auth)
     }
 }
 
@@ -190,12 +201,47 @@ fn forbidden(random: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn jls_authentication_binds_the_complete_wire_hello() {
-        let auth = JlsAuth {
+    fn user() -> JlsAuth {
+        JlsAuth {
             username: "name".into(),
             password: "secret".into(),
+        }
+    }
+
+    #[test]
+    fn a_sealed_random_is_accepted_only_for_its_hello() {
+        let mut hello = vec![1u8, 0, 0, 40, 3, 3];
+        hello.extend_from_slice(&[0; 32]);
+        hello.extend_from_slice(&[7; 4]);
+        let random = user().seal_random(&hello).unwrap();
+        assert!(user().verify_random(&random, &hello));
+        let mut other = hello.clone();
+        other[40] ^= 1;
+        assert!(!user().verify_random(&random, &other));
+        let stranger = JlsAuth {
+            password: "other".into(),
+            ..user()
         };
+        assert!(!stranger.verify_random(&random, &hello));
+    }
+
+    #[test]
+    fn the_tails_tls_reserves_are_never_produced() {
+        assert!(forbidden(&[
+            0, 0, 0, 0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01
+        ]));
+        assert!(forbidden(&[
+            1, 2, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
+        ]));
+        assert!(!forbidden(&[0; 32]));
+        for _ in 0..50 {
+            assert!(!forbidden(&user().seal_random(b"hello").unwrap()));
+        }
+    }
+
+    #[test]
+    fn jls_authentication_binds_the_complete_wire_hello() {
+        let auth = user();
         let mut hello = vec![1, 0, 0, 38, 3, 3];
         hello.extend_from_slice(&[0; 32]);
         hello.extend_from_slice(&[1, 2, 3, 4]);

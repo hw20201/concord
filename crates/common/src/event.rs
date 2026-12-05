@@ -234,17 +234,14 @@ pub enum CoreEvent {
     Resource(ResourceUpdate),
     RouteChanged(RouteView),
     DialerLoop(Arc<str>),
-    /// The node of that name can carry nothing until its user logs in at `url`.
-    NodeLogin {
-        name: Arc<str>,
-        url: String,
-    },
     State(StateChange),
     ScriptNotification(ScriptNotification),
 }
 
 /// Check `enabled` before building an event: Android runs without a listener for
-/// as long as the Flutter engine is gone.
+/// as long as the Flutter engine is gone. A UDP association's close may wait for events still
+/// queued behind a call into the sink; see [`UdpAssoc`](crate::UdpAssoc) for what a call must not
+/// wait on.
 pub trait EventSink: Send + Sync {
     fn enabled(&self) -> bool;
     fn publish(&self, event: CoreEvent);

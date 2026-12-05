@@ -1,10 +1,10 @@
 //! Quinn `crypto::ServerConfig` and `crypto::Session` backed by `concord_tls::server::JlsQuicServer`.
 //! Delegates QUIC v1 Initial keys/Retry tags to `QuicServerConfig` and implements RFC 9001
-//! Handshake/1-RTT `PacketKey` + `HeaderKey` with `aws-lc-rs`, requiring zero patches to
-//! `vendor/quinn-proto`.
+//! Handshake/1-RTT `PacketKey` + `HeaderKey` with `aws-lc-rs`.
 
 use std::any::Any;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use aws_lc_rs::aead;
@@ -22,7 +22,8 @@ use quinn_proto::{ConnectionId, Side, TransportError, TransportErrorCode};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use super::super::ServerError;
-use super::forwarder::{AuthHandle, JlsForwarder, LOCAL_CID_LEN};
+use super::forwarder::{AuthHandle, JlsForwarder, LOCAL_CID_LEN, MAX_DCID_LEN};
+use super::state::CaptureClaim;
 
 const QUIC_V1: u32 = 0x0000_0001;
 const ALERT_DECRYPT_ERROR: u8 = 51;
@@ -79,13 +80,33 @@ impl JlsQuicShared {
         })
     }
 
-    pub(super) fn bind(&self, fwd: Arc<JlsForwarder>) -> JlsQuicServerConfig {
+    fn config(&self, fwd: Arc<JlsForwarder>, binding: SessionBinding) -> JlsQuicServerConfig {
         JlsQuicServerConfig {
             initial: self.initial.clone(),
             jls: self.jls.clone(),
             fwd,
+            binding,
         }
     }
+
+    pub(super) fn endpoint_config(&self, fwd: Arc<JlsForwarder>) -> JlsQuicServerConfig {
+        self.config(fwd, SessionBinding::Template)
+    }
+
+    pub(super) fn incoming_config(
+        &self,
+        fwd: Arc<JlsForwarder>,
+        peer: SocketAddr,
+        client_scid: ConnectionId,
+    ) -> JlsQuicServerConfig {
+        self.config(fwd, SessionBinding::Incoming(peer, client_scid))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SessionBinding {
+    Template,
+    Incoming(SocketAddr, ConnectionId),
 }
 
 /// Per-socket QUIC crypto config authenticating clients with JLS TLS 1.3.
@@ -93,6 +114,7 @@ pub(super) struct JlsQuicServerConfig {
     initial: Arc<QuicServerConfig>,
     jls: Arc<JlsQuicServer>,
     fwd: Arc<JlsForwarder>,
+    binding: SessionBinding,
 }
 
 impl ServerConfig for JlsQuicServerConfig {
@@ -119,6 +141,18 @@ impl ServerConfig for JlsQuicServerConfig {
         let mut server_tp = Vec::new();
         params.write(&mut server_tp);
         let (orig_dcid, initial_scid) = extract_server_cids(&server_tp);
+        let route = match (self.binding, orig_dcid, initial_scid) {
+            (SessionBinding::Incoming(peer, scid), Some(dcid), Some(initial_scid)) => {
+                match self.fwd.claim_capture(peer, dcid, scid) {
+                    Some(claim) => RouteState::Claimed {
+                        claim,
+                        initial_scid,
+                    },
+                    None => RouteState::Closed,
+                }
+            }
+            _ => RouteState::Closed,
+        };
         let ticket_extra = quic_session_ticket_extra_len(&server_tp);
         Box::new(JlsQuicSession {
             version,
@@ -128,9 +162,7 @@ impl ServerConfig for JlsQuicServerConfig {
                 .start_handshake(server_tp)
                 .with_ticket_extra(ticket_extra),
             fwd: self.fwd.clone(),
-            orig_dcid,
-            initial_scid,
-            auth: None,
+            route,
             peer_params: None,
             handshake_data: None,
             pending_initial: Vec::new(),
@@ -139,9 +171,21 @@ impl ServerConfig for JlsQuicServerConfig {
             pending_hs_keys: None,
             pending_app_keys: None,
             next_app_secrets: None,
-            decided: false,
         })
     }
+}
+
+/// Mutually exclusive per-session routing state; every transition happens once through
+/// [`JlsQuicSession`]'s helper methods so `Drop` and error arms never duplicate or infer routing.
+enum RouteState {
+    Claimed {
+        claim: CaptureClaim,
+        initial_scid: [u8; LOCAL_CID_LEN],
+    },
+    Authenticated {
+        _lease: AuthHandle,
+    },
+    Closed,
 }
 
 struct JlsQuicSession {
@@ -149,9 +193,7 @@ struct JlsQuicSession {
     initial: Arc<QuicServerConfig>,
     handshake: JlsQuicHandshake,
     fwd: Arc<JlsForwarder>,
-    orig_dcid: Vec<u8>,
-    initial_scid: Option<[u8; LOCAL_CID_LEN]>,
-    auth: Option<AuthHandle>,
+    route: RouteState,
     peer_params: Option<TransportParameters>,
     handshake_data: Option<JlsQuicHandshakeData>,
     pending_initial: Vec<u8>,
@@ -160,46 +202,71 @@ struct JlsQuicSession {
     pending_hs_keys: Option<Keys>,
     pending_app_keys: Option<Keys>,
     next_app_secrets: Option<(JlsQuicSuite, Vec<u8>, Vec<u8>)>,
-    decided: bool,
 }
 
 impl JlsQuicSession {
-    fn fail_unauthenticated(&mut self) -> TransportError {
-        if !self.decided {
-            self.decided = true;
-            self.fwd.fallback(&self.orig_dcid);
+    fn take_claim(&mut self) -> Option<CaptureClaim> {
+        match self.route {
+            RouteState::Claimed { claim, .. } => {
+                self.route = RouteState::Closed;
+                Some(claim)
+            }
+            RouteState::Authenticated { .. } | RouteState::Closed => None,
         }
+    }
+
+    fn fall_back(&mut self) {
+        if let Some(claim) = self.take_claim() {
+            self.fwd.fallback_claimed(claim);
+        }
+    }
+
+    fn fail_unauthenticated(&mut self) -> TransportError {
+        self.fall_back();
         crypto_error(ALERT_INTERNAL_ERROR, "JLS client unauthenticated")
     }
 
-    fn install_flight(&mut self, flight: JlsQuicFlight) -> Result<bool, TransportError> {
-        let Some(initial_scid) = self.initial_scid else {
-            return Err(self.fail_unauthenticated());
-        };
-        let peer_params = TransportParameters::read(
-            Side::Server,
-            &mut io::Cursor::new(&flight.peer_transport_params),
-        )
-        .map_err(|_| self.fail_unauthenticated())?;
-        let Some(hs_keys) = build_keys(
-            flight.suite,
-            &flight.server_handshake_secret,
-            &flight.client_handshake_secret,
-        ) else {
-            return Err(self.fail_unauthenticated());
-        };
-        let Some(app_keys) = build_keys(
-            flight.suite,
-            &flight.server_app_secret,
-            &flight.client_app_secret,
-        ) else {
+    fn fail_rejected(&mut self, alert: u8, reason: &'static str) -> TransportError {
+        if let Some(claim) = self.take_claim() {
+            self.fwd.permit_rejected_close(claim);
+        }
+        crypto_error(alert, reason)
+    }
+
+    fn install_flight(
+        &mut self,
+        claim: CaptureClaim,
+        initial_scid: [u8; LOCAL_CID_LEN],
+        flight: JlsQuicFlight,
+    ) -> Result<bool, TransportError> {
+        let Some((peer_params, hs_keys, app_keys)) = (|| {
+            let peer_params = TransportParameters::read(
+                Side::Server,
+                &mut io::Cursor::new(&flight.peer_transport_params),
+            )
+            .ok()?;
+            let hs_keys = build_keys(
+                flight.suite,
+                &flight.server_handshake_secret,
+                &flight.client_handshake_secret,
+            )?;
+            let app_keys = build_keys(
+                flight.suite,
+                &flight.server_app_secret,
+                &flight.client_app_secret,
+            )?;
+            Some((peer_params, hs_keys, app_keys))
+        })() else {
             return Err(self.fail_unauthenticated());
         };
         let next_client = flight.suite.next_secret(&flight.client_app_secret);
         let next_server = flight.suite.next_secret(&flight.server_app_secret);
 
-        self.decided = true;
-        self.auth = Some(self.fwd.authenticate(&self.orig_dcid, initial_scid));
+        let Some(lease) = self.fwd.authenticate_claimed(claim, initial_scid) else {
+            self.route = RouteState::Closed;
+            return Err(crypto_error(ALERT_INTERNAL_ERROR, "JLS capture expired"));
+        };
+        self.route = RouteState::Authenticated { _lease: lease };
 
         self.peer_params = Some(peer_params);
         self.handshake_data = Some(JlsQuicHandshakeData { user: flight.user });
@@ -214,10 +281,7 @@ impl JlsQuicSession {
 
 impl Drop for JlsQuicSession {
     fn drop(&mut self) {
-        if !self.decided {
-            self.decided = true;
-            self.fwd.fallback(&self.orig_dcid);
-        }
+        self.fall_back();
     }
 }
 
@@ -251,22 +315,32 @@ impl Session for JlsQuicSession {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        if matches!(self.route, RouteState::Closed) {
+            return Err(self.fail_unauthenticated());
+        }
         match self.handshake.read_handshake(buf) {
-            Ok(Some(flight)) => self.install_flight(flight),
-            Ok(None) => {
-                if !self.handshake.is_handshaking()
-                    && let Some(ticket) = self.handshake.take_post_handshake_ticket()
-                {
+            Ok(Some(flight))
+                if let RouteState::Claimed {
+                    claim,
+                    initial_scid,
+                } = self.route =>
+            {
+                self.install_flight(claim, initial_scid, flight)
+            }
+            Ok(_) => {
+                if let Some(ticket) = self.handshake.take_post_handshake_ticket() {
                     self.pending_1rtt = ticket;
                 }
                 Ok(false)
             }
             Err(JlsQuicError::Unauthenticated) => Err(self.fail_unauthenticated()),
+            Err(JlsQuicError::Rejected { alert, reason }) => Err(self.fail_rejected(alert, reason)),
             Err(JlsQuicError::Protocol(msg)) => {
-                if !self.decided {
-                    return Err(self.fail_unauthenticated());
+                if matches!(self.route, RouteState::Authenticated { .. }) {
+                    Err(crypto_error(ALERT_DECRYPT_ERROR, &msg))
+                } else {
+                    Err(self.fail_unauthenticated())
                 }
-                Err(crypto_error(ALERT_DECRYPT_ERROR, &msg))
             }
         }
     }
@@ -483,8 +557,8 @@ fn build_keys(suite: JlsQuicSuite, local_secret: &[u8], remote_secret: &[u8]) ->
 
 /// Extracts `original_destination_connection_id` (0x00) and `initial_source_connection_id`
 /// (0x0f) from serialized QUIC transport parameters.
-fn extract_server_cids(mut tp: &[u8]) -> (Vec<u8>, Option<[u8; LOCAL_CID_LEN]>) {
-    let mut orig_dcid = Vec::new();
+fn extract_server_cids(mut tp: &[u8]) -> (Option<ConnectionId>, Option<[u8; LOCAL_CID_LEN]>) {
+    let mut orig_dcid = None;
     let mut initial_scid = None;
     while let Some(id) = read_quic_varint(&mut tp) {
         let Some(len) = read_quic_varint(&mut tp).and_then(|v| usize::try_from(v).ok()) else {
@@ -493,8 +567,8 @@ fn extract_server_cids(mut tp: &[u8]) -> (Vec<u8>, Option<[u8; LOCAL_CID_LEN]>) 
         let Some((val, rest)) = tp.split_at_checked(len) else {
             break;
         };
-        if id == TP_ORIG_DCID {
-            orig_dcid = val.to_vec();
+        if id == TP_ORIG_DCID && val.len() <= MAX_DCID_LEN {
+            orig_dcid = Some(ConnectionId::new(val));
         } else if id == TP_INITIAL_SCID {
             initial_scid = val.try_into().ok();
         }
@@ -568,5 +642,56 @@ fn crypto_error(alert: u8, reason: &str) -> TransportError {
         code: TransportErrorCode::crypto(alert),
         frame: None,
         reason: reason.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::agreement::{EphemeralPrivateKey, X25519};
+    use aws_lc_rs::rand::SystemRandom;
+    use concord_tls::JlsAuth;
+
+    use super::super::tests::{
+        alloc, build_jls_quic_ch, client_tp, make_jls_quic_shared, make_test_forwarder,
+        seal_client_hello, server_tp,
+    };
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_session_read_handshake_short_circuits_before_tls_and_replay() {
+        let auth = JlsAuth {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let (_jls, shared) = make_jls_quic_shared(&auth);
+        let (fwd, stop) = make_test_forwarder();
+        // Warm up the mutex (lazy-allocated on Darwin) before counting allocations.
+        let _ = fwd.claim_capture(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            ConnectionId::new(&[]),
+            ConnectionId::new(&[]),
+        );
+        let client_sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let pub_bytes = client_sk.compute_public_key().unwrap();
+        let tp = client_tp(&[1, 2, 3, 4]);
+        let mut ch = build_jls_quic_ch(pub_bytes.as_ref(), &[0x0304], Some(b"h3"), &tp, false);
+        seal_client_hello(&auth, &mut ch);
+
+        let peer = std::net::SocketAddr::from(([10, 140, 0, 1], 44_300));
+        let mut sess =
+            Arc::new(shared.incoming_config(fwd, peer, ConnectionId::new(&[1, 2, 3, 4])))
+                .start_session(
+                    QUIC_V1,
+                    &server_tp(&[0xdd; 8], Some(&[0xaa; LOCAL_CID_LEN])),
+                );
+        let (res, allocs) = alloc::measure(|| sess.read_handshake(&ch));
+        let err = res.expect_err("closed session");
+        assert_eq!(err.code, TransportErrorCode::crypto(80));
+        // Only `crypto_error`'s static reason string allocates; TLS, replay filter, TP, and HKDF never run.
+        assert_eq!(
+            allocs, 1,
+            "closed session must fail before TLS/replay/TP/HKDF work (got {allocs} allocs)"
+        );
+        stop.cancel();
     }
 }

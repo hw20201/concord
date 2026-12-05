@@ -53,7 +53,10 @@ fn names_a_template(text: &str) -> bool {
 async fn applied(engine: &Arc<Engine>, base: Option<(String, String)>) -> Vec<String> {
     engine
         .setup(SetupRequest {
-            base,
+            source: match base {
+                Some((path, overlay)) => concord_engine::ProfileSource::Merged { path, overlay },
+                None => concord_engine::ProfileSource::Working,
+            },
             selected: Default::default(),
             options: Default::default(),
         })
@@ -81,7 +84,7 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
     std::fs::write(&profile, PROFILE).unwrap();
     let path = profile.display().to_string();
 
-    let checked = ops::check_config(CallerScope::Standalone, path.clone(), false)
+    let checked = ops::check_config(CallerScope::Standalone, path.clone(), Default::default())
         .await
         .unwrap();
     assert!(checked.is_empty(), "-t warns: {checked:?}");

@@ -82,7 +82,15 @@ fn node(carrier: &str, port: u16) -> Arc<dyn Outbound> {
     let ProxyKind::Nowhere(opts) = &def.kind else {
         panic!("fixture is not Nowhere")
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap()
+    super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
+    .unwrap()
 }
 
 fn factory_error(err: io::Error) {

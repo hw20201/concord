@@ -269,7 +269,7 @@ fn client_link(
     let tls = concord_tls::quic_client_config(&options, TrustStore::new(b"", Vec::new()), &["h3"])
         .unwrap();
     QuicLink {
-        tasks: Default::default(),
+        tasks: crate::testing::test_tasks(),
         egress: Egress::new("sq", &Default::default()),
         server: Address::new("127.0.0.1", port),
         server_name: Some("localhost".to_string()),
@@ -280,7 +280,6 @@ fn client_link(
         },
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: None,
     }
 }
 
@@ -300,7 +299,6 @@ fn outbound_with_controller(
         link: client_link(port, initial),
         settings,
         current: crate::session_slot::SessionSlot::default(),
-        connecting: tokio::sync::Mutex::new(()),
     }
 }
 
@@ -586,7 +584,15 @@ fn built(extra: Value) -> Result<(), crate::ctx::BuildError> {
     let ProxyKind::ShadowQuic(opts) = &def.kind else {
         unreachable!()
     };
-    super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).map(drop)
+    super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
+    .map(drop)
 }
 
 #[test]
@@ -612,7 +618,15 @@ async fn a_server_that_cannot_prove_itself_is_refused() {
     let ProxyKind::ShadowQuic(opts) = &def.kind else {
         unreachable!()
     };
-    let node = super::build(&def, opts, &BuildCtx::new(TrustStore::new(b"", Vec::new()))).unwrap();
+    let node = super::build(
+        &def,
+        opts,
+        &BuildCtx::new(
+            TrustStore::new(b"", Vec::new()),
+            crate::testing::test_tasks(),
+        ),
+    )
+    .unwrap();
     let env = test_env();
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let err = tokio::time::timeout(
@@ -733,13 +747,7 @@ async fn brutal_negotiation_installs_shadowquic_pacer_and_auto_falls_back_to_bbr
     );
     let conn = node.offer(&cx).await.unwrap();
     wait_task_finished(&conn.tasks[1]).await;
-    let metrics = conn
-        .shared
-        .quic
-        .congestion()
-        .unwrap()
-        .metrics()
-        .expect("shadowquic brutal pacer was not installed");
+    let metrics = conn.shared.quic.conn.congestion_state().metrics();
     assert_eq!(metrics.pacing_rate, Some(500_000 * 8));
     assert_eq!(metrics.min_pacing_delay, Some(Duration::from_millis(1)));
     assert!(metrics.send_quantum.is_some());
@@ -776,13 +784,7 @@ async fn brutal_negotiation_installs_shadowquic_pacer_and_auto_falls_back_to_bbr
     );
     let auto_conn = auto_node.offer(&cx).await.unwrap();
     wait_task_finished(&auto_conn.tasks[1]).await;
-    let fallback = auto_conn
-        .shared
-        .quic
-        .congestion()
-        .unwrap()
-        .metrics()
-        .expect("shadowquic auto reply did not rebuild BBR controller");
+    let fallback = auto_conn.shared.quic.conn.congestion_state().metrics();
     assert_eq!(*lock(&auto_seen.brutal_rx), Some(2_000_000));
     assert!(fallback.send_quantum.is_none());
     assert!(fallback.pacing_rate.is_some());
@@ -858,13 +860,7 @@ async fn dual_stack_happy_eyeballs_applies_brutal_to_winning_connection() {
         cwnd < 20_000,
         "winning IPv4 shadowquic connection kept initial cwnd ({cwnd}) instead of Brutal"
     );
-    let metrics = conn
-        .shared
-        .quic
-        .congestion()
-        .unwrap()
-        .metrics()
-        .expect("winning shadowquic connection built its controller");
+    let metrics = conn.shared.quic.conn.congestion_state().metrics();
     assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
     assert!(metrics.send_quantum.is_some());
 
@@ -958,10 +954,10 @@ async fn delayed_negotiate_on_replaced_connection_does_not_overwrite_newer_conne
         second_cwnd >= 40_960,
         "first connection's delayed negotiate overwrote second connection's BBR (cwnd={second_cwnd})"
     );
-    let first_metrics = first.shared.quic.congestion().unwrap().metrics().unwrap();
+    let first_metrics = first.shared.quic.conn.congestion_state().metrics();
     assert_eq!(first_metrics.pacing_rate, Some(10_000 * 8));
     assert!(first_metrics.send_quantum.is_some());
-    let second_metrics = second.shared.quic.congestion().unwrap().metrics().unwrap();
+    let second_metrics = second.shared.quic.conn.congestion_state().metrics();
     assert!(second_metrics.send_quantum.is_none());
     assert!(second_metrics.pacing_rate.is_some());
 

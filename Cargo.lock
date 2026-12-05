@@ -958,6 +958,7 @@ dependencies = [
 name = "concord-api"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "concord-common",
  "concord-engine",
@@ -980,6 +981,7 @@ name = "concord-common"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "compact_str",
  "concord-test-support",
  "hyper",
@@ -1009,6 +1011,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "uuid",
 ]
 
 [[package]]
@@ -1109,6 +1112,7 @@ dependencies = [
  "concord-dns",
  "concord-group",
  "concord-inbound",
+ "concord-mesh",
  "concord-mitm",
  "concord-net",
  "concord-platform",
@@ -1184,6 +1188,7 @@ dependencies = [
  "md-5",
  "psl",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1233,10 +1238,24 @@ name = "concord-mesh"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
  "concord-common",
+ "concord-config",
+ "concord-net",
+ "concord-netstack",
+ "concord-platform",
+ "concord-proxy",
+ "concord-tsnet",
+ "gotatun",
+ "hickory-proto",
+ "rand 0.10.3",
  "serde",
  "serde_json",
+ "time",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1372,7 +1391,6 @@ dependencies = [
  "concord-test-support",
  "concord-tls",
  "concord-transport",
- "concord-tsnet",
  "crc32fast",
  "flate2",
  "futures-util",
@@ -1431,6 +1449,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rand 0.10.3",
+ "rand_pcg",
  "rcgen",
  "rustls",
  "sha2 0.11.1",
@@ -1444,10 +1463,14 @@ version = "0.1.0"
 dependencies = [
  "concord-api",
  "concord-common",
+ "concord-engine",
+ "concord-platform",
  "concord-proto",
+ "concord-test-support",
  "futures-util",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1474,6 +1497,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1541,6 +1565,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "scopeguard",
  "sha1",
  "sha2 0.11.1",
  "tokio",
@@ -1572,6 +1597,7 @@ dependencies = [
  "concord-common",
  "concord-netstack",
  "concord-platform",
+ "concord-test-support",
  "concord-tun",
  "core-foundation",
  "futures-util",
@@ -1595,16 +1621,20 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "aws-lc-rs",
+ "bytes",
  "concord-common",
+ "concord-config",
  "concord-dns",
  "concord-group",
  "concord-net",
  "concord-platform",
  "concord-rules",
  "concord-test-support",
+ "concord-tls",
  "dashmap",
  "hex",
  "rand 0.10.3",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

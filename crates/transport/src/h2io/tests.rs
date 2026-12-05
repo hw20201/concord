@@ -1,14 +1,18 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Poll, Wake, Waker};
 
+use std::time::Duration;
+
 use concord_common::stream_buffer::ReadBufferOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::time::Instant;
 
 use super::*;
 use crate::RESET_DRAIN;
 
 mod cancellation;
 mod direct_write;
+mod opening;
 
 struct PanicWake;
 
@@ -20,6 +24,14 @@ impl Wake for PanicWake {
 
 pub(crate) fn panic_waker() -> Waker {
     Waker::from(Arc::new(PanicWake))
+}
+
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 #[tokio::test]
@@ -246,7 +258,7 @@ async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
 }
 
 #[tokio::test]
-async fn the_drop_hook_runs_once_after_both_halves_are_gone() {
+async fn a_held_value_drops_once_after_both_halves_are_gone() {
     let (client, server) = tokio::io::duplex(1 << 16);
     tokio::spawn(async move {
         let mut conn = h2::server::handshake(server).await.unwrap();
@@ -259,9 +271,9 @@ async fn the_drop_hook_runs_once_after_both_halves_are_gone() {
     let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
     let runs = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&runs);
-    let body = H2Body::new(send, Incoming::Response(response)).on_drop(move || {
+    let body = H2Body::new(send, Incoming::Response(response)).holding(OnDrop(move || {
         counter.fetch_add(1, Ordering::SeqCst);
-    });
+    }));
     let (read, write) = Box::new(body).into_split();
     drop(read);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
@@ -566,7 +578,11 @@ async fn a_silent_peer_is_dropped_though_streams_keep_opening() {
         .await
         .unwrap();
     let activity = Activity::new();
-    spawn_checked_connection(&concord_common::Tasks::default(), conn, activity.clone());
+    spawn_checked_connection(
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+        conn,
+        activity.clone(),
+    );
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         activity.before_stream();
@@ -588,7 +604,11 @@ async fn a_peer_that_answers_pings_stays_up() {
         .await
         .unwrap();
     let activity = Activity::new();
-    spawn_checked_connection(&concord_common::Tasks::default(), conn, activity.clone());
+    spawn_checked_connection(
+        &concord_common::Tasks::current(Default::default(), Default::default()),
+        conn,
+        activity.clone(),
+    );
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_secs(5)).await;
         activity.before_stream();
@@ -613,7 +633,7 @@ async fn a_peer_that_only_sends_window_updates_is_not_pinged_to_death() {
             }
         }
     });
-    let tasks = concord_common::Tasks::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let (_sender, activity) = checked_handshake(&client_builder(), Box::new(near), &tasks)
         .await
         .unwrap();

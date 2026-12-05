@@ -119,7 +119,13 @@ pub async fn open(
     spec: &ListenSpec,
     handler: Arc<dyn FlowHandler>,
 ) -> Vec<ListenError> {
-    open_with_tasks(listeners, spec, handler, Tasks::default()).await
+    open_with_tasks(
+        listeners,
+        spec,
+        handler,
+        Tasks::current(Default::default(), Default::default()),
+    )
+    .await
 }
 
 pub async fn start(spec: ListenSpec, fake: Arc<Fake>) -> Running {
@@ -131,6 +137,11 @@ pub async fn start(spec: ListenSpec, fake: Arc<Fake>) -> Running {
         fake,
         spec,
     }
+}
+
+pub async fn stop_listeners(listeners: &Listeners) {
+    let owner = Tasks::current(Default::default(), Default::default());
+    listeners.stop_all(&owner).await;
 }
 
 pub async fn reconcile(running: &Running, spec: &ListenSpec) -> Vec<ListenError> {

@@ -1,6 +1,13 @@
+mod bounded;
 pub mod framed;
+mod ops;
 mod string_map;
+mod subdir;
+#[cfg(unix)]
+use self::ops::is_unsupported_dir_sync;
+use self::ops::sync_parent_dir;
 pub use string_map::StringMapFile;
+mod plain;
 #[cfg(unix)]
 mod reclaim;
 #[cfg(unix)]
@@ -125,7 +132,7 @@ impl HomeReadDir {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum Backend {
     Plain,
     #[cfg(unix)]
@@ -185,35 +192,16 @@ pub struct HomeDir {
     counter: AtomicU64,
 }
 
-#[cfg(unix)]
-pub(super) fn is_unsupported_dir_sync(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-    ) || err.raw_os_error() == Some(libc::EINVAL)
-        || err.raw_os_error() == Some(libc::ENOTSUP)
-        || err.raw_os_error() == Some(libc::EOPNOTSUPP)
-}
-
-#[cfg(unix)]
-fn sync_parent_dir(parent: &Path) -> io::Result<()> {
-    match File::open(parent)?.sync_all() {
-        Err(err) if is_unsupported_dir_sync(&err) => Ok(()),
-        other => other,
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_parent_dir(_parent: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 /// Why an atomic write failed, by whether it replaced the file.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplaceError {
     #[error("the file was not replaced")]
     Kept(#[source] io::Error),
     /// A power loss may undo the replacement.
+    ///
+    /// Returned only when a platform performs parent-directory sync and fails with a real I/O
+    /// error; Unix filesystems that do not support directory `fsync` and platforms without a
+    /// directory sync stage (such as Windows) treat unsupported sync as `Ok(())`.
     #[error("the file was replaced, but its directory was not synced")]
     Unsynced(#[source] io::Error),
 }
@@ -354,6 +342,12 @@ impl HomeDir {
         &self.root
     }
 
+    /// Returns whether `self` and `other` enforce the same filesystem access policy (privilege
+    /// backend and canonicalized alias) for a home directory.
+    pub fn same_access(&self, other: &HomeDir) -> bool {
+        self.backend == other.backend && self.alias == other.alias
+    }
+
     /// Returns whether the current process itself is running with elevated desktop privileges
     /// (Unix setuid-root / Linux Helper `euid=0` with non-root real uid, or Windows elevated /
     /// `SYSTEM` / active Administrators token).
@@ -369,7 +363,10 @@ impl HomeDir {
         self.root.join(relative)
     }
 
-    fn strip_home_prefix<'a>(&self, normalized: &'a Path) -> io::Result<(PathBuf, &'a Path)> {
+    pub(super) fn strip_home_prefix<'a>(
+        &self,
+        normalized: &'a Path,
+    ) -> io::Result<(PathBuf, &'a Path)> {
         let lexical_root =
             normalize(&self.root).ok_or_else(|| invalid("invalid home directory"))?;
         let real_root = std::fs::canonicalize(&self.root).ok();
@@ -417,22 +414,6 @@ impl HomeDir {
             }
         }
         Ok(base.join(relative))
-    }
-
-    pub fn confine_profile_file(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
-        let confined = self.confine(path)?;
-        let (_, relative) = self.strip_home_prefix(&confined)?;
-        if let Some(first) = relative.components().next() {
-            let text = first.as_os_str().to_string_lossy();
-            let lower = text.to_ascii_lowercase();
-            if lower == "mitm"
-                || lower.starts_with("database.sqlite")
-                || lower == "shared_preferences.json"
-            {
-                return Err(invalid("profile cannot access protected host state"));
-            }
-        }
-        Ok(confined)
     }
 
     /// Removes a directory tree without following symlinks or junctions, using handle-relative
@@ -544,7 +525,7 @@ impl HomeDir {
 
     pub fn open_read(&self, path: impl AsRef<Path>) -> io::Result<File> {
         match self.resolve(path)? {
-            Resolved::Plain(confined) => File::open(confined),
+            Resolved::Plain(confined) => plain::open_read(&confined),
             #[cfg(unix)]
             Resolved::Unix { base, names, .. } => secure::open_read(&base, &names),
             #[cfg(windows)]
@@ -599,10 +580,6 @@ impl HomeDir {
         }
     }
 
-    pub fn write_atomic(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-        self.write_atomic_with(path, |file| file.write_all(bytes))
-    }
-
     /// [`write_atomic`](Self::write_atomic) for a file only its owner may read, where the
     /// platform has file modes.
     pub fn write_private(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
@@ -625,17 +602,7 @@ impl HomeDir {
         })
     }
 
-    /// Streams into a temporary file beside the target, then renames it over the
-    /// target, so a reader sees the old file or the whole new one.
-    pub fn write_atomic_with(
-        &self,
-        path: impl AsRef<Path>,
-        fill: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<()> {
-        Ok(self.replace_with(path.as_ref(), fill)?)
-    }
-
-    fn replace_with(
+    pub(super) fn replace_with(
         &self,
         path: &Path,
         fill: impl FnOnce(&mut File) -> io::Result<()>,
@@ -649,25 +616,7 @@ impl HomeDir {
             .into_owned();
         let temp = self.temp_name(&name);
         match self.resolve_confined(confined).map_err(kept)? {
-            Resolved::Plain(confined) => {
-                let parent = confined
-                    .parent()
-                    .ok_or_else(|| kept(invalid("path has no parent")))?;
-                std::fs::create_dir_all(parent).map_err(kept)?;
-                let temp_path = parent.join(&temp);
-                let renamed = (|| {
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&temp_path)?;
-                    fill(&mut file)?;
-                    file.sync_all()?;
-                    drop(file);
-                    std::fs::rename(&temp_path, &confined)
-                })();
-                let discard = || drop(std::fs::remove_file(&temp_path));
-                settle(renamed, discard, || sync_parent_dir(parent))
-            }
+            Resolved::Plain(confined) => plain::write_file(&confined, &temp, fill),
             #[cfg(unix)]
             Resolved::Unix { base, names, owner } => {
                 secure::write_file(&base, &names, &temp, *owner, fill)
@@ -948,5 +897,56 @@ mod tests {
 
         let mut wrong_owner = HomeDir::with_owner(&link, uid + 1, gid);
         assert!(wrong_owner.validate_root().is_err());
+    }
+
+    #[test]
+    fn plain_write_file_keeps_foreign_temp_when_create_new_fails_and_cleans_owned_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.yaml");
+        std::fs::write(&target, b"old-target").unwrap();
+
+        let foreign = dir.path().join("collision.tmp");
+        std::fs::write(&foreign, b"foreign-temp").unwrap();
+        let err = plain::write_file(&target, std::ffi::OsStr::new("collision.tmp"), |file| {
+            file.write_all(b"new-target")
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&err, ReplaceError::Kept(io_err) if io_err.kind() == io::ErrorKind::AlreadyExists),
+            "expected Kept(AlreadyExists), got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"foreign-temp",
+            "pre-existing temp entry not created by this call must not be removed"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-target");
+
+        let owned = dir.path().join("owned.tmp");
+        let err = plain::write_file(&target, std::ffi::OsStr::new("owned.tmp"), |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("write failed"))
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReplaceError::Kept(_)));
+        assert!(
+            !owned.exists(),
+            "exclusively created temp file must be removed when fill fails"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_rejects_fifo_without_blocking() {
+        let (dir, home) = home();
+        let fifo = dir.path().join("pipe.yaml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let err = home.read_bounded("pipe.yaml", 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
     }
 }

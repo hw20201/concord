@@ -31,7 +31,6 @@ mod rules;
 use rules::{RuleContext, checked_rules};
 
 const RESERVED_PROVIDER: &str = "default";
-const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DEFAULT_GROUP_INTERVAL: u32 = 300;
 
 #[derive(Clone, Debug, Default)]
@@ -146,12 +145,50 @@ struct Names {
     known: HashSet<String>,
     groups: HashSet<String>,
     quarantined: HashSet<String>,
+    reserved: HashSet<String>,
 }
 
 impl Names {
+    fn initial(mesh: &MeshConfig) -> Names {
+        let mut known: HashSet<String> = builtin::names()
+            .filter(|name| *name != "GLOBAL")
+            .map(str::to_string)
+            .collect();
+        let mut reserved = HashSet::new();
+        if mesh.tailscale.is_some() {
+            known.insert(concord_common::mesh::TAILSCALE.to_string());
+            reserved.insert(concord_common::mesh::TAILSCALE.to_string());
+        }
+        Names {
+            known,
+            groups: HashSet::new(),
+            quarantined: HashSet::new(),
+            reserved,
+        }
+    }
+
     fn resolves(&self, name: &str) -> bool {
         self.known.contains(name) || self.quarantined.contains(name)
     }
+
+    fn proxy_duplicate(&self, name: &str) -> bool {
+        (self.known.contains(name) && !is_builtin(name))
+            || self.reserved.contains(name)
+            || self.quarantined.contains(name)
+    }
+}
+
+fn validate_mesh_dialer(mesh: &MeshConfig, names: &Names) -> Result<()> {
+    if let Some(ts) = &mesh.tailscale
+        && !ts.dialer_proxy.is_empty()
+        && !names.resolves(&ts.dialer_proxy)
+    {
+        return Err(ConfigError::new(format!(
+            "mesh.tailscale dialer-proxy [{}] not found",
+            ts.dialer_proxy
+        )));
+    }
+    Ok(())
 }
 
 fn parse_provider_proxies(
@@ -275,6 +312,22 @@ fn validate_dialers(proxies: &[ProxyDef], names: &Names) -> Result<()> {
     Ok(())
 }
 
+/// Why `group`'s `use` list is refused, checked in its order as mihomo does.
+fn used_provider_issue(
+    group: &GroupDef,
+    provider_defs: &[ProxyProviderDef],
+    groups: &HashSet<String>,
+) -> Option<String> {
+    group.use_providers.iter().find_map(|provider| {
+        let defined = provider_defs.iter().any(|p| &p.name == provider);
+        if provider == RESERVED_PROVIDER || (!defined && groups.contains(provider)) {
+            Some(format!("proxy group {provider} can't contains in `use`"))
+        } else {
+            (!defined).then(|| format!("{}: '{provider}' not found", group.name))
+        }
+    })
+}
+
 fn resolve_groups(
     raw: &RawConfig,
     names: &mut Names,
@@ -345,7 +398,7 @@ fn resolve_groups(
         if group.include_all_proxies {
             dropped = group
                 .take_all_proxies(&sorted_proxies, &names.quarantined)
-                .map_err(|err| fail(err.message))?;
+                .map_err(|err| fail(err.to_string()))?;
             if group.proxies.is_empty() && group.use_providers.is_empty() {
                 group.proxies = vec![fallback.clone()];
             }
@@ -353,16 +406,8 @@ fn resolve_groups(
         if group.proxies.is_empty() && group.use_providers.is_empty() {
             return Err(fail(format!("{}: `use` or `proxies` missing", group.name)));
         }
-        for provider in &group.use_providers {
-            let defined = provider_defs.iter().any(|p| &p.name == provider);
-            if provider == RESERVED_PROVIDER || (!defined && names.groups.contains(provider)) {
-                return Err(fail(format!(
-                    "proxy group {provider} can't contains in `use`"
-                )));
-            }
-            if !defined {
-                return Err(fail(format!("{}: '{provider}' not found", group.name)));
-            }
+        if let Some(issue) = used_provider_issue(group, provider_defs, &names.groups) {
+            return Err(fail(issue));
         }
         let had_proxies = !group.proxies.is_empty();
         let mut kept = Vec::with_capacity(group.proxies.len());
@@ -378,6 +423,9 @@ fn resolve_groups(
             }
         }
         group.proxies = kept;
+        if had_proxies && provider_defs.iter().any(|p| p.name == group.name) {
+            return Err(fail(format!("{}: duplicate provider name", group.name)));
+        }
         if !dropped.is_empty() {
             report.warn(
                 "group_members_dropped",
@@ -403,15 +451,6 @@ fn resolve_groups(
                 ),
             );
             group.default_selected.clear();
-        }
-        if group.url.is_empty() {
-            group.url = group
-                .use_providers
-                .iter()
-                .filter_map(|name| provider_defs.iter().find(|p| &p.name == name))
-                .map(|p| p.health_check.url.clone())
-                .find(|url| !url.is_empty())
-                .unwrap_or_else(|| DEFAULT_TEST_URL.to_string());
         }
         if group.kind != GroupKind::Select && had_proxies && group.interval == 0 {
             group.interval = DEFAULT_GROUP_INTERVAL;
@@ -470,14 +509,8 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         }
     }
 
-    let mut names = Names {
-        known: builtin::names()
-            .filter(|name| *name != "GLOBAL")
-            .map(str::to_string)
-            .collect(),
-        groups: HashSet::new(),
-        quarantined: HashSet::new(),
-    };
+    let mesh = MeshConfig::read(&raw.mesh)?;
+    let mut names = Names::initial(&mesh);
     let mut proxies: Vec<ProxyDef> = Vec::with_capacity(raw.proxies.len());
     let mut quarantined: Vec<Quarantined> = Vec::new();
     for (index, map) in std::mem::take(&mut raw.proxies).into_iter().enumerate() {
@@ -488,7 +521,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
             ProxyParse::Ok(def) => def.name.clone(),
             ProxyParse::Quarantined { name, .. } => name.clone(),
         };
-        if names.known.contains(&name) && !is_builtin(&name) || names.quarantined.contains(&name) {
+        if names.proxy_duplicate(&name) {
             return Err(
                 ConfigError::new(format!("proxy {name} is the duplicate name")).with_line(line),
             );
@@ -561,9 +594,14 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         &mut referenced_quarantined,
     )?;
     validate_dialers(&proxies, &names)?;
+    validate_mesh_dialer(&mesh, &names)?;
     if !names.groups.contains("GLOBAL") {
-        let global = GroupDef::global(&proxies, &groups, DEFAULT_TEST_URL);
-        groups.push(global);
+        let extra: &[&str] = if mesh.tailscale.is_some() {
+            &[concord_common::mesh::TAILSCALE]
+        } else {
+            &[]
+        };
+        groups.push(GroupDef::global(&proxies, &groups, extra));
     }
 
     let provider_names: HashSet<&str> = rule_providers.iter().map(|p| p.name.as_str()).collect();
@@ -592,7 +630,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         hosts: hosts_with_scripts(hosts, &mitm, &mut modules.list, &mut report),
         geo,
         ntp,
-        mesh: MeshConfig::read(&raw.mesh)?,
+        mesh,
         proxies,
         quarantined_names: names.quarantined,
         quarantined,
@@ -654,7 +692,7 @@ rules:
     }
 
     fn error(text: &str) -> String {
-        load_text(text).unwrap_err().message
+        load_text(text).unwrap_err().to_string()
     }
 
     #[test]
@@ -668,7 +706,7 @@ rules:
             profile.groups[1].proxies,
             ["DIRECT", "REJECT", "a", "b", "g"]
         );
-        assert_eq!(profile.groups[0].url, DEFAULT_TEST_URL);
+        assert_eq!(profile.groups[0].url, None);
         assert!(!profile.report.has_warnings());
     }
 
@@ -811,7 +849,7 @@ rules:
 
             let named = dns(&format!("'{scheme}://192.0.2.1', 'udp://ns.example'")).unwrap_err();
             let expected = "dns.default-nameserver[1]: default nameserver should be pure IP";
-            assert!(named.message.contains(expected), "{}", named.message);
+            assert!(named.message().contains(expected), "{named}");
         }
     }
 
@@ -883,6 +921,28 @@ rules:
         assert!(error(dialer).contains("circular dialer-proxy"));
         let missing = "proxies:\n  - {name: a, type: direct, dialer-proxy: zz}\n";
         assert!(error(missing).contains("dialer-proxy [zz] not found"));
+    }
+
+    #[test]
+    fn profile_load_reports_a_missing_sub_rule_before_a_later_cycle_edge() {
+        let yaml =
+            "sub-rules:\n  a: ['SUB-RULE,(DOMAIN,x.com),missing', 'SUB-RULE,(DOMAIN,x.com),a']\n";
+        assert_eq!(
+            error(yaml),
+            "sub-rules[a][0] [SUB-RULE,(DOMAIN,x.com),missing] error: sub-rule [missing] not found"
+        );
+    }
+
+    #[test]
+    fn profile_load_checks_a_sub_rule_chain_with_shared_successors() {
+        let mut yaml = String::from("sub-rules:\n");
+        for index in 0..12 {
+            let next = index + 1;
+            let rule = format!("\"SUB-RULE,(DOMAIN,example.com),sub-{next}\"");
+            yaml.push_str(&format!("  sub-{index}: [{rule}, {rule}]\n"));
+        }
+        yaml.push_str("  sub-12: ['MATCH,DIRECT']\nrules: ['MATCH,DIRECT']\n");
+        assert!(load_text(&yaml).is_ok());
     }
 
     #[test]
@@ -1164,7 +1224,7 @@ proxy-groups:
             (format!("{profile:?}"), report.warnings)
         };
         let empty = loaded("");
-        for key in ["quic-go-disable-gso", "quic-go-disable-ecn", "fingerprints"] {
+        for key in crate::keys::EXPERIMENTAL_UNREAD {
             for value in ["true", "false", "bogus", "[a]", "{a: 1}", "null"] {
                 let text = format!("experimental:\n  {key}: {value}\n");
                 assert_eq!(loaded(&text), empty, "{key}: {value}");
@@ -1305,6 +1365,67 @@ proxy-groups:
         assert_eq!(
             profile.dns.upstream_proxy_names().collect::<Vec<_>>(),
             ["proxy-x"]
+        );
+    }
+
+    #[test]
+    fn mesh_tailscale_reserves_tailscale_builtin_and_excludes_it_from_include_all() {
+        let profile = load_text(
+            "mesh:\n  tailscale: {enable: true}\n\
+             proxies:\n  - {name: hop, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: TAILSCALE}\n\
+             proxy-groups:\n  - {name: all, type: select, include-all-proxies: true}\n\
+             \x20 - {name: pick, type: select, proxies: [TAILSCALE, DIRECT]}\n\
+             rules:\n  - DOMAIN,exit.test,TAILSCALE\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let all = profile.groups.iter().find(|g| g.name == "all").unwrap();
+        assert_eq!(all.proxies, ["hop"]);
+        let pick = profile.groups.iter().find(|g| g.name == "pick").unwrap();
+        assert_eq!(pick.proxies, ["TAILSCALE", "DIRECT"]);
+        let global = profile.groups.iter().find(|g| g.name == "GLOBAL").unwrap();
+        assert!(global.proxies.iter().any(|p| p == "TAILSCALE"));
+
+        assert!(
+            error(
+                "mesh:\n  tailscale: {enable: true}\n\
+                 proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1080}\n",
+            )
+            .contains("duplicate name")
+        );
+        assert!(
+            error(
+                "mesh:\n  tailscale: {enable: true}\n\
+                 proxy-groups:\n  - {name: TAILSCALE, type: select, proxies: [DIRECT]}\n",
+            )
+            .contains("duplicate name")
+        );
+        assert!(
+            error("mesh:\n  tailscale:\n    enable: true\n    dialer-proxy: missing\n")
+                .contains("not found")
+        );
+
+        let without_mesh = load_text(
+            "mesh:\n  tailscale: {}\n\
+             proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 1080}\n",
+        )
+        .unwrap();
+        assert_eq!(without_mesh.proxies[0].name, "TAILSCALE");
+    }
+
+    #[test]
+    fn proxy_type_tailscale_is_quarantined_and_points_to_mesh_tailscale() {
+        let profile = load_text(
+            "proxies:\n  - {name: old-ts, type: tailscale, hostname: laptop}\n\
+             rules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        assert!(profile.proxies.is_empty());
+        assert_eq!(profile.quarantined.len(), 1);
+        assert_eq!(profile.quarantined[0].name, "old-ts");
+        assert!(
+            profile.quarantined[0].reason.contains("mesh.tailscale"),
+            "{}",
+            profile.quarantined[0].reason
         );
     }
 }

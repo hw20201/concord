@@ -1,3 +1,4 @@
+use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -5,7 +6,7 @@ use std::task::{Context, Poll};
 
 use crate::addr::Address;
 use crate::meta::{FlowMeta, UdpFlow};
-use crate::packet::UdpPayload;
+use crate::packet::{SendFuture, UdpPayload};
 use crate::stream::BoxStream;
 
 pub trait FlowHandler: Send + Sync + 'static {
@@ -26,6 +27,30 @@ pub trait FlowHandler: Send + Sync + 'static {
     fn udp_round(&self, round: &mut dyn FnMut()) {
         round();
     }
+
+    /// Opens an explicit UDP association handle whose flows and sessions are torn down
+    /// immediately on [`UdpAssoc::close`]. Handlers that do not track associations return `None`.
+    fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
+        None
+    }
+}
+
+/// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
+/// ASSOCIATE). Closing it synchronously revokes admission for new work and signals active
+/// flows and outbound sessions to stop.
+///
+/// Callbacks the tunnel makes while it sends, receives, closes or reports events (`UdpReply`,
+/// `PacketSession`, `EventSink`) must not block on another thread's `close` of any association:
+/// a close waits for the first announcements and failed dials queued for its association and for
+/// the `closed` events it queues itself, and those are handed over in order, after the callback
+/// that is running returns. A `closed` queued by a session that ended on its own has no owner and
+/// is not waited for. A callback holding admission for its own association revokes it without
+/// waiting. Callbacks and drops of the last association handle must not form a cycle of
+/// synchronous closes across associations. `UdpReply::adopt` must not close its own association
+/// synchronously.
+pub trait UdpAssoc: Send + Sync + 'static {
+    fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
+    fn close(&self);
 }
 
 /// Puts the echo reply for one request on the device.
@@ -40,12 +65,23 @@ pub trait UdpReply: Send + Sync + 'static {
         from: &Address,
     ) -> Poll<io::Result<()>>;
 
+    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
+        Box::pin(poll_fn(move |cx| self.poll_write_back(cx, payload, from)))
+    }
+
     /// The session behind this reply has ended, so what it holds for the client can go.
     fn session_ended(&self) {}
+
+    /// Mints a dedicated writer owned exclusively by one newly created UDP NAT session.
+    fn open_session(&self) -> Option<Arc<dyn UdpReply>> {
+        None
+    }
 
     /// Hands the receiving side of the session behind this reply to whoever writes its
     /// replies, which then polls `source` instead of the session running a receive task.
     /// `Err` gives `source` back for the session to receive itself.
+    ///
+    /// Implementations must not synchronously close the owning [`UdpAssoc`] during `adopt`.
     fn adopt(&self, source: Arc<dyn ReplySource>) -> Result<(), Arc<dyn ReplySource>> {
         Err(source)
     }

@@ -201,7 +201,11 @@ fn built(port: u16, extra: Value) -> Result<Naive, BuildError> {
     let concord_config::proxy::ProxyKind::Naive(opts) = &def.kind else {
         unreachable!()
     };
-    naive(&def, opts, &BuildCtx::new(TrustStore::new(b"", vec![])))
+    naive(
+        &def,
+        opts,
+        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
+    )
 }
 
 pub(super) async fn echo(node: &dyn Outbound, payload: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -266,7 +270,7 @@ async fn a_goaway_sends_new_tunnels_to_a_new_connection_and_keeps_the_old_one() 
     assert_eq!(&byte, b"a");
     let slot = lock(&node.slots).first().cloned().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while slot.session.get(Conn::usable).0.is_some() {
+        while slot.get(Conn::usable).0.is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
@@ -612,7 +616,12 @@ async fn reset_sessions_closes_underlying_connection_while_old_tunnel_is_held() 
     .await
     .expect("reset_sessions must close the underlying TCP/TLS connection even while a tunnel handle lives");
 
-    assert!(old.write_all(b"after reset").await.is_err());
+    let result = async {
+        old.write_all(b"after reset").await?;
+        old.flush().await
+    }
+    .await;
+    assert!(result.is_err());
     drop(old);
 }
 
@@ -650,7 +659,10 @@ async fn naive_h2_opens_whole_read_tls() {
     let concord_config::ProxyKind::Naive(opts) = &def.kind else {
         panic!("expected naive kind");
     };
-    let ctx = BuildCtx::new(TrustStore::new(b"", Vec::new()));
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        crate::testing::test_tasks(),
+    );
     let outbound = naive(&def, opts, &ctx).unwrap();
     let Dialer::H2 { link, .. } = &outbound.dialer else {
         panic!("expected h2 dialer");

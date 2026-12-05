@@ -73,7 +73,6 @@ struct ShadowQuic {
     link: QuicLink,
     settings: Settings,
     current: SessionSlot<SqConn>,
-    connecting: tokio::sync::Mutex<()>,
 }
 
 pub(crate) async fn read_uni(stream: &mut quinn::RecvStream, shared: &Shared) -> io::Result<()> {
@@ -154,9 +153,9 @@ impl ShadowQuic {
     async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Arc<SqConn>> {
         self.current
             .offer(
-                &self.connecting,
+                cx,
                 SqConn::alive,
-                || self.establish(cx),
+                async |cx| self.establish(cx).await,
                 |conn| conn.shared.close(),
             )
             .await
@@ -324,7 +323,6 @@ pub(crate) fn build(
         },
         obfs: ObfsSpec::None,
         hop: None,
-        datagram_frame: Some(datagram_frame(opts)),
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(ShadowQuic {
@@ -338,6 +336,5 @@ pub(crate) fn build(
             profile: BbrProfile::parse(&opts.bbr_profile),
         },
         current: SessionSlot::default(),
-        connecting: tokio::sync::Mutex::new(()),
     }))
 }

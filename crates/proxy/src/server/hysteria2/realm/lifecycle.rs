@@ -55,15 +55,8 @@ impl RealmRuntime {
         Ok(out)
     }
 
-    pub(super) async fn discover_addresses(
-        &self,
-        use_cache: bool,
-        stop: &CancellationToken,
-    ) -> io::Result<Vec<SocketAddr>> {
-        let mut state = tokio::select! {
-            () = stop.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-            guard = self.stun.lock() => guard,
-        };
+    pub(super) async fn discover_addresses(&self, use_cache: bool) -> io::Result<Vec<SocketAddr>> {
+        let mut state = self.stun.lock().await;
         if use_cache
             && !state.addresses.is_empty()
             && state
@@ -75,10 +68,7 @@ impl RealmRuntime {
         let servers = match &state.servers {
             Some(s) => s.clone(),
             None => {
-                let resolved = tokio::select! {
-                    () = stop.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-                    res = self.resolve_stun_servers() => res?,
-                };
+                let resolved = self.resolve_stun_servers().await?;
                 state.servers = Some(resolved.clone());
                 resolved
             }
@@ -89,7 +79,7 @@ impl RealmRuntime {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         for wait in stun::ATTEMPTS {
-            if pending.is_empty() || stop.is_cancelled() {
+            if pending.is_empty() {
                 break;
             }
             for probe in probes.iter().filter(|p| pending.contains(&p.id)) {
@@ -97,12 +87,8 @@ impl RealmRuntime {
             }
             let deadline = tokio::time::Instant::now() + wait;
             while !pending.is_empty() {
-                let pkt = tokio::select! {
-                    () = stop.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-                    res = timeout_at(deadline, state.rx.recv()) => match res {
-                        Ok(Some(pkt)) => pkt,
-                        _ => break,
-                    }
+                let Ok(Some(pkt)) = timeout_at(deadline, state.rx.recv()).await else {
+                    break;
                 };
                 let Some(id) = stun::transaction_id(&pkt) else {
                     continue;
@@ -117,9 +103,6 @@ impl RealmRuntime {
                 }
             }
         }
-        if stop.is_cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
         if found.is_empty() {
             if !state.addresses.is_empty() {
                 return Ok(state.addresses.clone());
@@ -131,48 +114,32 @@ impl RealmRuntime {
         Ok(found)
     }
 
-    pub(super) async fn register_once(
-        &self,
-        stop: &CancellationToken,
-    ) -> Result<u64, super::control::ControlError> {
-        let addrs = self.discover_addresses(false, stop).await?;
+    pub(super) async fn register_once(&self) -> Result<u64, super::control::ControlError> {
+        let addrs = self.discover_addresses(false).await?;
         let (sid, ttl) = self.control.register(&addrs).await?;
-        {
-            let mut s = lock(&self.session);
-            s.session_id = sid.clone();
-            s.ttl_secs = ttl;
-            s.last_published = addrs;
-        }
-        let _ = self.session_tx.send(sid);
+        *lock(&self.last_published) = addrs;
+        self.session_tx.send_replace(sid);
         Ok(ttl)
     }
 
-    pub(super) async fn heartbeat_once(
-        &self,
-        stop: &CancellationToken,
-    ) -> Result<u64, super::control::ControlError> {
-        let (sid, prev) = {
-            let s = lock(&self.session);
-            (s.session_id.clone(), s.last_published.clone())
-        };
+    pub(super) async fn heartbeat_once(&self) -> Result<u64, super::control::ControlError> {
+        let sid = self.session_tx.borrow().clone();
         if sid.is_empty() {
-            return self.register_once(stop).await;
+            return self.register_once().await;
         }
-        let updated = match self.discover_addresses(false, stop).await {
-            Ok(fresh) if fresh != prev => Some(fresh),
+        let updated = match self.discover_addresses(false).await {
+            Ok(fresh) if fresh != *lock(&self.last_published) => Some(fresh),
             _ => None,
         };
         let ttl = self.control.heartbeat(&sid, updated.as_deref()).await?;
-        let mut s = lock(&self.session);
-        s.ttl_secs = ttl;
         if let Some(addrs) = updated {
-            s.last_published = addrs;
+            *lock(&self.last_published) = addrs;
         }
         Ok(ttl)
     }
 
     async fn deregister(&self) {
-        let sid = lock(&self.session).session_id.clone();
+        let sid = self.session_tx.borrow().clone();
         self.control.deregister(&sid).await;
     }
 
@@ -184,7 +151,7 @@ impl RealmRuntime {
                     self.deregister().await;
                     return;
                 }
-                res = self.register_once(&stop) => res,
+                res = self.register_once() => res,
             } {
                 Ok(ttl) => {
                     backoff = SSE_BACKOFF_MIN;
@@ -221,13 +188,12 @@ impl RealmRuntime {
             }
             match tokio::select! {
                 () = stop.cancelled() => return false,
-                res = self.heartbeat_once(stop) => res,
+                res = self.heartbeat_once() => res,
             } {
                 Ok(ttl) => wait = Duration::from_secs((ttl / 2).max(1)),
                 Err(err) if err.is_session_lost() => {
                     warn!("hysteria2 realm session lost ({err}), re-registering");
-                    lock(&self.session).session_id.clear();
-                    let _ = self.session_tx.send(String::new());
+                    self.session_tx.send_replace(String::new());
                     return true;
                 }
                 Err(err) => {

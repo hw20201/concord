@@ -68,7 +68,6 @@ struct Hysteria {
     down: u64,
     fast_open: bool,
     current: SessionSlot<Hy1Conn>,
-    connecting: tokio::sync::Mutex<()>,
 }
 
 impl Hysteria {
@@ -117,9 +116,9 @@ impl Hysteria {
     async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Arc<Hy1Conn>> {
         self.current
             .offer(
-                &self.connecting,
+                cx,
                 Hy1Conn::alive,
-                || self.establish(cx),
+                async |cx| self.establish(cx).await,
                 |conn| conn.close(),
             )
             .await
@@ -322,7 +321,6 @@ pub(crate) fn build(
         },
         obfs,
         hop,
-        datagram_frame: Some(DATAGRAM_FRAME),
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(Hysteria {
@@ -333,6 +331,5 @@ pub(crate) fn build(
         down,
         fast_open: opts.fast_open,
         current: SessionSlot::default(),
-        connecting: tokio::sync::Mutex::new(()),
     }))
 }

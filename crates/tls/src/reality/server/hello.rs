@@ -1,21 +1,25 @@
+use crate::tls13::wire::{
+    EXT_ALPN, EXT_COOKIE, EXT_EARLY_DATA, EXT_EC_POINT_FORMATS, EXT_EXTENDED_MASTER_SECRET,
+    EXT_KEY_SHARE, EXT_PRE_SHARED_KEY, EXT_PSK_KEY_EXCHANGE_MODES, EXT_RENEGOTIATION_INFO, EXT_SCT,
+    EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SIGNATURE_ALGORITHMS_CERT, EXT_STATUS_REQUEST,
+    EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS, TLS13,
+};
 use std::collections::HashSet;
-use std::io;
 
 use aws_lc_rs::agreement;
+use concord_common::tls_wire::{
+    ClientHelloView, HANDSHAKE_TYPE_CLIENT_HELLO, SNI_HOST_NAME, ServerNameEntries,
+    parse_key_share_entries,
+};
 
-use super::super::auth::{AUTH_KEY_LEN, AuthCrypto, AuthPayload, AwsLcAuth, SessionIdAuth};
+use super::super::auth::{AUTH_KEY_LEN, AuthPayload, SessionIdAuth};
 use super::super::hello::{SESSION_ID_LEN, SESSION_ID_OFFSET};
-use crate::error::invalid_data;
 use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::tls13::share::{MLKEM768_KEY, X25519_KEY};
-use crate::tls13::wire::Cursor;
+use crate::tls13::wire::{Cursor, parse_alpn_list, parse_psk_offer, u16_list_chunks};
 
-pub(super) const CLIENT_HELLO: u8 = 1;
-pub(super) const SERVER_NAME: u16 = 0;
-const HOST_NAME: u8 = 0;
-pub(super) const SUPPORTED_VERSIONS: u16 = 43;
-pub(super) const KEY_SHARE: u16 = 51;
-pub(super) const TLS13: u16 = 0x0304;
+pub(super) const CLIENT_HELLO: u8 = HANDSHAKE_TYPE_CLIENT_HELLO;
+const HOST_NAME: u8 = SNI_HOST_NAME;
 
 pub(crate) struct ClientHello<'a> {
     message: &'a [u8],
@@ -26,56 +30,38 @@ pub(crate) struct ClientHello<'a> {
     shares: Vec<(u16, &'a [u8])>,
 }
 
-fn malformed() -> io::Error {
-    invalid_data("REALITY: malformed ClientHello")
-}
-
 impl<'a> ClientHello<'a> {
-    /// One handshake message, read as Go's `clientHelloMsg.unmarshal` reads it.
-    pub(crate) fn parse(message: &'a [u8]) -> io::Result<Self> {
-        let mut outer = Cursor::new(message);
-        if outer.u8()? != CLIENT_HELLO {
-            return Err(invalid_data("REALITY: not a ClientHello"));
+    /// One handshake message, read as Go's `clientHelloMsg.unmarshal` reads it
+    /// (`metacubex/utls v1.9.0-alpha.1` `handshake_messages.go:448-710`).
+    pub(crate) fn parse(message: &'a [u8]) -> Option<Self> {
+        let view = ClientHelloView::parse_handshake_exact(message).ok()?;
+        if !view.cipher_suites.len().is_multiple_of(2) {
+            return None;
         }
-        let mut body = Cursor::new(outer.vec24()?);
-        if !outer.is_empty() {
-            return Err(malformed());
-        }
-        body.u16()?;
-        let random = body.take(32)?.try_into().map_err(|_| malformed())?;
-        let session_id = body.vec8()?;
-        body.vec16()?;
-        body.vec8()?;
         let mut hello = ClientHello {
             message,
-            random,
-            session_id,
+            random: *view.random,
+            session_id: view.session_id,
             server_name: None,
             tls13: false,
             shares: Vec::new(),
         };
-        if !body.is_empty() {
-            let mut extensions = Cursor::new(body.vec16()?);
-            if !body.is_empty() {
-                return Err(malformed());
+        let mut seen = HashSet::new();
+        let mut exts = view.extensions();
+        while let Some(ext) = exts.next() {
+            let (kind, data) = ext.ok()?;
+            if !seen.insert(kind) {
+                return None;
             }
-            let mut seen = Vec::new();
-            while !extensions.is_empty() {
-                let kind = extensions.u16()?;
-                let data = extensions.vec16()?;
-                if seen.contains(&kind) {
-                    return Err(malformed());
-                }
-                seen.push(kind);
-                match kind {
-                    SERVER_NAME => hello.server_name = Some(host_name(data)?),
-                    SUPPORTED_VERSIONS => hello.tls13 = offers_tls13(data)?,
-                    KEY_SHARE => hello.shares = key_shares(data)?,
-                    _ => {}
-                }
+            let is_last = exts.is_empty();
+            match kind {
+                EXT_SERVER_NAME => hello.server_name = Some(host_name(data)?),
+                EXT_SUPPORTED_VERSIONS => hello.tls13 = offers_tls13(data)?,
+                EXT_KEY_SHARE => hello.shares = key_shares(data)?,
+                _ => validate_go_extension(kind, data, is_last)?,
             }
         }
-        Ok(hello)
+        Some(hello)
     }
 
     /// Whether Go's `mutualVersion` settles on TLS 1.3 and the host name is one of
@@ -98,6 +84,7 @@ impl<'a> ClientHello<'a> {
         self.random
     }
 
+    #[cfg(test)]
     pub(crate) fn session_id(&self) -> &'a [u8] {
         self.session_id
     }
@@ -126,59 +113,104 @@ impl<'a> ClientHello<'a> {
 }
 
 /// `handshake_messages.go:505-533`.
-fn host_name(extension: &[u8]) -> io::Result<&[u8]> {
-    let mut extension = Cursor::new(extension);
-    let mut list = Cursor::new(extension.vec16()?);
-    if !extension.is_empty() || list.is_empty() {
-        return Err(malformed());
+fn host_name(extension: &[u8]) -> Option<&[u8]> {
+    let list = ServerNameEntries::parse_exact(extension).ok()?;
+    if list.is_empty() {
+        return None;
     }
     let mut host = None;
-    while !list.is_empty() {
-        let kind = list.u8()?;
-        let name = list.vec16()?;
+    for entry in list {
+        let (kind, name) = entry.ok()?;
         if name.is_empty() || (kind == HOST_NAME && host.is_some()) {
-            return Err(malformed());
+            return None;
         }
         if kind == HOST_NAME {
             host = Some(name);
         }
     }
     let host = host.unwrap_or_default();
-    if host.ends_with(b".") {
-        return Err(malformed());
-    }
-    Ok(host)
+    (!host.ends_with(b".")).then_some(host)
 }
 
-fn offers_tls13(extension: &[u8]) -> io::Result<bool> {
+fn offers_tls13(extension: &[u8]) -> Option<bool> {
     let mut extension = Cursor::new(extension);
-    let mut list = Cursor::new(extension.vec8()?);
+    let mut list = Cursor::new(extension.try_vec8()?);
     if !extension.is_empty() || list.is_empty() {
-        return Err(malformed());
+        return None;
     }
     let mut tls13 = false;
     while !list.is_empty() {
-        tls13 |= list.u16()? == TLS13;
+        tls13 |= list.try_u16()? == TLS13;
     }
-    Ok(tls13)
+    Some(tls13)
 }
 
-fn key_shares(extension: &[u8]) -> io::Result<Vec<(u16, &[u8])>> {
-    let mut extension = Cursor::new(extension);
-    let mut list = Cursor::new(extension.vec16()?);
-    if !extension.is_empty() {
-        return Err(malformed());
-    }
+fn key_shares(extension: &[u8]) -> Option<Vec<(u16, &[u8])>> {
     let mut shares = Vec::new();
-    while !list.is_empty() {
-        let group = list.u16()?;
-        let share = list.vec16()?;
+    for entry in parse_key_share_entries(extension).ok()? {
+        let (group, share) = entry.ok()?;
         if share.is_empty() {
-            return Err(malformed());
+            return None;
         }
         shares.push((group, share));
     }
-    Ok(shares)
+    Some(shares)
+}
+
+/// Validates every ClientHello extension that Go's `clientHelloMsg.unmarshal`
+/// (`metacubex/utls v1.9.0-alpha.1` `handshake_messages.go:532-706`) parses beyond the
+/// three extensions REALITY extracts (`server_name`, `supported_versions`, `key_share`).
+/// Opaque extensions (`session_ticket` 35, `quic_transport_parameters` 57,
+/// `encrypted_client_hello` 0xfe0d) and unknown IDs pass through.
+fn validate_go_extension(kind: u16, data: &[u8], is_last: bool) -> Option<()> {
+    match kind {
+        EXT_STATUS_REQUEST => {
+            let mut ext = Cursor::new(data);
+            let _ = ext.try_u8()?;
+            let _ = ext.try_vec16()?;
+            let _ = ext.try_vec16()?;
+            ext.is_empty().then_some(())
+        }
+        EXT_SUPPORTED_GROUPS | EXT_SIGNATURE_ALGORITHMS | EXT_SIGNATURE_ALGORITHMS_CERT => {
+            u16_list_chunks(data).map(|_| ())
+        }
+        EXT_EC_POINT_FORMATS => {
+            let mut ext = Cursor::new(data);
+            let points = ext.try_vec8()?;
+            (ext.is_empty() && !points.is_empty()).then_some(())
+        }
+        EXT_ALPN => {
+            for proto in parse_alpn_list(data)? {
+                proto?;
+            }
+            Some(())
+        }
+        EXT_SCT | EXT_EXTENDED_MASTER_SECRET | EXT_EARLY_DATA => data.is_empty().then_some(()),
+        EXT_COOKIE => {
+            let mut ext = Cursor::new(data);
+            let cookie = ext.try_vec16()?;
+            (ext.is_empty() && !cookie.is_empty()).then_some(())
+        }
+        EXT_PSK_KEY_EXCHANGE_MODES | EXT_RENEGOTIATION_INFO => {
+            let mut ext = Cursor::new(data);
+            let _ = ext.try_vec8()?;
+            ext.is_empty().then_some(())
+        }
+        EXT_PRE_SHARED_KEY => {
+            if !is_last {
+                return None;
+            }
+            let (identities, binders) = parse_psk_offer(data)?;
+            for id in identities {
+                id?;
+            }
+            for binder in binders {
+                binder?;
+            }
+            Some(())
+        }
+        _ => Some(()),
+    }
 }
 
 pub(crate) struct Opened {
@@ -192,16 +224,9 @@ pub(crate) fn open_session_id(
     private: &agreement::PrivateKey,
     hello: &ClientHello<'_>,
 ) -> Option<Opened> {
-    open_session_id_with::<AwsLcAuth>(private, hello)
-}
-
-fn open_session_id_with<C: AuthCrypto>(
-    private: &agreement::PrivateKey,
-    hello: &ClientHello<'_>,
-) -> Option<Opened> {
     let session_id: &[u8; SESSION_ID_LEN] = hello.session_id.try_into().ok()?;
     let share = hello.auth_share()?;
-    let auth = SessionIdAuth::<C>::derive_with(private, share, &hello.random).ok()?;
+    let auth = SessionIdAuth::derive(private, share, &hello.random)?;
     let mut aad = hello.message.to_vec();
     aad.get_mut(SESSION_ID_OFFSET..SESSION_ID_OFFSET + SESSION_ID_LEN)?
         .fill(0);
@@ -277,7 +302,7 @@ mod tests {
             with_shares(&[(GROUP_X25519, &[])]),
         ];
         for message in refused {
-            assert!(ClientHello::parse(&message).is_err(), "{message:?}");
+            assert!(ClientHello::parse(&message).is_none(), "{message:?}");
         }
         let refused_extensions = [
             server_name(&[(HOST_NAME, b"a.test"), (HOST_NAME, b"b.test")]),
@@ -285,11 +310,13 @@ mod tests {
             server_name(&[(1, b"")]),
             server_name(&[]),
             supported_versions(&[]),
-            extension(SUPPORTED_VERSIONS, &[1, 3]),
+            extension(EXT_SUPPORTED_VERSIONS, &[1, 3]),
+            extension(EXT_SUPPORTED_VERSIONS, &[4, 3, 4]),
+            extension(EXT_SUPPORTED_VERSIONS, &[3, 3, 4, 0]),
         ];
         for extension in refused_extensions {
             let message = hello([7; 32], Some(&extension));
-            assert!(ClientHello::parse(&message).is_err(), "{extension:?}");
+            assert!(ClientHello::parse(&message).is_none(), "{extension:?}");
         }
     }
 
@@ -714,7 +741,7 @@ mod tests {
             Some(crate::ClientFingerprint::Chrome),
             Vec::new(),
             crate::TrustStore::from_parts(Vec::new(), b"", Vec::new()),
-            &concord_common::Tasks::default(),
+            &None,
         )
         .unwrap();
         let name = rustls_pki_types::ServerName::try_from("example.com".to_owned()).unwrap();
@@ -753,80 +780,134 @@ mod tests {
     }
 
     #[test]
-    fn inbound_aead_init_failure_returns_before_copying_aad() {
-        struct FailingAeadInit;
-
-        impl AuthCrypto for FailingAeadInit {
-            type Aead = ();
-
-            fn new_aead(_key: &[u8; AUTH_KEY_LEN]) -> Option<Self::Aead> {
-                None
-            }
-
-            fn seal(
-                _aead: &Self::Aead,
-                _nonce: [u8; 12],
-                _aad: &[u8],
-                _plain: &mut [u8; 16],
-            ) -> Option<[u8; 16]> {
-                None
-            }
-
-            fn open(
-                _aead: &Self::Aead,
-                _nonce: [u8; 12],
-                _aad: &[u8],
-                _tag: &[u8],
-                _buf: &mut [u8; 16],
-            ) -> Option<()> {
-                None
-            }
+    fn client_hello_parse_refuses_short_or_trailing_input_and_reads_empty_extensions() {
+        let refused = [
+            &[][..],
+            &[CLIENT_HELLO],
+            &[CLIENT_HELLO, 0],
+            &[CLIENT_HELLO, 0, 0],
+            &[2],
+            &[2, 0],
+            &[2, 0, 0],
+            &[2, 0, 0, 0],
+            &[CLIENT_HELLO, 0, 0, 10, 3, 3],
+        ];
+        for message in refused {
+            assert!(ClientHello::parse(message).is_none(), "{message:?}");
         }
 
-        let server_priv = agreement::PrivateKey::generate(&X25519).unwrap();
-        let server_pub: [u8; 32] = server_priv
-            .compute_public_key()
-            .unwrap()
-            .as_ref()
-            .try_into()
-            .unwrap();
-        let client = super::super::super::RealityClient::new(
-            crate::RealityOptions {
-                public_key: server_pub,
-                short_id: [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0],
-                support_x25519mlkem768: false,
-            },
-            Some(crate::ClientFingerprint::Chrome),
-            Vec::new(),
-            crate::TrustStore::from_parts(Vec::new(), b"", Vec::new()),
-            &concord_common::Tasks::default(),
-        )
-        .unwrap();
-        let name = rustls_pki_types::ServerName::try_from("example.com".to_owned()).unwrap();
-        let hello = client.hello(&name, 1_700_000_789).unwrap();
-        let parsed = ClientHello::parse(hello.message()).unwrap();
-        assert!(parsed.message.len() >= 256);
+        // Complete slice > 64 KiB (e.g. 65,534-byte cipher suites) remains accepted by ClientHello::parse.
+        let mut large_body = vec![3, 3];
+        large_body.extend_from_slice(&[7; 32]);
+        large_body.push(0);
+        large_body.extend_from_slice(&65_534u16.to_be_bytes());
+        large_body.extend(std::iter::repeat_n(0x13u8, 65_534));
+        large_body.extend_from_slice(&[1, 0]);
+        let mut large_msg = vec![CLIENT_HELLO];
+        large_msg.extend_from_slice(&u32::try_from(large_body.len()).unwrap().to_be_bytes()[1..]);
+        large_msg.extend_from_slice(&large_body);
+        assert!(ClientHello::parse(&large_msg).is_some());
 
-        // Positive control: normal open_session_id copies hello.message into the AAD Vec.
-        let (opened, ok_stats) =
-            crate::tests::alloc::measure(|| open_session_id(&server_priv, &parsed));
-        assert!(opened.is_some());
-        assert!(
-            ok_stats.max_single >= parsed.message.len(),
-            "counting allocator must observe the AAD copy on success: {ok_stats:?}"
-        );
+        // Trailing bytes after the extensions block inside the handshake body are refused.
+        let mut trailing_after_exts = hello([7; 32], Some(&[]));
+        trailing_after_exts.push(0xaa);
+        let body_len = trailing_after_exts.len() - 4;
+        trailing_after_exts[1..4]
+            .copy_from_slice(&u32::try_from(body_len).unwrap().to_be_bytes()[1..]);
+        assert!(ClientHello::parse(&trailing_after_exts).is_none());
 
-        // Regression guard: when AEAD initialization fails, open_session_id_with returns None
-        // BEFORE copying hello.message into an AAD Vec. Moving the copy ahead of derive_with
-        // (or deferring AEAD init into open) allocates parsed.message.len() bytes and fails here.
-        let (rejected, fail_stats) = crate::tests::alloc::measure(|| {
-            open_session_id_with::<FailingAeadInit>(&server_priv, &parsed)
-        });
-        assert!(rejected.is_none());
-        assert!(
-            fail_stats.max_single < parsed.message.len() && fail_stats.bytes < parsed.message.len(),
-            "AAD buffer ({} bytes) must not be copied when AEAD init fails: {fail_stats:?}",
-            parsed.message.len()
+        // Explicit empty extensions block behaves identically to absent extensions.
+        let empty_exts_msg = hello([7; 32], Some(&[]));
+        let empty_exts = ClientHello::parse(&empty_exts_msg).unwrap();
+        assert!(!empty_exts.names_a_server());
+        assert!(empty_exts.auth_share().is_none());
+
+        // SNI extension with only a non-zero name_type yields Some(b""), matching Go.
+        let non_host_sni = hello([7; 32], Some(&server_name(&[(1, b"other")])));
+        let parsed = ClientHello::parse(&non_host_sni).unwrap();
+        assert!(parsed.names_a_server());
+        assert_eq!(parsed.server_name, Some(&b""[..]));
+    }
+
+    #[test]
+    fn parse_matches_go_unmarshal_on_cipher_suites_and_known_extensions() {
+        // Odd-length cipher_suites vector is rejected (`handshake_messages.go:463-467`).
+        let mut odd_ciphers = vec![3, 3];
+        odd_ciphers.extend_from_slice(&[7; 32]);
+        odd_ciphers.push(0);
+        odd_ciphers.extend_from_slice(&[0, 3, 0x13, 0x01, 0x00]);
+        odd_ciphers.extend_from_slice(&[1, 0]);
+        let mut odd_msg = vec![CLIENT_HELLO];
+        odd_msg.extend_from_slice(&u32::try_from(odd_ciphers.len()).unwrap().to_be_bytes()[1..]);
+        odd_msg.extend_from_slice(&odd_ciphers);
+        assert!(ClientHello::parse(&odd_msg).is_none());
+
+        // Malformed payloads for all 13 Go-validated extensions are rejected.
+        let valid_psk = extension(
+            EXT_PRE_SHARED_KEY,
+            &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 2, 1, 0xbb],
         );
+        let psk_not_last = [valid_psk.clone(), extension(EXT_EARLY_DATA, &[])].concat();
+        let refused_extensions = [
+            extension(EXT_STATUS_REQUEST, &[1, 0, 0]),
+            extension(EXT_STATUS_REQUEST, &[1, 0, 0, 0, 0, 0xff]),
+            extension(EXT_SUPPORTED_GROUPS, &[0, 0]),
+            extension(EXT_SUPPORTED_GROUPS, &[0, 3, 0x00, 0x1d, 0x00]),
+            extension(EXT_SUPPORTED_GROUPS, &[0, 2, 0x00, 0x1d, 0xff]),
+            extension(EXT_EC_POINT_FORMATS, &[0]),
+            extension(EXT_EC_POINT_FORMATS, &[1, 0, 0xff]),
+            extension(EXT_SIGNATURE_ALGORITHMS, &[0, 0]),
+            extension(EXT_SIGNATURE_ALGORITHMS, &[0, 1, 0x04]),
+            extension(50, &[0, 0]),
+            extension(50, &[0, 3, 0x04, 0x03, 0x00]),
+            extension(EXT_ALPN, &[0, 0]),
+            extension(EXT_ALPN, &[0, 1, 0]),
+            extension(EXT_ALPN, &[0, 3, 5, b'h', b'2']),
+            extension(EXT_ALPN, &[0, 3, 2, b'h', b'2', 0xff]),
+            extension(EXT_SCT, &[0]),
+            extension(EXT_EXTENDED_MASTER_SECRET, &[0]),
+            extension(EXT_EARLY_DATA, &[0]),
+            extension(EXT_COOKIE, &[0, 0]),
+            extension(EXT_COOKIE, &[0, 1, 0x01, 0xff]),
+            extension(EXT_PSK_KEY_EXCHANGE_MODES, &[0, 0xff]),
+            extension(EXT_RENEGOTIATION_INFO, &[0, 0xff]),
+            extension(EXT_PRE_SHARED_KEY, &[0, 0, 0, 2, 1, 0xaa]),
+            extension(EXT_PRE_SHARED_KEY, &[0, 6, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0xaa]),
+            extension(EXT_PRE_SHARED_KEY, &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 0]),
+            extension(EXT_PRE_SHARED_KEY, &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 1, 0]),
+            extension(
+                EXT_PRE_SHARED_KEY,
+                &[0, 7, 0, 1, 0x41, 0, 0, 0, 1, 0, 2, 1, 0xaa, 0xff],
+            ),
+            psk_not_last,
+        ];
+        for ext in refused_extensions {
+            let msg = hello([7; 32], Some(&ext));
+            assert!(ClientHello::parse(&msg).is_none(), "{ext:?}");
+        }
+
+        // Valid payloads for all 13 Go-validated extensions plus opaque (35/57/0xfe0d)
+        // and unknown extensions pass through cleanly, with PSK last.
+        let accepted_exts = [
+            extension(EXT_STATUS_REQUEST, &[1, 0, 0, 0, 0]),
+            extension(EXT_SUPPORTED_GROUPS, &[0, 2, 0x00, 0x1d]),
+            extension(EXT_EC_POINT_FORMATS, &[1, 0]),
+            extension(EXT_SIGNATURE_ALGORITHMS, &[0, 2, 0x04, 0x03]),
+            extension(50, &[0, 2, 0x04, 0x03]),
+            extension(EXT_ALPN, &[0, 5, 1, 0xff, 2, b'h', b'2']),
+            extension(EXT_SCT, &[]),
+            extension(EXT_EXTENDED_MASTER_SECRET, &[]),
+            extension(EXT_EARLY_DATA, &[]),
+            extension(EXT_COOKIE, &[0, 2, 0xab, 0xcd]),
+            extension(EXT_PSK_KEY_EXCHANGE_MODES, &[0]),
+            extension(EXT_RENEGOTIATION_INFO, &[0]),
+            extension(35, &[0xde, 0xad]),
+            extension(57, &[0x01, 0x02, 0x03]),
+            extension(0xfe0d, &[0xfe]),
+            extension(0x9999, &[0x11, 0x22, 0x33]),
+            valid_psk,
+        ]
+        .concat();
+        assert!(ClientHello::parse(&hello([7; 32], Some(&accepted_exts))).is_some());
     }
 }

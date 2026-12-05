@@ -12,13 +12,18 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use async_trait::async_trait;
 use concord_common::intercept::{
-    ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, Upstream, UpstreamDialer,
-    UpstreamRequest,
+    ConnTag, DialFailure, InterceptFlow, Route, RuleLabel, UpstreamDialer, UpstreamRequest,
 };
-use concord_mitm::{Mitm, MitmEnv, RawConfig, UtcClock};
+use concord_mitm::{FilePinOwner, Mitm, MitmEnv, RawConfig, SnapshotPin, UtcClock};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use serde_json::json;
+
+struct NoFiles;
+
+impl FilePinOwner for NoFiles {
+    fn release_files(&self, _files: &[String]) {}
+}
 
 struct Counting;
 
@@ -56,10 +61,6 @@ struct NoDial;
 #[async_trait]
 impl UpstreamDialer for NoDial {
     async fn route(&self, _: &UpstreamRequest) -> Result<Route, DialFailure> {
-        Err(io::Error::other("these tests send no traffic").into())
-    }
-
-    async fn dial_routed(&self, _: UpstreamRequest, _: Route) -> Result<Upstream, DialFailure> {
         Err(io::Error::other("these tests send no traffic").into())
     }
 
@@ -103,13 +104,37 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
         clock: Arc::new(UtcClock),
         runtime: None,
         events: Arc::new(concord_common::NullSink),
-        tasks: concord_common::Tasks::default(),
+        tasks: concord_common::Tasks::current(Default::default(), Default::default()),
+        android: false,
     });
     mitm.generate_certificate().unwrap();
     mitm.set_running(true);
     let before = live();
 
-    assert!(mitm.apply(Some(module("first.example.com"))).is_empty());
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let apply = |raw: RawConfig| {
+        let mitm = &mitm;
+        let tasks = tasks.clone();
+        async move {
+            let def = concord_config::mitm::MitmDef::read(&raw);
+            let limits = concord_mitm::resolve_limits(def.limits, false).unwrap();
+            let prepared = mitm
+                .prepare(
+                    concord_mitm::PrepareTarget::from_def(
+                        def,
+                        limits,
+                        mitm.current_trust(),
+                        SnapshotPin::new(std::sync::Weak::<NoFiles>::new(), Vec::new()),
+                        std::collections::HashMap::new(),
+                    ),
+                    &tasks,
+                )
+                .await
+                .unwrap();
+            mitm.commit(prepared, tasks).all_errors
+        }
+    };
+    assert!(apply(module("first.example.com")).await.is_empty());
     let added = live() - before;
     assert!(added < 4 << 20, "adding the module kept {added} bytes");
 
@@ -120,7 +145,8 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
                 .is_empty()
         );
         assert!(
-            mitm.apply(Some(module(&format!("round{round}.example.com"))))
+            apply(module(&format!("round{round}.example.com")))
+                .await
                 .is_empty()
         );
     }

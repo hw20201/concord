@@ -1,191 +1,221 @@
-//! The remote files modules read, kept in the MITM resources directory under names their
-//! content gives, with an index from each URL to its file and the last fetch's outcome.
+//! Single owner of MITM module resource files, content-addressed `managed/` namespace, v2 index,
+//! file-lifetime pins, and per-module single active refreshes.
+//!
+//! Async lock order: `Engine.state -> apply_gate -> publish_gate -> Engine.intent`.
+//! Sync lock order (never held across `.await`): `ResourceStore.state -> Mitm.state`.
+//! The index changes only inside `apply_gate`, in the section that installs the engine composed
+//! from it. Resource events are enqueued only under `store.state`, so none of a profile's events
+//! follows the change that replaced or closed it.
+//! All `SnapshotPin`, `PreparedMitm`, and `CommitOutcome` drops happen outside every state lock.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use concord_common::Tasks;
 use concord_common::sync::lock;
-use concord_config::mitm::modules::{AppliedModule, MITM_DIR, RESOURCES_DIR, stored_name_of};
-use concord_group::{FetchErrorKind, Fetcher};
+use concord_config::MitmDef;
+use concord_config::mitm::modules::{AppliedModule, compose};
+use concord_group::Fetcher;
+use concord_mitm::{
+    CommitOutcome, FilePinOwner, Limits, Mitm, PrepareError, PrepareTarget, PreparedMitm,
+    SnapshotPin,
+};
 use concord_platform::HomeDir;
-use serde::{Deserialize, Serialize};
+use concord_tls::TrustStore;
+use concord_tunnel::ConnTable;
+use tokio_util::sync::CancellationToken;
 
-use crate::error::ResourceError;
-use crate::resources::{download_spilled, rule_set_request};
+#[path = "fetch.rs"]
+mod fetch;
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FailureReason {
-    Http,
-    Dns,
-    Tls,
-    Timeout,
-    Connection,
-    Other,
+use super::disk::{
+    copy_into_managed, open_and_initialize, persist_index_atomic, sweep_managed_dir,
+};
+pub use super::index::{FailureReason, FetchFailure, ResourceState};
+use super::index::{Index, collect_index_urls, managed_rel, plain_name, staging_dir};
+use crate::engine::SHUTDOWN_GRACE;
+
+/// How many module refreshes download at once, whatever the number of modules.
+const DOWNLOAD_CONCURRENCY: usize = 4;
+use crate::engine::events::OrderedEvents;
+use crate::error::Failure;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreAccess {
+    ReadWrite,
+    ReadOnly(&'static str),
 }
 
-/// Why a remote file could not be fetched.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FetchFailure {
-    pub reason: FailureReason,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<u16>,
-    pub detail: String,
+pub(super) struct Applied {
+    pub(super) section: MitmDef,
+    pub(super) modules: Vec<AppliedModule>,
+    pub(super) limits: Limits,
+    pub(super) trust: Arc<TrustStore>,
+    pub(super) tasks: Tasks,
 }
 
-impl FetchFailure {
-    fn of(err: &ResourceError) -> FetchFailure {
-        let (reason, status) = match err {
-            ResourceError::Status(code) => (FailureReason::Http, Some(*code)),
-            ResourceError::Fetch(fetch) => (
-                match fetch.kind {
-                    FetchErrorKind::Dns => FailureReason::Dns,
-                    FetchErrorKind::Tls => FailureReason::Tls,
-                    FetchErrorKind::Timeout => FailureReason::Timeout,
-                    FetchErrorKind::Connection => FailureReason::Connection,
-                    FetchErrorKind::Other => FailureReason::Other,
-                },
-                None,
-            ),
-            ResourceError::Load(_) | ResourceError::Other(_) => (FailureReason::Other, None),
-        };
-        FetchFailure {
-            reason,
-            status,
-            detail: err.to_string(),
+pub(super) struct ActiveModuleRefresh {
+    pub(super) refresh_id: u64,
+    pub(super) cancel: CancellationToken,
+    pub(super) fetching_urls: HashSet<String>,
+}
+
+pub(super) struct ActiveProfile {
+    pub(super) applied: Arc<Applied>,
+    pub(super) cancel: CancellationToken,
+    pub(super) active_refreshes: HashMap<String, ActiveModuleRefresh>,
+}
+
+enum Lifecycle {
+    Ready,
+    Active(ActiveProfile),
+    Closed,
+}
+
+pub(super) enum Refetch {
+    Missing,
+    All,
+    Module(String),
+}
+
+/// What a publish puts in force, its index already on disk.
+enum Publish {
+    /// The engine in force already reads every file the index names.
+    Index(Index),
+    Engine(Index, PreparedMitm),
+    /// A setup's engine, which may go over an unchanged index.
+    Setup(Option<Index>, PreparedMitm),
+}
+
+/// A profile's MITM candidate, compiled with its files pinned; dropping it publishes nothing.
+pub(crate) struct PreparedApply {
+    store: Arc<ResourceStore>,
+    mitm: Arc<Mitm>,
+    applied: Arc<Applied>,
+    prepared: PreparedMitm,
+    adopted: Vec<(String, String)>,
+}
+
+/// The candidate with the index change it needed on disk, holding `publish_gate`.
+pub(crate) struct PersistedApply {
+    store: Arc<ResourceStore>,
+    mitm: Arc<Mitm>,
+    applied: Arc<Applied>,
+    prepared: PreparedMitm,
+    index: Option<Index>,
+    publish: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// An installed profile's sweep, which `publish_gate` covers.
+pub(crate) struct PostCommitWork {
+    store: Arc<ResourceStore>,
+    mitm: Arc<Mitm>,
+    index: Option<Index>,
+    publish: tokio::sync::OwnedMutexGuard<()>,
+}
+
+struct StoreState {
+    lifecycle: Lifecycle,
+    next_refresh_id: u64,
+    index: Index,
+    pins: HashMap<String, usize>,
+}
+
+pub(crate) struct ResourceStore {
+    home: Arc<HomeDir>,
+    access: StoreAccess,
+    fetcher: Arc<dyn Fetcher>,
+    events: OrderedEvents,
+    table: Arc<ConnTable>,
+    io_tasks: Tasks,
+    apply_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) publish_gate: Arc<tokio::sync::Mutex<()>>,
+    state: Mutex<StoreState>,
+    /// One permit per module refresh while it downloads.
+    downloads: tokio::sync::Semaphore,
+}
+
+impl FilePinOwner for ResourceStore {
+    /// Decrements pin counts only; pin drop never triggers filesystem sweeps.
+    fn release_files(&self, files: &[String]) {
+        let mut state = lock(&self.state);
+        for file in files {
+            if let Some(count) = state.pins.get_mut(file) {
+                *count -= 1;
+                if *count == 0 {
+                    state.pins.remove(file);
+                }
+            }
         }
     }
-
-    fn local(err: &std::io::Error) -> FetchFailure {
-        FetchFailure {
-            reason: FailureReason::Other,
-            status: None,
-            detail: err.to_string(),
-        }
-    }
 }
 
-impl std::fmt::Display for FetchFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.detail)
-    }
+pub(crate) struct StoreHandles {
+    pub(crate) home: Arc<HomeDir>,
+    pub(crate) fetcher: Arc<dyn Fetcher>,
+    pub(crate) events: OrderedEvents,
+    pub(crate) table: Arc<ConnTable>,
+    pub(crate) io_tasks: Tasks,
+    pub(crate) apply_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Entry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<FetchFailure>,
-    /// Unix seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    fetched_at: Option<u64>,
-}
-
-/// The remote files by URL, and the scripts modules carry in their text that the store wrote
-/// out, by name: the files it may remove.
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Index {
-    #[serde(default)]
-    urls: BTreeMap<String, Entry>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    inline: BTreeSet<String>,
-}
-
-impl Index {
-    /// An index written before the store recorded its inline scripts maps URLs alone.
-    fn read(bytes: &[u8]) -> Option<Index> {
-        serde_json::from_slice(bytes).ok().or_else(|| {
-            serde_json::from_slice(bytes).ok().map(|urls| Index {
-                urls,
-                inline: BTreeSet::new(),
-            })
+impl ResourceStore {
+    pub(crate) fn open(handles: StoreHandles) -> Arc<ResourceStore> {
+        let (access, index) = open_and_initialize(&handles.home);
+        Arc::new(ResourceStore {
+            home: handles.home,
+            access,
+            fetcher: handles.fetcher,
+            events: handles.events,
+            table: handles.table,
+            io_tasks: handles.io_tasks,
+            apply_gate: handles.apply_gate,
+            publish_gate: Arc::new(tokio::sync::Mutex::new(())),
+            state: Mutex::new(StoreState {
+                lifecycle: Lifecycle::Ready,
+                next_refresh_id: 0,
+                index,
+                pins: HashMap::new(),
+            }),
+            downloads: tokio::sync::Semaphore::new(DOWNLOAD_CONCURRENCY),
         })
     }
 
-    fn uses(&self, file: &str) -> bool {
-        self.inline.contains(file)
-            || self
-                .urls
-                .values()
-                .any(|entry| entry.file.as_deref() == Some(file))
-    }
-}
-
-/// Where a module's remote file stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ResourceState {
-    Ok,
-    /// The last fetch failed; a file an earlier fetch stored stays in use.
-    Failed,
-    Missing,
-    Fetching,
-}
-
-pub(crate) struct ModuleResources {
-    home: Arc<HomeDir>,
-    fetcher: Arc<dyn Fetcher>,
-    index: Mutex<Index>,
-    fetching: Mutex<HashSet<String>>,
-}
-
-fn index_path() -> String {
-    format!("{MITM_DIR}/module-resources.json")
-}
-
-fn resource_path(file: &str) -> String {
-    format!("{RESOURCES_DIR}/{file}")
-}
-
-/// A name the host gives for a file in the resources directory, not a path out of it.
-fn plain_name(file: &str) -> bool {
-    !file.is_empty() && file != "." && file != ".." && !file.contains(['/', '\\'])
-}
-
-/// Takes a URL off the fetching set however its fetch ends, a dropped task included: the
-/// engine cancels its tasks on shutdown and keeps the store across a restart in one home.
-struct Fetching<'a> {
-    set: &'a Mutex<HashSet<String>>,
-    url: &'a str,
-}
-
-impl Drop for Fetching<'_> {
-    fn drop(&mut self) {
-        lock(self.set).remove(self.url);
-    }
-}
-
-impl ModuleResources {
-    pub fn open(home: Arc<HomeDir>, fetcher: Arc<dyn Fetcher>) -> ModuleResources {
-        let index = home
-            .read(home.join(index_path()))
-            .ok()
-            .and_then(|bytes| Index::read(&bytes))
-            .unwrap_or_default();
-        ModuleResources {
-            home,
-            fetcher,
-            index: Mutex::new(index),
-            fetching: Mutex::new(HashSet::new()),
-        }
+    pub(super) fn home(&self) -> &Arc<HomeDir> {
+        &self.home
     }
 
-    pub fn stored(&self, url: &str) -> Option<String> {
-        lock(&self.index)
+    pub(super) fn access(&self) -> StoreAccess {
+        self.access
+    }
+
+    pub(crate) fn stored(&self, url: &str) -> Option<String> {
+        lock(&self.state)
+            .index
             .urls
             .get(url)
-            .and_then(|entry| entry.file.clone())
+            .and_then(|entry| entry.file.as_deref().map(managed_rel))
     }
 
-    /// Where the file of `url` stands, and why its last fetch failed.
-    pub fn state(&self, url: &str) -> (ResourceState, Option<FetchFailure>) {
-        let entry = lock(&self.index).urls.get(url).cloned().unwrap_or_default();
-        let state = if lock(&self.fetching).contains(url) {
+    pub(super) fn state_of_for_module(
+        &self,
+        module_name: &str,
+        url: &str,
+    ) -> (Option<String>, ResourceState, Option<FetchFailure>) {
+        let state = lock(&self.state);
+        let entry = state.index.urls.get(url).cloned().unwrap_or_default();
+        let fetching = match &state.lifecycle {
+            Lifecycle::Active(profile) => profile
+                .active_refreshes
+                .get(module_name)
+                .is_some_and(|refresh| refresh.fetching_urls.contains(url)),
+            Lifecycle::Ready | Lifecycle::Closed => false,
+        };
+        let status = if fetching {
             ResourceState::Fetching
         } else if entry.error.is_some() {
             ResourceState::Failed
@@ -194,181 +224,389 @@ impl ModuleResources {
         } else {
             ResourceState::Missing
         };
-        (state, entry.error)
+        (entry.file.as_deref().map(managed_rel), status, entry.error)
     }
 
-    /// Takes into the index each file the host stored for a URL the index has no file for,
-    /// while that file is still there; true when it took any.
-    pub fn adopt(&self, modules: &[AppliedModule]) -> bool {
-        let mut index = lock(&self.index);
-        let mut adopted = false;
-        for (url, file) in modules
-            .iter()
-            .flat_map(|module| &module.spec.adopt_resources)
-        {
-            let free = index.urls.get(url).is_none_or(|entry| entry.file.is_none());
-            if free && plain_name(file) && self.home.join(resource_path(file)).is_file() {
-                index.urls.insert(
-                    url.clone(),
-                    Entry {
-                        file: Some(file.clone()),
-                        ..Entry::default()
-                    },
-                );
-                adopted = true;
-            }
-        }
-        if adopted {
-            self.save(&index);
-        }
-        adopted
-    }
-
-    /// Writes the scripts the modules in force carry in their text that the resources
-    /// directory lacks; their names come from their content, so one already there is the same.
-    pub fn write_inline(&self, modules: &[AppliedModule]) {
-        let mut index = lock(&self.index);
-        let mut recorded = false;
-        for inline in modules
-            .iter()
-            .filter(|module| module.in_force())
-            .flat_map(|module| &module.def.inline_files)
-        {
-            if !plain_name(&inline.file) {
-                continue;
-            }
-            let path = resource_path(&inline.file);
-            if !self.home.join(&path).is_file()
-                && let Err(err) = self.home.write_atomic(&path, inline.content.as_bytes())
-            {
-                tracing::warn!("[MITM] inline script {}: {err}", inline.file);
-                continue;
-            }
-            recorded |= index.inline.insert(inline.file.clone());
-        }
-        if recorded {
-            self.save(&index);
+    pub(super) fn applied(&self) -> Option<Arc<Applied>> {
+        let state = lock(&self.state);
+        match &state.lifecycle {
+            Lifecycle::Active(profile) => Some(profile.applied.clone()),
+            Lifecycle::Ready | Lifecycle::Closed => None,
         }
     }
 
-    /// Removes what the store keeps that none of `modules`, every module the host has, on or
-    /// off, reads any longer: the URLs with their files, and the scripts it wrote out. A file a
-    /// module attaches is the host's and stays. Nothing goes while a module cannot be read,
-    /// since what it reads is unknown, or while a URL is being fetched.
-    pub fn collect(&self, modules: &[AppliedModule]) {
-        if modules.iter().any(|module| module.problem.is_some()) {
-            return;
+    fn ensure_open_locked(state: &StoreState) -> Result<(), Failure> {
+        if matches!(state.lifecycle, Lifecycle::Closed) {
+            return Err(Failure::core("MITM resource store is closed"));
         }
-        let urls: HashSet<&str> = modules
+        Ok(())
+    }
+
+    /// Unique in the process: a store closed on this directory may still be unlinking its own.
+    pub(super) fn next_staging_path() -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("{}/r{}-{seq}.tmp", staging_dir(), std::process::id())
+    }
+
+    fn pin_files_locked(
+        self: &Arc<Self>,
+        pins: &mut HashMap<String, usize>,
+        files: Vec<String>,
+    ) -> Arc<SnapshotPin> {
+        let mut unique = Vec::new();
+        for file in files {
+            if plain_name(&file) && !unique.contains(&file) {
+                *pins.entry(file.clone()).or_insert(0) += 1;
+                unique.push(file);
+            }
+        }
+        let owner: Weak<dyn FilePinOwner> = Arc::downgrade(self) as Weak<dyn FilePinOwner>;
+        SnapshotPin::new(owner, unique)
+    }
+
+    /// Composes the profile from `candidate`, or the index in force, and pins every file it
+    /// reads, all under `state`. The target is built after the unlock: a profile with MITM off
+    /// drops its pin there, which takes the lock again.
+    fn pinned_target(
+        self: &Arc<Self>,
+        mut state: MutexGuard<'_, StoreState>,
+        candidate: Option<&Index>,
+        applied: &Applied,
+        adopted: &[(String, String)],
+    ) -> PrepareTarget {
+        let StoreState { index, pins, .. } = &mut *state;
+        let index = candidate.unwrap_or(index);
+        let adopted_map: HashMap<&str, &str> = adopted
             .iter()
-            .flat_map(|module| &module.def.resources)
-            .map(|resource| resource.url.as_str())
+            .map(|(url, file)| (url.as_str(), file.as_str()))
             .collect();
-        let inline: HashSet<&str> = modules
-            .iter()
-            .flat_map(|module| &module.def.inline_files)
-            .map(|inline| inline.file.as_str())
-            .collect();
-        let attached: HashSet<&str> = modules
-            .iter()
-            .flat_map(|module| module.spec.attachments.values())
-            .map(String::as_str)
-            .collect();
-        let fetching = lock(&self.fetching).clone();
-        let mut index = lock(&self.index);
-        let mut dropped = Vec::new();
-        let before = (index.urls.len(), index.inline.len());
-        index.urls.retain(|url, entry| {
-            let keep = urls.contains(url.as_str()) || fetching.contains(url);
-            if !keep {
-                dropped.extend(entry.file.take());
-            }
-            keep
-        });
-        index.inline.retain(|file| {
-            let keep = inline.contains(file.as_str());
-            if !keep {
-                dropped.push(file.clone());
-            }
-            keep
-        });
-        if (index.urls.len(), index.inline.len()) == before {
-            return;
-        }
-        for file in dropped {
-            if plain_name(&file) && !attached.contains(file.as_str()) && !index.uses(&file) {
-                let _ = self.home.remove_file(resource_path(&file));
-            }
-        }
-        self.save(&index);
-    }
-
-    /// Fetches `url` and stores what it holds; true when the file in force changed. A URL
-    /// already being fetched is left to that fetch.
-    pub async fn fetch(&self, url: &str) -> Result<bool, FetchFailure> {
-        if !lock(&self.fetching).insert(url.to_string()) {
-            return Ok(false);
-        }
-        let _fetching = Fetching {
-            set: &self.fetching,
-            url,
+        let resolve_file = |url: &str| -> Option<String> {
+            index
+                .urls
+                .get(url)
+                .and_then(|e| e.file.as_deref())
+                .or_else(|| adopted_map.get(url).copied())
+                .map(str::to_string)
         };
-        let outcome = self.fetch_and_store(url).await;
-        let mut index = lock(&self.index);
-        let entry = index.urls.entry(url.to_string()).or_default();
-        let result = match outcome {
-            Ok(file) => {
-                let old = entry.file.replace(file.clone());
-                entry.error = None;
-                entry.fetched_at = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .map(|since| since.as_secs());
-                let changed = old.as_deref() != Some(file.as_str());
-                if let Some(old) = old.filter(|_| changed)
-                    && !index.uses(&old)
-                {
-                    let _ = self.home.remove_file(resource_path(&old));
+        let pinned_files = std::cell::RefCell::new(Vec::new());
+        let composed = compose(&applied.section, &applied.modules, |url| {
+            let file = resolve_file(url)?;
+            pinned_files.borrow_mut().push(file.clone());
+            Some(managed_rel(&file))
+        });
+        let mut pinned_files = pinned_files.into_inner();
+        let mut inline_files = HashMap::new();
+        for module in applied.modules.iter().filter(|m| m.in_force()) {
+            for item in &module.def.inline_files {
+                inline_files.insert(item.file.clone(), item.content.as_bytes().to_vec());
+            }
+            for attachment in module.spec.attachments.values() {
+                if plain_name(attachment) {
+                    pinned_files.push(attachment.clone());
                 }
-                Ok(changed)
             }
-            Err(failure) => {
-                entry.error = Some(failure.clone());
-                Err(failure)
+        }
+        let pin = self.pin_files_locked(pins, pinned_files);
+        drop(state);
+        PrepareTarget::from_def(
+            composed,
+            applied.limits,
+            Arc::clone(&applied.trust),
+            pin,
+            inline_files,
+        )
+    }
+
+    /// Copies adoptable legacy host files into `managed/` and compiles the profile with every
+    /// file it reads pinned. Publishes nothing. Caller holds `apply_gate`.
+    pub(super) async fn prepare_apply(
+        self: &Arc<Self>,
+        mitm: Arc<Mitm>,
+        applied: Arc<Applied>,
+    ) -> Result<PreparedApply, Failure> {
+        let (target, adopted) = self.stage(&applied).await?;
+        let prepared = mitm
+            .prepare(target, &applied.tasks)
+            .await
+            .map_err(|err| match err {
+                PrepareError::Aborted(detail) => Failure::core(detail),
+            })?;
+        Ok(PreparedApply {
+            store: Arc::clone(self),
+            mitm,
+            applied,
+            prepared,
+            adopted,
+        })
+    }
+
+    /// The copy runs in a blocking task that owns `publish_gate`, which a cancelled caller
+    /// leaves held until the copy ends.
+    async fn stage(
+        self: &Arc<Self>,
+        applied: &Arc<Applied>,
+    ) -> Result<(PrepareTarget, Vec<(String, String)>), Failure> {
+        let mut adopt_candidates: Vec<(String, String)> = Vec::new();
+        {
+            let state = lock(&self.state);
+            Self::ensure_open_locked(&state)?;
+            if self.access == StoreAccess::ReadWrite {
+                for module in &applied.modules {
+                    for (url, file) in &module.spec.adopt_resources {
+                        if plain_name(file)
+                            && !state.index.urls.get(url).is_some_and(|e| e.file.is_some())
+                            && !adopt_candidates.iter().any(|(u, _)| u == url)
+                        {
+                            adopt_candidates.push((url.clone(), file.clone()));
+                        }
+                    }
+                }
+            }
+            if adopt_candidates.is_empty() {
+                let target = self.pinned_target(state, None, applied, &[]);
+                return Ok((target, Vec::new()));
+            }
+        }
+
+        let publish = self.publish_gate.clone().lock_owned().await;
+        let store = Arc::clone(self);
+        let staging = Arc::clone(applied);
+        applied
+            .tasks
+            .spawn_blocking(move || {
+                let _publish = publish;
+                let mut adopted = Vec::new();
+                for (url, legacy_file) in adopt_candidates {
+                    let managed_name =
+                        copy_into_managed(&store.home, &url, &legacy_file).map_err(|err| {
+                            tracing::warn!(
+                                url = %url,
+                                file = %legacy_file,
+                                error = %err,
+                                "[MITM] failed to adopt legacy resource into managed/"
+                            );
+                            Failure::core(format!(
+                                "MITM failed to adopt legacy resource {legacy_file}: {err}"
+                            ))
+                        })?;
+                    adopted.push((url, managed_name));
+                }
+                let target = store.pinned_target(lock(&store.state), None, &staging, &adopted);
+                Ok((target, adopted))
+            })
+            .await
+            .map_err(|err| Failure::core(format!("MITM prepare staging aborted: {err}")))?
+    }
+
+    /// Puts `publish` in force in one `store.state` section. Caller holds `publish_gate`.
+    fn install_locked(
+        state: &mut StoreState,
+        publish: Publish,
+        mitm: &Mitm,
+        tasks: &Tasks,
+    ) -> Option<CommitOutcome> {
+        let (index, prepared) = match publish {
+            Publish::Index(index) => {
+                state.index = index;
+                return None;
+            }
+            Publish::Engine(index, prepared) => (Some(index), prepared),
+            Publish::Setup(index, prepared) => (index, prepared),
+        };
+        if let Some(index) = index {
+            state.index = index;
+        }
+        let outcome = mitm.commit(prepared, tasks.clone());
+        for error in &outcome.errors {
+            tracing::warn!("[MITM] {error}");
+        }
+        Some(outcome)
+    }
+
+    /// Removes the files in `managed/` that neither `index` nor a pin holds. Caller holds
+    /// `publish_gate`.
+    fn sweep_unpinned(&self, index: &Index) {
+        let pinned: HashSet<String> = lock(&self.state).pins.keys().cloned().collect();
+        sweep_managed_dir(&self.home, index, &pinned);
+    }
+
+    fn cancel_active_profile(&self) {
+        let state = lock(&self.state);
+        if let Lifecycle::Active(profile) = &state.lifecycle {
+            profile.cancel.cancel();
+        }
+    }
+
+    fn close_locked_and_retire(&self, mitm: &Arc<Mitm>) {
+        let (prev_profile, retired) = {
+            let mut state = lock(&self.state);
+            let prev = take_active_and_cancel(&mut state.lifecycle, Lifecycle::Closed);
+            let retired = mitm.close();
+            (prev, retired)
+        };
+        drop((prev_profile, retired));
+    }
+
+    /// Cancels active work on this store, waits on `publish_gate` until any in-flight publisher
+    /// exits, marks the store `Closed`, and closes `mitm` before returning.
+    pub(crate) async fn close_async(&self, mitm: &Arc<Mitm>) {
+        self.cancel_active_profile();
+        let lock_fut = self.publish_gate.clone().lock_owned();
+        tokio::pin!(lock_fut);
+        let publish = loop {
+            tokio::select! {
+                guard = &mut lock_fut => break guard,
+                () = tokio::time::sleep(SHUTDOWN_GRACE) => {
+                    tracing::warn!(
+                        "[MITM] close still waiting for active resource publish after {SHUTDOWN_GRACE:?}"
+                    );
+                }
             }
         };
-        self.save(&index);
-        result
+        self.close_locked_and_retire(mitm);
+        drop(publish);
     }
+}
 
-    async fn fetch_and_store(&self, url: &str) -> Result<String, FetchFailure> {
-        let dir = self.home.join(RESOURCES_DIR);
-        self.home
-            .create_dir_all(RESOURCES_DIR)
-            .map_err(|err| FetchFailure::local(&err))?;
-        let spilled = download_spilled(&*self.fetcher, rule_set_request(url), &self.home, &dir)
+impl PreparedApply {
+    /// Writes the index change the candidate needs, if any, before anything retires the profile
+    /// in force.
+    pub(super) async fn persist(self) -> Result<PersistedApply, Failure> {
+        let PreparedApply {
+            store,
+            mitm,
+            applied,
+            prepared,
+            adopted,
+        } = self;
+        let publish = store.publish_gate.clone().lock_owned().await;
+        let writer = Arc::clone(&store);
+        let writing = Arc::clone(&applied);
+        let (index, publish) = store
+            .io_tasks
+            .spawn_blocking(move || {
+                let candidate_index = {
+                    let state = lock(&writer.state);
+                    ResourceStore::ensure_open_locked(&state)?;
+                    if writer.access == StoreAccess::ReadWrite {
+                        let mut candidate = state.index.clone();
+                        let mut changed = false;
+                        for (url, file) in adopted {
+                            let entry = candidate.urls.entry(url).or_default();
+                            if entry.file.is_none() {
+                                entry.file = Some(file);
+                                entry.error = None;
+                                changed = true;
+                            }
+                        }
+                        if writing.section.enable
+                            && writing.section.modules_listed
+                            && collect_index_urls(&mut candidate, &writing.modules)
+                        {
+                            changed = true;
+                        }
+                        changed.then_some(candidate)
+                    } else {
+                        None
+                    }
+                };
+                let index = candidate_index
+                    .map(|candidate| {
+                        persist_index_atomic(&writer.home, &candidate).map(|()| candidate)
+                    })
+                    .transpose()
+                    .map_err(|err| {
+                        tracing::warn!(error = %err, "[MITM] failed to persist profile index");
+                        Failure::core(format!("MITM profile index persistence failed: {err}"))
+                    })?;
+                Ok::<_, Failure>((index, publish))
+            })
             .await
-            .map_err(|err| FetchFailure::of(&err))?;
-        let file = stored_name_of(url, &spilled.digest);
-        let path = resource_path(&file);
-        if !self.home.join(&path).is_file() {
-            spilled
-                .store(&self.home, &path)
-                .map_err(|err| FetchFailure::local(&err))?;
+            .map_err(|err| Failure::core(format!("MITM profile persist task aborted: {err}")))??;
+        Ok(PersistedApply {
+            store,
+            mitm,
+            applied,
+            prepared,
+            index,
+            publish,
+        })
+    }
+}
+
+impl PersistedApply {
+    /// Has the commit put the host's word on the CA it trusts in force with the section.
+    pub(super) fn trusting(self, fingerprint: Option<String>) -> Self {
+        PersistedApply {
+            prepared: self.prepared.trusting(fingerprint),
+            ..self
         }
-        Ok(file)
     }
 
-    fn save(&self, index: &Index) {
-        let written = serde_json::to_vec_pretty(index)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| self.home.write_atomic(index_path(), &bytes));
-        if let Err(err) = written {
-            tracing::warn!("[MITM] module resources index: {err}");
+    pub(super) fn commit(self) -> PostCommitWork {
+        let PersistedApply {
+            store,
+            mitm,
+            applied,
+            prepared,
+            index,
+            publish,
+        } = self;
+        let retired = {
+            let mut state = lock(&store.state);
+            let prev_profile = take_active_and_cancel(&mut state.lifecycle, Lifecycle::Ready);
+            let setup = Publish::Setup(index.clone(), prepared);
+            let outcome = ResourceStore::install_locked(&mut state, setup, &mitm, &applied.tasks);
+            state.lifecycle = Lifecycle::Active(ActiveProfile {
+                applied,
+                cancel: CancellationToken::new(),
+                active_refreshes: HashMap::new(),
+            });
+            (outcome, prev_profile)
+        };
+        store.table.set_closed_capacity(mitm.capture_entries());
+        drop(retired);
+        PostCommitWork {
+            store,
+            mitm,
+            index,
+            publish,
         }
     }
 }
 
-#[cfg(test)]
-#[path = "store_tests.rs"]
-mod tests;
+impl PostCommitWork {
+    /// Sweeps what the new index and pins no longer hold, then fetches the files still missing.
+    pub(super) async fn finish(self) {
+        let PostCommitWork {
+            store,
+            mitm,
+            index,
+            publish,
+        } = self;
+        if let Some(index) = index {
+            let sweeper = Arc::clone(&store);
+            let _ = store
+                .io_tasks
+                .spawn_blocking(move || {
+                    let _publish = publish;
+                    sweeper.sweep_unpinned(&index);
+                })
+                .await;
+        } else {
+            drop(publish);
+        }
+        let _ = store.fill(mitm, Refetch::Missing);
+    }
+}
+
+fn take_active_and_cancel(lifecycle: &mut Lifecycle, next: Lifecycle) -> Option<ActiveProfile> {
+    match std::mem::replace(lifecycle, next) {
+        Lifecycle::Active(profile) => {
+            profile.cancel.cancel();
+            Some(profile)
+        }
+        Lifecycle::Ready | Lifecycle::Closed => None,
+    }
+}
