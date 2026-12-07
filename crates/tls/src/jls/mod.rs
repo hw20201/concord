@@ -24,8 +24,7 @@ use crate::tls13::wire::{TLS12, TLS13};
 
 pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// `jls-tls` `defaults.go:16-21`: the groups a jls-tls endpoint offers and accepts, in
-/// preference order.
+/// `jls-tls` `defaults.go:16-21`: the groups a jls-tls client offers, in preference order.
 const DEFAULT_GROUPS: [u16; 7] = [
     GROUP_X25519_MLKEM768,
     GROUP_SECP256R1_MLKEM768,

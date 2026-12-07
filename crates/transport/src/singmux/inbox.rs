@@ -5,10 +5,8 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures_util::task::AtomicWaker;
-use tokio::io::{AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::io::ReadBuf;
 
-use concord_common::BoxWrite;
 use concord_common::sync::lock;
 
 #[derive(Default)]
@@ -39,14 +37,9 @@ impl Inbox {
         true
     }
 
-    /// Marks peer FIN and returns whether no unread chunks remain.
-    pub fn fin(&self) -> bool {
-        let mut state = lock(&self.state);
-        state.fin = true;
-        let empty = state.chunks.is_empty();
-        drop(state);
+    pub fn fin(&self) {
+        lock(&self.state).fin = true;
         self.waker.wake();
-        empty
     }
 
     pub fn finned(&self) -> bool {
@@ -93,19 +86,4 @@ impl Inbox {
         }
         Poll::Pending
     }
-}
-
-pub(super) async fn write_frames(
-    mut io: BoxWrite,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-) -> io::Result<()> {
-    while let Some(frame) = rx.recv().await {
-        write_one(&mut io, &frame).await?;
-    }
-    Ok(())
-}
-
-async fn write_one<W: AsyncWrite + Unpin>(io: &mut W, frame: &[u8]) -> io::Result<()> {
-    io.write_all(frame).await?;
-    io.flush().await
 }

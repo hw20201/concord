@@ -224,7 +224,7 @@ fn every_kind_of_refusal_is_kept_out_by_put_and_by_sighup() {
     for bad in [
         "log-level: [",
         "log-level: debug\ngeox-url: {mmdb: 'http://127.0.0.1:1/m'}\nrules: ['GEOIP,CN,DIRECT']",
-        "log-level: debug\nmitm: {enable: true, hostname: [a.test], limits: {memory-budget: 1024}}",
+        "log-level: debug\nmitm: {enable: true, hostname: [a.test], limits: {script-concurrency: 4, script-memory: 2}}",
     ] {
         let candidate = format!("{base}{bad}\n");
         let body = serde_json::json!({ "payload": candidate }).to_string();

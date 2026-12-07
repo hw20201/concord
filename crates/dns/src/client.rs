@@ -250,7 +250,10 @@ impl EcsClient {
                 .map(|addr| (addr, if addr.is_ipv4() { 32 } else { 128 })),
         };
         let Some((addr, bits)) = parsed else {
-            tracing::warn!("DNS [{}] config with invalid ecs: {text}", inner.address());
+            tracing::warn!(
+                "DNS [{}] config with invalid ecs: not an address or prefix",
+                inner.address()
+            );
             return inner;
         };
         Arc::new(EcsClient {
@@ -284,6 +287,14 @@ impl Client for EcsClient {
 
     fn reset(&self) {
         self.inner.reset();
+    }
+}
+
+pub(crate) fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 

@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionId;
 use super::dispatch::{
-    Classified, PacketBody, Route, classify, prepare_download, prepare_stream_up,
-    process_packet_up, push_date_if_absent, stream_one_headers, write_keepalive,
+    Classified, PacketBody, Route, admit_packet_up, classify, prepare_download, prepare_stream_up,
+    push_date_if_absent, stream_one_headers, write_keepalive,
 };
 use super::parse::{Headers, RequestView};
 use super::{HttpSession, XhttpServer, XhttpServerStream};
@@ -46,6 +46,10 @@ impl H2Request {
         self.request.method().as_str()
     }
 
+    pub(crate) fn head_only(&self) -> bool {
+        self.request.method() == http::Method::HEAD
+    }
+
     pub(crate) fn target(&self) -> Target<'_> {
         Target {
             version: Version::Http2 {
@@ -64,9 +68,11 @@ impl H2Request {
         self.request.into_body()
     }
 
+    /// Takes the request and the path by value: what they hold is charged to no budget, so
+    /// none of it may wait along with a handler.
     fn classify(
         self,
-        rest: &[u8],
+        rest: Vec<u8>,
         server: &XhttpServer,
     ) -> (RecvStream, Result<Classified, SimpleResponse>) {
         let (parts, body) = self.request.into_parts();
@@ -89,10 +95,11 @@ impl H2Request {
             .headers
             .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .or_else(|| body.is_end_stream().then_some(0));
         let view = RequestView {
             method: parts.method.as_str(),
-            rest,
+            rest: &rest,
             raw_query: parts.uri.query().unwrap_or_default().as_bytes(),
             host: host.unwrap_or_default(),
             headers: &headers,
@@ -102,7 +109,7 @@ impl H2Request {
 }
 
 struct H2Ctx {
-    method: http::Method,
+    head_only: bool,
     server: Arc<XhttpServer>,
     tasks: Tasks,
     on_stream: OnStream,
@@ -118,17 +125,17 @@ pub(crate) async fn handle_h2_request(
     conn_cancel: CancellationToken,
     counted: Counted,
 ) {
-    let method = request.request.method().clone();
-    let (body, classified) = request.classify(&rest, &server);
+    let head_only = request.head_only();
+    let (body, classified) = request.classify(rest, &server);
     let classified = match classified {
         Ok(classified) => classified,
         Err(resp) => {
-            send_h2_simple(&mut respond, method.as_str(), resp);
+            send_h2_simple(&mut respond, head_only, resp);
             return;
         }
     };
     let ctx = H2Ctx {
-        method,
+        head_only,
         server,
         tasks,
         on_stream,
@@ -164,19 +171,19 @@ pub(crate) async fn handle_h2_request(
             .await;
         }
         Route::PacketUp(data) => {
+            let upload = async {
+                match admit_packet_up(data, classified.resp_headers, &ctx.server, &ctx.tasks) {
+                    Ok(upload) => upload.complete(PacketBody::H2(body)).await,
+                    Err(refusal) => Some(refusal),
+                }
+            };
             let outcome = tokio::select! {
                 biased;
                 () = ctx.conn_cancel.cancelled() => None,
-                outcome = process_packet_up(
-                    data,
-                    classified.resp_headers,
-                    &ctx.server,
-                    &ctx.tasks,
-                    PacketBody::H2(body),
-                ) => outcome,
+                outcome = upload => outcome,
             };
             match outcome {
-                Some(resp) => send_h2_simple(&mut respond, ctx.method.as_str(), resp),
+                Some(resp) => send_h2_simple(&mut respond, ctx.head_only, resp),
                 None => respond.send_reset(h2::Reason::CANCEL),
             }
         }
@@ -274,8 +281,6 @@ async fn handle_h2_download(
     let Some((session, send)) = send_session_head(respond, ready, &ctx) else {
         return;
     };
-    let done = CancellationToken::new();
-    let done_drop = done.clone();
     let cleanup_server = ctx.server.clone();
     let cleanup_session = session.clone();
     let shared_writer = Arc::new(Mutex::new(H2Writer::new(send)));
@@ -289,7 +294,6 @@ async fn handle_h2_download(
     });
     (ctx.on_stream)(
         Box::new(XhttpServerStream::new(reader, writer, move || {
-            done_drop.cancel();
             cleanup_server.store.delete_if_same(&cleanup_session);
             drop(counted);
         })),
@@ -298,7 +302,6 @@ async fn handle_h2_download(
     let connection_closed = tokio::select! {
         () = ctx.conn_cancel.cancelled() => true,
         () = session.queue.closed_token().cancelled() => false,
-        () = done.cancelled() => false,
         () = watch_h2_reset(&shared_writer, &wakers) => {
             ctx.server.store.delete_if_same(&session);
             return;
@@ -371,7 +374,7 @@ fn send_session_head(
     ctx: &H2Ctx,
 ) -> Option<(Arc<HttpSession>, h2::SendStream<Bytes>)> {
     let (session, headers) = ready
-        .map_err(|resp| send_h2_simple(&mut respond, ctx.method.as_str(), resp))
+        .map_err(|resp| send_h2_simple(&mut respond, ctx.head_only, resp))
         .ok()?;
     let send = build_h2_response(200, &headers)
         .ok()
@@ -400,7 +403,7 @@ fn build_h2_response(
 
 pub(crate) fn send_h2_simple(
     respond: &mut SendResponse<Bytes>,
-    method: &str,
+    head_only: bool,
     mut resp: SimpleResponse,
 ) {
     push_date_if_absent(&mut resp.headers);
@@ -412,7 +415,7 @@ pub(crate) fn send_h2_simple(
     let Ok(response) = build_h2_response(resp.status, &resp.headers) else {
         return;
     };
-    let body = resp.wire_body(method);
+    let body = resp.wire_body(head_only);
     if let Ok(mut send) = respond.send_response(response, body.is_empty())
         && !body.is_empty()
     {

@@ -497,14 +497,12 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
 
     warn_ignored_sections(&raw, &mut report);
     if dns.enable {
-        for (key, iface) in dns.dhcp_interfaces() {
+        for key in dns.dhcp_keys() {
             report.warn(
                 "dhcp_as_system",
                 key,
-                format!(
-                    "dhcp://{iface} is treated as system://: no DHCP client runs and the \
-                     servers are not bound to {iface}"
-                ),
+                "a dhcp:// upstream is treated as system://: no DHCP client runs and its \
+                 servers are not bound to the interface",
             );
         }
     }
@@ -798,7 +796,11 @@ rules:
             ),
             (
                 "dns: {default-nameserver: [1.1.1.1, dns.google]}\n",
-                "dns.default-nameserver[1]: default nameserver should be pure IP: dns.google",
+                "dns.default-nameserver[1]: default nameserver should be pure IP",
+            ),
+            (
+                "dns: {default-nameserver: ['https://dns.google/secret-token']}\n",
+                "dns.default-nameserver[0]: default nameserver should be pure IP",
             ),
             ("dns: {fake-ip-range: x}\n", "dns.fake-ip-range: "),
             (
@@ -1144,8 +1146,52 @@ proxy-groups:
     }
 
     #[test]
+    fn what_a_dns_entry_is_reported_by_leaves_out_its_credentials() {
+        let text = "dns:\n  enable: true\n  nameserver:\n\
+                    \x20   - ts://user:hunter2@node/hunter2\n\
+                    \x20   - dhcp://user:hunter2?x@en0\n\
+                    \x20   - rcode://user:hunter2@refused\n\
+                    \x20   - https://resolver.example/dns-query/a@b\n";
+        let profile = load_text(text).unwrap();
+        let paths: Vec<&str> = profile
+            .report
+            .warnings
+            .iter()
+            .map(|w| w.path.as_str())
+            .collect();
+        assert_eq!(paths, ["dns.nameserver[0]", "dns.nameserver"]);
+        let warned = format!("{:?}", profile.report.warnings);
+        assert!(!warned.contains("hunter2"), "{warned}");
+        let https = profile.dns.nameserver.last().unwrap();
+        assert_eq!(
+            (https.host.as_str(), https.path.as_str()),
+            ("resolver.example", "/dns-query/a@b")
+        );
+
+        for (entry, reason) in [
+            ("https://u:hunter2/x@a.test", "invalid port after host"),
+            ("https://u:hunter2?x@a.test", "invalid port after host"),
+            ("https://u:hunter2#x@a.test", "invalid port after host"),
+            ("udp://[hunter2/x@a.test", "missing ']' in address"),
+            ("udp://[a]hunter2/x@a.test", "invalid address"),
+            ("udp://a:hunter2:b/x@a.test", "too many colons in address"),
+            ("rcode://u:hunter2#x@refused", "unsupported RCode type"),
+        ] {
+            let refused = error(&format!("dns:\n  nameserver: ['{entry}']\n"));
+            assert!(
+                refused.contains("NameServer[0]") && refused.ends_with(reason),
+                "{refused}"
+            );
+            assert!(!refused.contains("hunter2"), "{refused}");
+        }
+        let named = error("dns:\n  default-nameserver: ['udp://hunter2#x@1.1.1.1']\n");
+        assert!(named.contains("default-nameserver[0]"), "{named}");
+        assert!(!named.contains("hunter2"), "{named}");
+    }
+
+    #[test]
     fn a_dhcp_interface_upstream_is_warned_once_per_key() {
-        let text = "dns:\n  enable: true\n  nameserver: [\"dhcp://en0\", \"dhcp://en0\", 8.8.8.8]\n  fallback: [\"dhcp://en1\"]\n";
+        let text = "dns:\n  enable: true\n  nameserver: [\"dhcp://en0\", \"dhcp://en1\", 8.8.8.8]\n  fallback: [\"dhcp://en1\"]\n";
         let profile = load_str(text, &LoadOptions::default()).unwrap();
         let warned: Vec<_> = profile
             .report
@@ -1158,11 +1204,11 @@ proxy-groups:
             [
                 (
                     "dns.nameserver",
-                    "dhcp://en0 is treated as system://: no DHCP client runs and the servers are not bound to en0"
+                    "a dhcp:// upstream is treated as system://: no DHCP client runs and its servers are not bound to the interface"
                 ),
                 (
                     "dns.fallback",
-                    "dhcp://en1 is treated as system://: no DHCP client runs and the servers are not bound to en1"
+                    "a dhcp:// upstream is treated as system://: no DHCP client runs and its servers are not bound to the interface"
                 ),
             ]
         );

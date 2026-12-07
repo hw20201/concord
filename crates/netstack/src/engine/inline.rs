@@ -179,7 +179,10 @@ impl TcpStack {
         let Some(conn) = slot.conn.as_deref() else {
             return false;
         };
-        if !conn.tcb.can_inline_receive() || conn.tcb.acks_unsent(seg.ack) {
+        if !conn.tcb.can_inline_receive()
+            || conn.tcb.acks_unsent(seg.ack)
+            || conn.tcb.stale_timestamp(&seg)
+        {
             return false;
         }
         let expected_seq = conn.tcb.rcv_nxt();
@@ -293,6 +296,18 @@ mod tests {
         flags: u8,
         payload: &[u8],
     ) -> Vec<u8> {
+        make_stamped_pkt(src, dst, seq, ack, flags, None, payload)
+    }
+
+    fn make_stamped_pkt(
+        src: SocketAddr,
+        dst: SocketAddr,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        timestamp: Option<u32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let mut raw = vec![0u8; 64 + payload.len()];
         let n = emit_tcp(
             &mut raw,
@@ -304,7 +319,10 @@ mod tests {
                 flags,
                 window: 65_535,
             },
-            &TcpOptions::default(),
+            &TcpOptions {
+                timestamp: timestamp.map(|value| (value, 0)),
+                ..TcpOptions::default()
+            },
             payload.len(),
             L4Checksum::Full,
             |body| {
@@ -366,7 +384,29 @@ mod tests {
         assert_eq!(h.handle.as_ref().unwrap().moved().0, payload.len() as u64);
     }
 
+    #[test]
+    fn a_segment_with_an_older_timestamp_is_not_written_inline() {
+        let mut h = setup_stamped(true, Some(100));
+        let stale = make_stamped_pkt(
+            h.remote,
+            h.local,
+            h.peer_seq,
+            h.client_seq,
+            FLAG_ACK,
+            Some(50),
+            b"stale",
+        );
+        assert!(
+            !h.tcp
+                .try_inline_packet_with(&stale, |_, data| Ok(data.len()))
+        );
+    }
+
     fn setup(enable_inline: bool) -> Harness {
+        setup_stamped(enable_inline, None)
+    }
+
+    fn setup_stamped(enable_inline: bool, timestamp: Option<u32>) -> Harness {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -394,12 +434,13 @@ mod tests {
         let client_seq = syn_seq.wrapping_add(1);
         let peer_iss = 5_000u32;
 
-        let syn_ack = make_pkt(
+        let syn_ack = make_stamped_pkt(
             remote,
             local,
             peer_iss,
             client_seq,
             FLAG_SYN | FLAG_ACK,
+            timestamp,
             &[],
         );
         let sa_view = parse_ip(&syn_ack).unwrap();

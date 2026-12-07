@@ -269,6 +269,10 @@ fn segments(frame: &[u8], segment: usize) -> Vec<Vec<u8>> {
     let ip_len = frame.len() - view.l4.len();
     let tcp_len = usize::from(view.l4[12] >> 4) * 4;
     let payload = &view.l4[tcp_len..];
+    assert!(
+        payload.len() > segment,
+        "a frame of one segment was handed over as segmented"
+    );
     let seq = u32::from_be_bytes(view.l4[4..8].try_into().unwrap());
     let chunks = payload.len().div_ceil(segment);
     payload

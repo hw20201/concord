@@ -37,12 +37,12 @@ pub use concord_group::{
 };
 pub use concord_platform::{CallerScope, HomeDir};
 pub use engine::{
-    Engine, EngineConfig, MitmService, OnCommitted, Outcome, ProfileFile, ProfileSource, Providers,
-    SetupRequest, TunPatch, UpdateRequest,
+    Engine, EngineConfig, LifeTicket, MitmService, OnCommitted, Outcome, ProfileFile,
+    ProfileSource, Providers, SetupRequest, TunPatch, UpdateRequest,
 };
 pub use error::Failure;
 pub use faults::{Service, ServiceFault};
-pub use oom::{LifeTicket, WatchdogConfig};
+pub use oom::WatchdogConfig;
 pub use probe::{OutboundIpResult, RouteHit, ServiceItem};
 pub use route::RouteCounters;
 pub use tun::TunStartError;

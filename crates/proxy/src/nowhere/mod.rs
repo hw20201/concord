@@ -5,6 +5,9 @@ mod socket_tests;
 mod stream;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "tests/udp.rs"]
+mod udp_tests;
 
 use std::future::Future;
 use std::io;
@@ -132,23 +135,18 @@ impl Outbound for Nowhere {
     async fn associate(
         &self,
         cx: &DialCx<'_>,
-        hint: &Address,
+        _hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
         if !self.info.udp {
             return Err(io::Error::other("nowhere: UDP is disabled for this node"));
         }
         let client = self.client(cx).await?;
-        let tunnel = client.open_udp(&target(hint)?).await.map_err(open_error)?;
-        Ok(Arc::new(NowherePackets::new(
-            tunnel,
-            hint.clone(),
-            &self.tasks,
-        )))
+        let tunnel = client.open_udp().await.map_err(open_error)?;
+        Ok(Arc::new(NowherePackets::new(tunnel, &self.tasks)))
     }
 
-    /// A UDP tunnel is bound to the one destination it was opened for.
     fn multi_destination_udp(&self) -> bool {
-        false
+        true
     }
 
     fn reset_sessions(&self) {
@@ -181,10 +179,10 @@ fn vector_url(opts: &NowhereOpts, host: &str) -> String {
     if !opts.morph {
         query.push("morph=0".to_string());
     }
-    if opts.cipher != NowhereCipher::ChaCha {
+    if opts.cipher != NowhereCipher::Aes128Ctr {
         query.push(format!("cipher={}", opts.cipher.as_str()));
     }
-    if opts.grade != NowhereMorphGrade::Full {
+    if opts.grade != NowhereMorphGrade::Core {
         query.push(format!("grade={}", opts.grade.as_str()));
     }
     let sni = if opts.sni.is_empty() {

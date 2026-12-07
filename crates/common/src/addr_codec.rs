@@ -47,6 +47,13 @@ pub const UOT: AddrFormat = AddrFormat {
     port_first: false,
 };
 
+pub const TUIC: AddrFormat = AddrFormat {
+    v4: 1,
+    v6: 2,
+    domain: Some(0),
+    port_first: false,
+};
+
 pub const MAX_ADDR_LEN: usize = 1 + 1 + 255 + 2;
 
 impl AddrFormat {
@@ -114,33 +121,39 @@ impl AddrFormat {
         Ok(())
     }
 
-    /// `Ok(None)` means the buffer ends inside the address.
-    pub fn parse(self, buf: &[u8]) -> io::Result<Option<(Address, usize)>> {
+    /// The bytes `buf` must hold to tell more of the address it starts, or all of it.
+    fn wanted(self, buf: &[u8]) -> io::Result<usize> {
         let atyp_at = if self.port_first { 2 } else { 0 };
         let Some(&atyp) = buf.get(atyp_at) else {
-            return Ok(None);
+            return Ok(atyp_at + 1);
         };
-        let body = atyp_at + 1;
-        let (addr_len, name_len) = if atyp == self.v4 {
-            (4, None)
+        let host = if atyp == self.v4 {
+            4
         } else if atyp == self.v6 {
-            (16, None)
+            16
         } else if Some(atyp) == self.domain {
-            let Some(&len) = buf.get(body) else {
-                return Ok(None);
-            };
-            (usize::from(len), Some(1))
+            match buf.get(atyp_at + 1) {
+                Some(&len) => 1 + usize::from(len),
+                None => return Ok(atyp_at + 2),
+            }
         } else {
             return Err(invalid_data("unknown address type"));
         };
-        let skip = name_len.unwrap_or(0);
-        let end = body + skip + addr_len;
-        let total = if self.port_first { end } else { end + 2 };
+        Ok(atyp_at + 1 + host + if self.port_first { 0 } else { 2 })
+    }
+
+    /// `Ok(None)` means the buffer ends inside the address.
+    pub fn parse(self, buf: &[u8]) -> io::Result<Option<(Address, usize)>> {
+        let total = self.wanted(buf)?;
         if buf.len() < total {
             return Ok(None);
         }
+        let atyp_at = if self.port_first { 2 } else { 0 };
+        let atyp = buf.get(atyp_at).copied().unwrap_or_default();
+        let start = atyp_at + 1 + usize::from(Some(atyp) == self.domain);
+        let end = if self.port_first { total } else { total - 2 };
         let raw = buf
-            .get(body + skip..end)
+            .get(start..end)
             .ok_or_else(|| invalid_data("address truncated"))?;
         let port_at = if self.port_first { 0 } else { end };
         let port = buf
@@ -161,6 +174,7 @@ impl AddrFormat {
         Ok(Some((addr, total)))
     }
 
+    /// Reads the address and no byte past it.
     pub async fn read<R: AsyncRead + Unpin>(self, reader: &mut R) -> io::Result<Address> {
         let mut buf = [0u8; MAX_ADDR_LEN];
         let mut have = 0;
@@ -169,11 +183,12 @@ impl AddrFormat {
                 debug_assert_eq!(used, have);
                 return Ok(addr);
             }
+            let want = self.wanted(buf.get(..have).unwrap_or_default())?;
             let slot = buf
-                .get_mut(have..have + 1)
+                .get_mut(have..want)
                 .ok_or_else(|| invalid_data("address too long"))?;
             reader.read_exact(slot).await?;
-            have += 1;
+            have = want;
         }
     }
 }
@@ -196,7 +211,7 @@ mod tests {
 
     #[test]
     fn every_layout_round_trips() {
-        for format in [SOCKS, VMESS] {
+        for format in [SOCKS, VMESS, TUIC] {
             roundtrip(format, Address::new("1.2.3.4", 80));
             roundtrip(format, Address::new("2001:db8::1", 443));
             roundtrip(format, Address::new("example.com", 8443));

@@ -1,87 +1,104 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use concord_common::{BoxRead, BoxStream, BoxWrite, Tasks};
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::{CancellationToken, PollSender};
 
 use super::cipher::{Opener, Sealer};
 use super::frame::{self, DataFrame};
-use super::meta::{self, META_LEN, Meta, NONCE_LEN, TAG_LEN, invalid};
+use super::meta::{self, Kinds, META_LEN, Meta, NONCE_LEN, TAG_LEN, invalid};
 use super::padding;
 use super::pattern::{LowEntropy, Pattern};
-use super::sessions::{CloseBy, CloseFrame, Farewell, Outbox, SendGate, Sessions};
+use super::sessions::{CloseFrame, Sessions};
 use crate::util::lock;
 
-pub(crate) const OUT_QUEUE: usize = 32;
-pub(crate) const EVENT_QUEUE: usize = 256;
+const OUT_QUEUE: usize = 32;
+const EVENT_QUEUE: usize = 256;
 const BATCH: usize = 16;
 const STREAM_OVERHEAD: usize = META_LEN + TAG_LEN * 2;
 const WINDOW: u16 = 4096;
 const TICK: Duration = Duration::from_secs(5);
 const IDLE_BASE: Duration = Duration::from_secs(120);
 
-pub(super) trait Wire: Send + Sync + SendGate<Out> {
-    fn open_session(&self, id: u32) -> io::Result<mpsc::Receiver<Event>>;
-    fn sender(&self, id: u32) -> mpsc::Sender<Out>;
-    fn close_session(&self, _id: u32, farewell: Farewell) -> CloseBy {
-        CloseBy::for_packet(farewell)
+/// What a session's stream asks of whatever carries it, at either end.
+pub(crate) trait Link: Send + Sync {
+    /// Queues `frame` in the place reserved in `sink`, refusing a session that takes no
+    /// more writes.
+    fn submit(&self, _id: u32, sink: &mut PollSender<Out>, frame: Option<Out>) -> io::Result<()> {
+        frame.map_or(Ok(()), |frame| sink.send_item(frame).map_err(broken))
     }
-    /// The stream is gone.
-    fn release(&self, id: u32, farewell: Farewell);
+
+    /// Ends what the stream sends; false when the session was lost. A packet session's stream
+    /// holds the only sender of its queue, so letting go of it is the whole close.
+    fn poll_close(
+        &self,
+        _id: u32,
+        sink: &mut PollSender<Out>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<bool> {
+        let kept = sink.get_ref().is_some_and(|queue| !queue.is_closed());
+        sink.abort_send();
+        sink.close();
+        Poll::Ready(kept)
+    }
+
+    /// The stream is gone; `close` says the peer is still to be told, which a packet session's
+    /// queue has done by closing.
+    fn release(&self, _id: u32, _close: bool) {}
+
+    fn close(&self) {}
+}
+
+/// Queues a close without waiting, which neither a `Drop` nor a reader may.
+fn queue_detached(out: &mpsc::Sender<Out>, tasks: &Tasks, close: Out) {
+    if let Err(TrySendError::Full(close)) = out.try_send(close) {
+        let out = out.clone();
+        tasks.spawn_detached(async move {
+            let _ = out.send(close).await;
+        });
+    }
+}
+
+/// What a new session's stream holds: the queue it writes to, and what it reads.
+pub(crate) type Queues = (mpsc::Sender<Out>, mpsc::Receiver<Event>);
+
+pub(super) trait Wire: Link {
+    fn open_session(&self, id: u32) -> io::Result<Queues>;
     fn is_closed(&self) -> bool;
-    fn close(&self);
     fn usable(&self) -> bool;
 }
 
-impl SendGate<Out> for Underlay {
-    fn submit(&self, id: u32, sink: &mut PollSender<Out>, frame: Option<Out>) -> io::Result<()> {
-        self.sessions.submit(id, sink, frame)
-    }
-}
-
-impl Wire for Underlay {
-    fn open_session(&self, id: u32) -> io::Result<mpsc::Receiver<Event>> {
-        Underlay::open_session(self, id)
-    }
-
-    fn sender(&self, _id: u32) -> mpsc::Sender<Out> {
-        Underlay::sender(self)
-    }
-
-    fn close_session(&self, id: u32, farewell: Farewell) -> CloseBy {
-        CloseBy::Handled(self.sessions.close(id, farewell))
-    }
-
-    fn release(&self, id: u32, farewell: Farewell) {
-        self.sessions.release(id, farewell);
-        *lock(&self.last_used) = Instant::now();
-    }
-
-    fn is_closed(&self) -> bool {
-        Underlay::is_closed(self)
-    }
-
-    fn close(&self) {
-        Underlay::close(self);
-    }
-
-    fn usable(&self) -> bool {
-        Underlay::usable(self)
-    }
-}
-
-pub(super) enum Out {
-    First { id: u32, data: Vec<u8> },
-    Data { id: u32, data: Vec<u8> },
-    Close { id: u32 },
-    CloseAck { id: u32 },
+pub(crate) enum Out {
+    First {
+        id: u32,
+        data: Vec<u8>,
+    },
+    #[cfg_attr(
+        not(feature = "server"),
+        expect(dead_code, reason = "only the accepting end sends it")
+    )]
+    OpenResp {
+        id: u32,
+    },
+    Data {
+        id: u32,
+        data: Vec<u8>,
+    },
+    Close {
+        id: u32,
+    },
+    CloseAck {
+        id: u32,
+    },
 }
 
 pub(crate) enum Event {
@@ -89,14 +106,309 @@ pub(crate) enum Event {
     Closed,
 }
 
-pub(super) struct Underlay {
+/// What the two ends of a TCP underlay do differently.
+pub(crate) trait End: Send + Sync + Sized + 'static {
+    const KINDS: &'static Kinds;
+
+    /// Takes the peer's segment of the opening kind.
+    fn opened(
+        underlay: &Arc<Underlay<Self>>,
+        id: u32,
+        payload: Vec<u8>,
+    ) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Resolves once the underlay has been idle too long.
+    fn idle(&self, sessions: &Sessions) -> impl Future<Output = ()> + Send;
+
+    fn read_chunk(&self) {}
+    fn read_segment(&self, _len: usize) {}
+    fn wrote(&self, _len: usize) {}
+    fn released(&self) {}
+}
+
+pub(crate) struct Underlay<E> {
     out: mpsc::Sender<Out>,
-    sessions: Arc<Sessions<mpsc::Sender<Event>>>,
+    pub(super) sessions: Arc<Sessions>,
     die: CancellationToken,
+    tasks: Tasks,
+    end: E,
+}
+
+/// What the writer takes. Dropping it ends the sessions, also when the writer is cancelled
+/// before its first poll.
+pub(crate) struct Outbox {
+    frames: mpsc::Receiver<Out>,
+    sessions: Arc<Sessions>,
+}
+
+impl Drop for Outbox {
+    fn drop(&mut self) {
+        self.sessions.end();
+    }
+}
+
+impl<E: End> Underlay<E> {
+    pub(crate) fn new(end: E, tasks: &Tasks) -> (Arc<Self>, Outbox) {
+        let (out, frames) = mpsc::channel(OUT_QUEUE);
+        let sessions = Sessions::new();
+        let queue = Outbox {
+            frames,
+            sessions: Arc::clone(&sessions),
+        };
+        let underlay = Arc::new(Underlay {
+            out,
+            sessions,
+            die: tasks.child_token(),
+            tasks: tasks.clone(),
+            end,
+        });
+        (underlay, queue)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn end(&self) -> &E {
+        &self.end
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn die(&self) -> &CancellationToken {
+        &self.die
+    }
+
+    pub(crate) fn sender(&self) -> mpsc::Sender<Out> {
+        self.out.clone()
+    }
+
+    pub(crate) fn close(&self) {
+        self.die.cancel();
+        self.sessions.end();
+    }
+
+    pub(crate) fn register(
+        &self,
+        id: u32,
+        low: bool,
+    ) -> io::Result<(mpsc::Sender<Event>, mpsc::Receiver<Event>)> {
+        let (tx, rx) = mpsc::channel(EVENT_QUEUE);
+        self.sessions.insert(id, tx.clone(), low)?;
+        Ok((tx, rx))
+    }
+
+    pub(crate) fn spawn_writer(
+        self: &Arc<Self>,
+        sink: BoxWrite,
+        queue: Outbox,
+        writer: FrameWriter,
+    ) {
+        self.tasks
+            .spawn(Arc::clone(self).write_loop(sink, queue, writer));
+    }
+
+    async fn write_loop(
+        self: Arc<Self>,
+        mut sink: BoxWrite,
+        mut queue: Outbox,
+        mut writer: FrameWriter,
+    ) {
+        let result = tokio::select! {
+            () = self.die.cancelled() => Ok(()),
+            () = self.end.idle(&self.sessions) => Ok(()),
+            result = self.write(&mut sink, &mut queue.frames, &mut writer) => result,
+        };
+        if let Err(err) = result {
+            tracing::debug!(%err, "mieru: write failed");
+        }
+        self.close();
+    }
+
+    async fn write(
+        &self,
+        sink: &mut BoxWrite,
+        queue: &mut mpsc::Receiver<Out>,
+        writer: &mut FrameWriter,
+    ) -> io::Result<()> {
+        while let Some(first) = queue.recv().await {
+            let mut closes = Vec::new();
+            let encode = |writer: &mut FrameWriter, frame| {
+                if let Out::Close { id } | Out::CloseAck { id } = &frame {
+                    closes.push(*id);
+                }
+                encode_out(writer, E::KINDS, &self.sessions, frame)
+            };
+            writer
+                .write_batch(sink, queue, first, encode, |len| self.end.wrote(len))
+                .await?;
+            for id in closes {
+                self.sessions.written(id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read(self: &Arc<Self>, reader: &mut Reader) -> Result<(), ReadError> {
+        let on_read = || self.end.read_chunk();
+        loop {
+            let segment = tokio::select! {
+                () = self.die.cancelled() => return Ok(()),
+                segment = reader.segment(&on_read) => segment?,
+            };
+            self.end.read_segment(segment.payload.len() + META_LEN);
+            tokio::select! {
+                () = self.die.cancelled() => return Ok(()),
+                done = self.dispatch(segment) => done?,
+            }
+        }
+    }
+
+    async fn dispatch(self: &Arc<Self>, segment: Segment) -> io::Result<()> {
+        let kinds = E::KINDS;
+        match segment.meta {
+            Meta::Session { kind, id, .. } => match CloseFrame::decode(kind) {
+                Some(frame) => {
+                    if let Some((events, answer)) = self.sessions.peer_close(id, frame) {
+                        if answer {
+                            queue_detached(&self.out, &self.tasks, Out::CloseAck { id });
+                        }
+                        let _ = events.send(Event::Closed).await;
+                    }
+                }
+                None if kind == kinds.open_in => E::opened(self, id, segment.payload).await?,
+                None => return Err(invalid("unexpected session segment")),
+            },
+            Meta::Data { kind, id, .. } if kind == kinds.data_in || kind == kinds.data_in_low => {
+                if kind == kinds.data_in_low {
+                    self.sessions.set_low(id);
+                }
+                if segment.payload.is_empty() {
+                    return Ok(());
+                }
+                if let Some(events) = self.sessions.target_or_owe(id) {
+                    let _ = events.send(Event::Data(Bytes::from(segment.payload))).await;
+                } else {
+                    self.out.send(Out::Close { id }).await.map_err(broken)?;
+                }
+            }
+            Meta::Data { kind, .. } if kind == kinds.ack_in => {}
+            Meta::Data { .. } => return Err(invalid("unexpected data segment")),
+        }
+        Ok(())
+    }
+}
+
+impl<E: End> Link for Underlay<E> {
+    fn submit(&self, id: u32, sink: &mut PollSender<Out>, frame: Option<Out>) -> io::Result<()> {
+        self.sessions.submit(id, sink, frame)
+    }
+
+    /// The queue is every session's, so the close takes a place in it like any frame.
+    fn poll_close(&self, id: u32, sink: &mut PollSender<Out>, cx: &mut Context<'_>) -> Poll<bool> {
+        let queued = ready!(sink.poll_reserve(cx)).is_ok() && self.sessions.submit_close(id, sink);
+        sink.abort_send();
+        Poll::Ready(queued && !sink.is_closed())
+    }
+
+    fn release(&self, id: u32, close: bool) {
+        if self.sessions.release(id, close) {
+            queue_detached(&self.out, &self.tasks, Out::Close { id });
+        }
+        self.end.released();
+    }
+
+    fn close(&self) {
+        Underlay::close(self);
+    }
+}
+
+pub(super) struct Dialed {
     last_used: Mutex<Instant>,
     idle_limit: Duration,
     volume_limit: u64,
     bytes: AtomicU64,
+}
+
+impl End for Dialed {
+    const KINDS: &'static Kinds = &meta::CLIENT;
+
+    async fn opened(underlay: &Arc<Underlay<Self>>, id: u32, payload: Vec<u8>) -> io::Result<()> {
+        if !payload.is_empty()
+            && let Some(events) = underlay.sessions.get(id)
+        {
+            let _ = events.send(Event::Data(Bytes::from(payload))).await;
+        }
+        Ok(())
+    }
+
+    async fn idle(&self, sessions: &Sessions) {
+        let mut tick = tokio::time::interval(TICK);
+        loop {
+            tick.tick().await;
+            if lock(&self.last_used).elapsed() > self.idle_limit * 2 && sessions.none_live() {
+                return;
+            }
+        }
+    }
+
+    fn read_segment(&self, len: usize) {
+        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
+    fn wrote(&self, len: usize) {
+        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
+    fn released(&self) {
+        *lock(&self.last_used) = Instant::now();
+    }
+}
+
+impl Underlay<Dialed> {
+    pub(super) fn start(
+        conn: BoxStream,
+        key: &[u8; 32],
+        user: &str,
+        pattern: Arc<Pattern>,
+        factor: usize,
+        tasks: &Tasks,
+    ) -> Arc<Self> {
+        let end = Dialed {
+            last_used: Mutex::new(Instant::now()),
+            idle_limit: IDLE_BASE + Duration::from_secs(rand::rng().random_range(0..61)),
+            volume_limit: (512u64 << 20) << factor.min(8),
+            bytes: AtomicU64::new(0),
+        };
+        let (underlay, queue) = Underlay::new(end, tasks);
+        let (source, sink) = conn.into_split();
+        underlay.spawn_writer(sink, queue, FrameWriter::new(key, user, pattern));
+        let mut reader = Reader::new(source, key);
+        let reading = Arc::clone(&underlay);
+        tasks.spawn(async move {
+            if let Err(err) = reading.read(&mut reader).await {
+                tracing::debug!(%err, "mieru: read failed");
+            }
+            reading.close();
+        });
+        underlay
+    }
+}
+
+impl Wire for Underlay<Dialed> {
+    fn open_session(&self, id: u32) -> io::Result<Queues> {
+        let (_, events) = self.register(id, true)?;
+        *lock(&self.end.last_used) = Instant::now();
+        Ok((self.sender(), events))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.die.is_cancelled()
+    }
+
+    fn usable(&self) -> bool {
+        let end = &self.end;
+        if self.is_closed() || end.bytes.load(Ordering::Relaxed) > end.volume_limit {
+            return false;
+        }
+        lock(&end.last_used).elapsed() <= end.idle_limit || !self.sessions.none_live()
+    }
 }
 
 /// The sending half of a TCP underlay, which both ends batch and fragment alike.
@@ -119,7 +431,7 @@ impl FrameWriter {
         }
     }
 
-    pub(crate) fn low_entropy(&self) -> Option<LowEntropy> {
+    fn low_entropy(&self) -> Option<LowEntropy> {
         self.pattern.low_entropy
     }
 
@@ -131,12 +443,7 @@ impl FrameWriter {
     }
 
     /// Returns where the segment starts in the batch when the pattern splits it.
-    pub(crate) fn session(
-        &mut self,
-        kind: u8,
-        id: u32,
-        payload: &[u8],
-    ) -> io::Result<Option<usize>> {
+    fn session(&mut self, kind: u8, id: u32, payload: &[u8]) -> io::Result<Option<usize>> {
         let seq = self.seq(id);
         let padding = padding::session_padding(
             self.pattern.max_end.min(255),
@@ -157,13 +464,13 @@ impl FrameWriter {
     }
 
     /// The session's closing frame, after which its sequence numbers are forgotten.
-    pub(crate) fn close(&mut self, kind: u8, id: u32) -> io::Result<Option<usize>> {
+    fn close(&mut self, kind: u8, id: u32) -> io::Result<Option<usize>> {
         let alone = self.session(kind, id, &[])?;
         self.seqs.remove(&id);
         Ok(alone)
     }
 
-    pub(crate) fn send_data(
+    fn send_data(
         &mut self,
         kind: u8,
         id: u32,
@@ -193,7 +500,7 @@ impl FrameWriter {
     }
 
     /// The data the opening segment does not carry follows it.
-    fn open(&mut self, id: u32, data: Vec<u8>) -> io::Result<Encoded<Out>> {
+    fn open(&mut self, id: u32, data: Vec<u8>) -> io::Result<Encoded> {
         if !meta::separate_open(self.pattern.low_entropy.is_some(), data.len()) {
             let alone = self.session(meta::OPEN_REQUEST, id, &data)?;
             return Ok(Encoded { alone, then: None });
@@ -207,14 +514,14 @@ impl FrameWriter {
     /// Writes `first` and what else is queued, up to [`BATCH`] frames, then flushes. Under a
     /// fragmenting pattern each session segment goes out on its own, split, before the next
     /// frame is stamped and sealed (`pkg/protocol/underlay_stream.go` `writeOneSegment`).
-    /// `wrote` hears the length of each run of bytes written.
-    pub(crate) async fn write_batch<F, V>(
+    /// `wrote` hears of every write that takes bytes.
+    async fn write_batch(
         &mut self,
         sink: &mut BoxWrite,
-        queue: &mut Outbox<F, V>,
-        first: F,
-        mut encode: impl FnMut(&mut Self, F) -> io::Result<Encoded<F>>,
-        wrote: impl Fn(usize),
+        queue: &mut mpsc::Receiver<Out>,
+        first: Out,
+        mut encode: impl FnMut(&mut Self, Out) -> io::Result<Encoded>,
+        wrote: impl Fn(usize) + Send + Sync,
     ) -> io::Result<()> {
         self.batch.clear();
         let mut next = Some(first);
@@ -223,40 +530,31 @@ impl FrameWriter {
             let Encoded { alone, then } = encode(self, frame)?;
             if let Some(start) = alone {
                 let (before, alone) = self.batch.split_at(start);
-                if !before.is_empty() {
-                    sink.write_all(before).await?;
-                    wrote(before.len());
-                }
-                write_fragmented(sink, alone, self.pattern.fragment.max_sleep_ms).await?;
-                wrote(alone.len());
+                write_noting(sink, before, &wrote).await?;
+                write_fragmented(sink, alone, self.pattern.fragment.max_sleep_ms, &wrote).await?;
                 self.batch.clear();
             }
             next = then.or_else(|| {
-                let queued = (taken < BATCH).then(|| queue.try_next()).flatten();
+                let queued = (taken < BATCH).then(|| queue.try_recv().ok()).flatten();
                 taken += 1;
                 queued
             });
         }
-        if !self.batch.is_empty() {
-            sink.write_all(&self.batch).await?;
-            wrote(self.batch.len());
-        }
-        sink.flush().await?;
-        queue.flushed();
-        Ok(())
+        write_noting(sink, &self.batch, &wrote).await?;
+        sink.flush().await
     }
 }
 
 /// What encoding one frame leaves for the writer.
-pub(crate) struct Encoded<F> {
+struct Encoded {
     /// Where the batch's last segment starts, when it is to be written on its own, split.
     alone: Option<usize>,
     /// A frame that must follow this one.
-    then: Option<F>,
+    then: Option<Out>,
 }
 
-impl<F> Encoded<F> {
-    pub(crate) fn alone(alone: Option<usize>) -> Self {
+impl Encoded {
+    fn alone(alone: Option<usize>) -> Self {
         Encoded { alone, then: None }
     }
 }
@@ -265,7 +563,28 @@ pub(crate) fn broken<T>(_: T) -> io::Error {
     io::ErrorKind::BrokenPipe.into()
 }
 
-async fn write_fragmented(sink: &mut BoxWrite, data: &[u8], max_sleep_ms: u32) -> io::Result<()> {
+async fn write_noting(
+    sink: &mut BoxWrite,
+    mut data: &[u8],
+    wrote: &(dyn Fn(usize) + Send + Sync),
+) -> io::Result<()> {
+    while !data.is_empty() {
+        let len = sink.write(data).await?;
+        if len == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        wrote(len);
+        data = data.get(len..).unwrap_or_default();
+    }
+    Ok(())
+}
+
+async fn write_fragmented(
+    sink: &mut BoxWrite,
+    data: &[u8],
+    max_sleep_ms: u32,
+    wrote: &(dyn Fn(usize) + Send + Sync),
+) -> io::Result<()> {
     let total = data.len();
     let min = total.isqrt() + 1;
     let max = min.max(total / 2);
@@ -273,7 +592,7 @@ async fn write_fragmented(sink: &mut BoxWrite, data: &[u8], max_sleep_ms: u32) -
     while !rest.is_empty() {
         let size = rand::rng().random_range(min..=max).min(rest.len());
         let (head, tail) = rest.split_at(size);
-        sink.write_all(head).await?;
+        write_noting(sink, head, wrote).await?;
         if max_sleep_ms > 0 {
             let pause = rand::rng().random_range(0..=max_sleep_ms);
             tokio::time::sleep(Duration::from_millis(u64::from(pause))).await;
@@ -283,97 +602,18 @@ async fn write_fragmented(sink: &mut BoxWrite, data: &[u8], max_sleep_ms: u32) -
     Ok(())
 }
 
-impl Underlay {
-    pub(super) fn start(
-        conn: BoxStream,
-        key: &[u8; 32],
-        user: &str,
-        pattern: Arc<Pattern>,
-        factor: usize,
-        tasks: &Tasks,
-    ) -> Arc<Underlay> {
-        let (out, queue) = mpsc::channel(OUT_QUEUE);
-        let sessions = Sessions::new();
-        let queue = Outbox::new(queue, Arc::clone(&sessions), |id, frame| match frame {
-            CloseFrame::Request => Out::Close { id },
-            CloseFrame::Response => Out::CloseAck { id },
-        });
-        let underlay = Arc::new(Underlay {
-            out,
-            sessions,
-            die: tasks.child_token(),
-            last_used: Mutex::new(Instant::now()),
-            idle_limit: IDLE_BASE + Duration::from_secs(rand::rng().random_range(0..61)),
-            volume_limit: (512u64 << 20) << factor.min(8),
-            bytes: AtomicU64::new(0),
-        });
-        let (source, sink) = conn.into_split();
-        let writer = FrameWriter::new(key, user, pattern);
-        tasks.spawn(write_loop(underlay.clone(), sink, queue, writer));
-        tasks.spawn(read_loop(underlay.clone(), source, *key));
-        underlay
-    }
-
-    pub(super) fn sender(&self) -> mpsc::Sender<Out> {
-        self.out.clone()
-    }
-
-    pub(super) fn is_closed(&self) -> bool {
-        self.die.is_cancelled()
-    }
-
-    pub(super) fn close(&self) {
-        self.die.cancel();
-        self.sessions.end();
-    }
-
-    pub(super) fn usable(&self) -> bool {
-        if self.is_closed() || self.bytes.load(Ordering::Relaxed) > self.volume_limit {
-            return false;
-        }
-        let idle = lock(&self.last_used).elapsed();
-        idle <= self.idle_limit || !self.sessions.none_live()
-    }
-
-    pub(super) fn open_session(&self, id: u32) -> io::Result<mpsc::Receiver<Event>> {
-        let (tx, rx) = mpsc::channel(EVENT_QUEUE);
-        self.sessions.insert(id, tx)?;
-        *lock(&self.last_used) = Instant::now();
-        Ok(rx)
-    }
-
-    pub(super) fn sender_of(&self, id: u32) -> Option<mpsc::Sender<Event>> {
-        self.sessions.get(id)
-    }
-
-    fn idle_expired(&self) -> bool {
-        let idle = lock(&self.last_used).elapsed();
-        idle > self.idle_limit * 2 && self.sessions.none_live()
-    }
-}
-
-async fn run_writer(
-    underlay: &Underlay,
-    sink: &mut BoxWrite,
-    queue: &mut Outbox<Out, mpsc::Sender<Event>>,
+fn encode_out(
     writer: &mut FrameWriter,
-) -> io::Result<()> {
-    while let Some(first) = queue.next().await {
-        writer
-            .write_batch(sink, queue, first, encode_out, |len| {
-                underlay.bytes.fetch_add(len as u64, Ordering::Relaxed);
-            })
-            .await?;
-    }
-    Ok(())
-}
-
-fn encode_out(writer: &mut FrameWriter, frame: Out) -> io::Result<Encoded<Out>> {
+    kinds: &Kinds,
+    sessions: &Sessions,
+    frame: Out,
+) -> io::Result<Encoded> {
     let alone = match frame {
         Out::First { id, data } => return writer.open(id, data),
+        Out::OpenResp { id } => writer.session(meta::OPEN_RESPONSE, id, &[])?,
         Out::Data { id, data } => {
-            let low = writer.low_entropy();
-            writer.send_data(meta::DATA_C2S, id, &data, low)?;
+            let low = writer.low_entropy().filter(|_| sessions.takes_low(id));
+            writer.send_data(kinds.data_out, id, &data, low)?;
             None
         }
         Out::Close { id } => writer.close(meta::CLOSE_REQUEST, id)?,
@@ -382,75 +622,103 @@ fn encode_out(writer: &mut FrameWriter, frame: Out) -> io::Result<Encoded<Out>> 
     Ok(Encoded::alone(alone))
 }
 
-async fn write_loop(
-    underlay: Arc<Underlay>,
-    mut sink: BoxWrite,
-    mut queue: Outbox<Out, mpsc::Sender<Event>>,
-    mut writer: FrameWriter,
-) {
-    let result = tokio::select! {
-        _ = underlay.die.cancelled() => Ok(()),
-        result = run_writer(&underlay, &mut sink, &mut queue, &mut writer) => result,
-    };
-    if let Err(err) = result {
-        tracing::debug!(%err, "mieru: write failed");
-    }
-    underlay.close();
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    /// The peer's bytes do not open under the session key.
+    Crypto,
+    Io(io::Error),
 }
 
-pub(super) struct Reader {
-    io: BoxRead,
-    buf: BytesMut,
+impl From<io::Error> for ReadError {
+    fn from(err: io::Error) -> Self {
+        ReadError::Io(err)
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Crypto => f.write_str("decryption failed"),
+            ReadError::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+pub(crate) async fn fill(
+    io: &mut BoxRead,
+    buf: &mut BytesMut,
+    len: usize,
+    on_read: &(dyn Fn() + Sync),
+) -> io::Result<()> {
+    while buf.len() < len {
+        buf.reserve(len - buf.len());
+        if io.read_buf(buf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        on_read();
+    }
+    Ok(())
+}
+
+pub(crate) struct Reader {
+    pub(crate) io: BoxRead,
+    /// Read from `io` and not yet parsed.
+    pub(crate) buf: BytesMut,
     opener: Opener,
 }
 
-pub(super) struct Segment {
-    pub(super) meta: Meta,
-    pub(super) payload: Vec<u8>,
+pub(crate) struct Segment {
+    pub(crate) meta: Meta,
+    pub(crate) payload: Vec<u8>,
 }
 
 impl Reader {
     pub(super) fn new(io: BoxRead, key: &[u8; 32]) -> Reader {
-        Reader {
-            io,
-            buf: BytesMut::with_capacity(8 * 1024),
-            opener: Opener::new(key),
-        }
+        Self::resume(io, BytesMut::with_capacity(8 * 1024), Opener::new(key))
     }
 
-    async fn fill(&mut self, len: usize) -> io::Result<()> {
-        while self.buf.len() < len {
-            self.buf.reserve(len - self.buf.len());
-            if self.io.read_buf(&mut self.buf).await? == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-        }
-        Ok(())
+    pub(crate) fn resume(io: BoxRead, buf: BytesMut, opener: Opener) -> Reader {
+        Reader { io, buf, opener }
     }
 
-    fn take(&mut self, len: usize) -> BytesMut {
-        self.buf.split_to(len)
+    async fn take(&mut self, len: usize, on_read: &(dyn Fn() + Sync)) -> io::Result<BytesMut> {
+        fill(&mut self.io, &mut self.buf, len, on_read).await?;
+        Ok(self.buf.split_to(len))
     }
 
-    pub(super) async fn segment(&mut self) -> io::Result<Segment> {
+    pub(super) async fn segment(
+        &mut self,
+        on_read: &(dyn Fn() + Sync),
+    ) -> Result<Segment, ReadError> {
         if !self.opener.started() {
-            self.fill(NONCE_LEN + META_LEN + TAG_LEN).await?;
-            let nonce = self.take(NONCE_LEN);
+            fill(
+                &mut self.io,
+                &mut self.buf,
+                NONCE_LEN + META_LEN + TAG_LEN,
+                on_read,
+            )
+            .await?;
+            let nonce = self.buf.split_to(NONCE_LEN);
             self.opener.start(&nonce)?;
         }
-        self.fill(META_LEN + TAG_LEN).await?;
-        let sealed = self.take(META_LEN + TAG_LEN);
-        let meta = Meta::decode(&self.opener.open(&sealed)?)?;
-        let payload = match meta {
+        let sealed = self.take(META_LEN + TAG_LEN, on_read).await?;
+        let plain = self.opener.open(&sealed).map_err(|_| ReadError::Crypto)?;
+        let meta = Meta::decode(&plain)?;
+        let payload = self.body(meta, on_read).await?;
+        Ok(Segment { meta, payload })
+    }
+
+    pub(crate) async fn body(
+        &mut self,
+        meta: Meta,
+        on_read: &(dyn Fn() + Sync),
+    ) -> Result<Vec<u8>, ReadError> {
+        let (prefix, len, suffix, low) = match meta {
             Meta::Session {
                 payload_len,
                 suffix_len,
                 ..
-            } => {
-                let payload = self.payload(usize::from(payload_len), None).await?;
-                self.skip(usize::from(suffix_len)).await?;
-                payload
-            }
+            } => (0, payload_len, suffix_len, None),
             Meta::Data {
                 kind,
                 prefix_len,
@@ -458,125 +726,35 @@ impl Reader {
                 suffix_len,
                 low,
                 ..
-            } => {
-                self.skip(usize::from(prefix_len)).await?;
-                let payload = if meta::is_low_entropy(kind) {
-                    self.payload(usize::from(payload_len), Some(low)).await?
-                } else {
-                    self.payload(usize::from(payload_len), None).await?
-                };
-                self.skip(usize::from(suffix_len)).await?;
-                payload
-            }
+            } => (
+                prefix_len,
+                payload_len,
+                suffix_len,
+                meta::is_low_entropy(kind).then_some(low),
+            ),
         };
-        Ok(Segment { meta, payload })
-    }
-
-    async fn skip(&mut self, len: usize) -> io::Result<()> {
-        if len > 0 {
-            self.fill(len).await?;
-            self.take(len);
-        }
-        Ok(())
+        self.take(usize::from(prefix), on_read).await?;
+        let payload = self.payload(usize::from(len), low, on_read).await?;
+        self.take(usize::from(suffix), on_read).await?;
+        Ok(payload)
     }
 
     async fn payload(
         &mut self,
         len: usize,
         low: Option<meta::LowEntropyMeta>,
-    ) -> io::Result<Vec<u8>> {
+        on_read: &(dyn Fn() + Sync),
+    ) -> Result<Vec<u8>, ReadError> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        self.fill(len + TAG_LEN).await?;
-        let wire = self.take(len + TAG_LEN);
-        let Some(low) = low else {
-            return self.opener.open(&wire);
+        let wire = self.take(len + TAG_LEN, on_read).await?;
+        let opened = match low {
+            Some(low) => self.opener.open(&padding::restore_sealed(&wire, low)?),
+            None => self.opener.open(&wire),
         };
-        let sealed = padding::restore_sealed(&wire, low)?;
-        self.opener.open(&sealed)
+        opened.map_err(|_| ReadError::Crypto)
     }
-}
-
-async fn dispatch(underlay: &Arc<Underlay>, segment: Segment) -> io::Result<()> {
-    let deliver = |target: Option<mpsc::Sender<Event>>, event: Event| async move {
-        if let Some(tx) = target {
-            let _ = tx.send(event).await;
-        }
-    };
-    match segment.meta {
-        Meta::Session { kind, id, .. } => match CloseFrame::decode(kind) {
-            None if kind == meta::OPEN_RESPONSE => {
-                if !segment.payload.is_empty() {
-                    deliver(
-                        underlay.sender_of(id),
-                        Event::Data(Bytes::from(segment.payload)),
-                    )
-                    .await;
-                }
-            }
-            Some(frame) => {
-                deliver(underlay.sessions.peer_close(id, frame), Event::Closed).await;
-            }
-            None => return Err(invalid("unexpected session segment")),
-        },
-        Meta::Data { kind, id, .. } => match kind {
-            meta::DATA_S2C | meta::DATA_S2C_LOW => {
-                if segment.payload.is_empty() {
-                    return Ok(());
-                }
-                if let Some(tx) = underlay.sender_of(id) {
-                    let _ = tx.send(Event::Data(Bytes::from(segment.payload))).await;
-                } else {
-                    let _ = underlay.out.send(Out::Close { id }).await;
-                }
-            }
-            meta::ACK_S2C => {}
-            _ => return Err(invalid("unexpected data segment")),
-        },
-    }
-    Ok(())
-}
-
-async fn read_loop(underlay: Arc<Underlay>, source: BoxRead, key: [u8; 32]) {
-    let mut reader = Reader::new(source, &key);
-    let result: io::Result<()> = async {
-        let mut tick = tokio::time::interval(TICK);
-        loop {
-            if reader.buf.is_empty() {
-                tokio::select! {
-                    _ = underlay.die.cancelled() => return Ok(()),
-                    _ = tick.tick() => {
-                        if underlay.idle_expired() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    read = reader.io.read_buf(&mut reader.buf) => {
-                        if read? == 0 {
-                            return Err(io::ErrorKind::UnexpectedEof.into());
-                        }
-                    }
-                }
-            }
-            let segment = tokio::select! {
-                _ = underlay.die.cancelled() => return Ok(()),
-                segment = reader.segment() => segment?,
-            };
-            underlay
-                .bytes
-                .fetch_add((segment.payload.len() + META_LEN) as u64, Ordering::Relaxed);
-            tokio::select! {
-                _ = underlay.die.cancelled() => return Ok(()),
-                done = dispatch(&underlay, segment) => done?,
-            }
-        }
-    }
-    .await;
-    if let Err(err) = result {
-        tracing::debug!(%err, "mieru: read failed");
-    }
-    underlay.close();
 }
 
 #[cfg(test)]
@@ -584,7 +762,7 @@ mod writer_tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
     use std::sync::atomic::AtomicUsize;
 
@@ -620,17 +798,18 @@ mod writer_tests {
         let mut writer = FrameWriter::new(&[7; 32], "alice", Arc::new(pattern));
         let log = Log::default();
         let mut sink: BoxWrite = Box::new(Writes(log.clone()));
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, mut queue) = mpsc::channel(8);
         let mut frames = frames.into_iter();
         let first = frames.next().unwrap();
         for frame in frames {
             tx.try_send(frame).ok().unwrap();
         }
-        let sessions = Sessions::<()>::new();
-        let mut queue = Outbox::new(rx, sessions, |id, _| Out::Close { id });
+        let sessions = Sessions::new();
+        // Registered as a client session, whose data takes the pattern's low entropy.
+        sessions.insert(1, mpsc::channel(1).0, true).unwrap();
         let encode = |writer: &mut FrameWriter, frame| {
             lock(&log).push(None);
-            encode_out(writer, frame)
+            encode_out(writer, &meta::CLIENT, &sessions, frame)
         };
         writer
             .write_batch(&mut sink, &mut queue, first, encode, |_| {})
@@ -665,7 +844,7 @@ mod writer_tests {
         let source = ByteByByte(std::io::Cursor::new(bytes), taken.clone());
         let mut reader = Reader::new(Box::new(source), &[7; 32]);
         let mut read = Vec::new();
-        while let Ok(segment) = reader.segment().await {
+        while let Ok(segment) = reader.segment(&|| {}).await {
             let (Meta::Session { kind, .. } | Meta::Data { kind, .. }) = segment.meta;
             read.push((kind, segment.payload, taken.load(Ordering::Relaxed)));
         }
@@ -741,11 +920,12 @@ mod writer_tests {
         assert!(log.len() > second + 1);
     }
 
-    /// What an underlay wrote, behind a flush that completes only once let through.
+    /// What an underlay wrote, behind a flush that completes once for each time it is let
+    /// through.
     #[derive(Default)]
     struct Held {
         wire: Vec<u8>,
-        flushes: bool,
+        passes: usize,
         flush: Option<std::task::Waker>,
     }
 
@@ -773,7 +953,8 @@ mod writer_tests {
 
         fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             let mut held = lock(&self.0);
-            if held.flushes {
+            if held.passes > 0 {
+                held.passes -= 1;
                 return Poll::Ready(Ok(()));
             }
             held.flush = Some(cx.waker().clone());
@@ -787,23 +968,39 @@ mod writer_tests {
 
     impl concord_common::Stream for HeldFlush {}
 
-    async fn close_written(held: &Mutex<Held>) {
-        loop {
-            let wire = lock(held).wire.clone();
-            let mut peer = Reader::new(Box::new(std::io::Cursor::new(wire)), &[7; 32]);
-            while let Ok(segment) = peer.segment().await {
-                if matches!(segment.meta, Meta::Session { kind, .. } if kind == meta::CLOSE_REQUEST)
-                {
-                    return;
-                }
+    async fn close_on_wire(held: &Mutex<Held>) -> bool {
+        let wire = lock(held).wire.clone();
+        let mut peer = Reader::new(Box::new(std::io::Cursor::new(wire)), &[7; 32]);
+        while let Ok(segment) = peer.segment(&|| {}).await {
+            if matches!(segment.meta, Meta::Session { kind, .. } if kind == meta::CLOSE_REQUEST) {
+                return true;
             }
-            tokio::task::yield_now().await;
         }
+        false
+    }
+
+    async fn flushing(held: &Mutex<Held>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock(held).flush.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the writer is flushing");
+    }
+
+    fn pass_flush(held: &Mutex<Held>) {
+        let flush = {
+            let mut held = lock(held);
+            held.passes += 1;
+            held.flush.take()
+        };
+        flush.expect("the writer is flushing").wake();
     }
 
     #[tokio::test]
-    async fn an_id_stays_taken_until_its_close_is_flushed() {
-        for shutdown in [true, false] {
+    async fn an_id_stays_taken_until_its_close_is_written() {
+        for (shutdown, full) in [(true, false), (false, false), (false, true)] {
             let tasks = crate::testing::test_tasks();
             let held = Arc::new(Mutex::new(Held::default()));
             let conn = Box::new(HeldFlush(held.clone()));
@@ -814,31 +1011,57 @@ mod writer_tests {
             let mut stream =
                 crate::mieru::stream::MieruStream::new(1, wire, false, events, 1024, vec![0; 8]);
             stream.write_all(&[0; 64]).await.unwrap();
+            // The writer stops in the flush of what came before the close.
+            flushing(&held).await;
             if shutdown {
                 stream.shutdown().await.unwrap();
             }
+            while full && underlay.sender().capacity() > 0 {
+                stream.write_all(&[0]).await.unwrap();
+            }
             drop(stream);
-            tokio::time::timeout(Duration::from_secs(5), close_written(&held))
-                .await
-                .expect("the close is written");
             let taken = underlay.open_session(1).unwrap_err();
-            assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists, "{shutdown}");
+            assert_eq!(
+                taken.kind(),
+                io::ErrorKind::AlreadyExists,
+                "{shutdown} {full}"
+            );
             underlay.open_session(2).unwrap();
 
-            let flush = {
-                let mut held = lock(&held);
-                held.flushes = true;
-                held.flush.take()
-            };
-            flush.expect("the writer is flushing").wake();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while underlay.open_session(1).is_err() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the flushed close frees the id");
+            while !close_on_wire(&held).await {
+                pass_flush(&held);
+                flushing(&held).await;
+            }
+            // The close is encoded and handed over, but its write has not completed.
+            let taken = underlay.open_session(1).unwrap_err();
+            assert_eq!(
+                taken.kind(),
+                io::ErrorKind::AlreadyExists,
+                "{shutdown} {full}"
+            );
+            pass_flush(&held);
+            tokio::task::yield_now().await;
+            underlay.open_session(1).unwrap();
         }
+    }
+
+    #[test]
+    fn a_close_for_no_session_holds_the_id_until_it_is_written() {
+        let sessions = Sessions::new();
+        let events = mpsc::channel(1).0;
+        let insert = || sessions.insert(1, events.clone(), true);
+        assert!(sessions.target_or_owe(1).is_none());
+        assert!(sessions.target_or_owe(1).is_none());
+        assert_eq!(insert().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(sessions.get(1).is_none() && sessions.none_live());
+        sessions.written(1);
+        assert_eq!(insert().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        sessions.written(1);
+        insert().unwrap();
+        // A live session takes the data and owes nothing.
+        assert!(sessions.target_or_owe(1).is_some());
+        assert!(!sessions.release(1, false));
+        insert().unwrap();
     }
 
     #[tokio::test]
@@ -877,6 +1100,25 @@ mod writer_tests {
     }
 
     #[tokio::test]
+    async fn a_shutdown_on_an_ended_underlay_leaves_the_read_to_report_the_loss() {
+        let tasks = crate::testing::test_tasks();
+        let (conn, _peer) = tokio::io::duplex(1024);
+        let pattern = Arc::new(pattern(false, false));
+        let underlay = Underlay::start(Box::new(conn), &[7; 32], "alice", pattern, 1, &tasks);
+        let events = underlay.open_session(1).unwrap();
+        let wire: Arc<dyn Wire> = underlay.clone();
+        let mut stream =
+            crate::mieru::stream::MieruStream::new(1, wire, false, events, 1024, vec![0; 8]);
+        stream.write_all(b"x").await.unwrap();
+        underlay.close();
+        // On this one-thread runtime the writer has not run yet, so its queue is still open.
+        assert!(!underlay.sender().is_closed());
+        stream.shutdown().await.unwrap();
+        let lost = stream.read(&mut [0; 8]).await.unwrap_err();
+        assert_eq!(lost.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test]
     async fn dropping_the_read_half_does_not_seal_writes() {
         let tasks = crate::testing::test_tasks();
         let (conn, _peer) = tokio::io::duplex(64);
@@ -888,9 +1130,8 @@ mod writer_tests {
         let (read, mut write) = concord_common::Stream::into_split(Box::new(stream));
         write.write_all(b"before").await.unwrap();
         drop(read);
-        dispatch(
-            &underlay,
-            Segment {
+        underlay
+            .dispatch(Segment {
                 meta: Meta::Data {
                     kind: meta::DATA_S2C,
                     id: 1,
@@ -904,106 +1145,62 @@ mod writer_tests {
                     low: Default::default(),
                 },
                 payload: vec![0],
-            },
-        )
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         write.write_all(b"after").await.unwrap();
     }
 
     #[tokio::test]
     async fn peer_close_ack_seals_writes_and_retires_the_sequence() {
         let sessions = Sessions::new();
-        sessions.insert(1, ()).unwrap();
-        let (tx, rx) = mpsc::channel(1);
-        let mut queue = Outbox::new(rx, sessions.clone(), |id, frame| match frame {
-            CloseFrame::Request => Out::Close { id },
-            CloseFrame::Response => Out::CloseAck { id },
-        });
+        let events = mpsc::channel(1).0;
+        sessions.insert(1, events.clone(), true).unwrap();
         let mut writer = FrameWriter::new(&[7; 32], "alice", Arc::new(pattern(false, false)));
-        let mut sink: BoxWrite = Box::new(tokio::io::sink());
-        encode_out(
-            &mut writer,
-            Out::First {
-                id: 1,
-                data: vec![],
-            },
-        )
-        .unwrap();
+        let encode = |writer: &mut FrameWriter, frame| {
+            encode_out(writer, &meta::CLIENT, &sessions, frame).unwrap();
+        };
+        let first = Out::First {
+            id: 1,
+            data: vec![],
+        };
+        encode(&mut writer, first);
         assert!(writer.seqs.contains_key(&1));
 
-        assert_eq!(sessions.peer_close(1, CloseFrame::Request), Some(()));
-        let ack = queue.try_next().unwrap();
-        assert!(matches!(ack, Out::CloseAck { id: 1 }));
-        writer
-            .write_batch(&mut sink, &mut queue, ack, encode_out, |_| {})
-            .await
-            .unwrap();
-        assert_eq!(
-            sessions.insert(1, ()).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-
+        let (_events, answer) = sessions.peer_close(1, CloseFrame::Request).unwrap();
+        assert!(answer);
+        let (tx, _rx) = mpsc::channel(1);
         let mut sender = PollSender::new(tx);
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let write = super::super::sessions::poll_send(
-            &*sessions,
-            1,
-            &mut sender,
-            &mut cx,
-            Some(|| Out::Data {
-                id: 1,
-                data: vec![1],
-            }),
-        );
-        while let Some(frame) = queue.try_next() {
-            encode_out(&mut writer, frame).unwrap();
-        }
-        assert!(!writer.seqs.contains_key(&1));
-        assert!(matches!(write, Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe));
-        sessions.release(1, Farewell::Silent);
-        sessions.insert(1, ()).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_dropped_session_holds_its_id_through_both_close_frames() {
-        let sessions = Sessions::new();
-        sessions.insert(1, ()).unwrap();
-        let (_tx, rx) = mpsc::channel(1);
-        let mut queue = Outbox::new(rx, sessions.clone(), |id, frame| (id, frame));
-        sessions.release(1, Farewell::Close);
-        assert_eq!(sessions.peer_close(1, CloseFrame::Request), Some(()));
-        assert!(matches!(queue.try_next(), Some((1, CloseFrame::Request))));
-        queue.flushed();
-        assert_eq!(
-            sessions.insert(1, ()).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert!(matches!(queue.try_next(), Some((1, CloseFrame::Response))));
-        queue.flushed();
-        sessions.insert(1, ()).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_marked_close_follows_what_was_queued_before_it() {
-        let (tx, rx) = mpsc::channel(2);
-        let sessions = Sessions::new();
-        let mut outbox = Outbox::new(rx, sessions.clone(), |id, _| id);
-        let close = |id| {
-            sessions.insert(id, ()).unwrap();
-            sessions.close(id, Farewell::Close).unwrap();
+        assert!(sender.poll_reserve(&mut cx).is_ready());
+        let data = Out::Data {
+            id: 1,
+            data: vec![1],
         };
-        tx.try_send(1).unwrap();
-        tx.try_send(2).unwrap();
-        close(10);
-        assert_eq!(outbox.try_next(), Some(1));
-        tx.try_send(3).unwrap();
-        for expected in [2, 10, 3] {
-            assert_eq!(outbox.try_next(), Some(expected));
-        }
-        close(11);
-        drop(tx);
-        assert_eq!(outbox.next().await, Some(11));
-        assert_eq!(outbox.next().await, None);
+        let write = sessions.submit(1, &mut sender, Some(data));
+        assert_eq!(write.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+
+        encode(&mut writer, Out::CloseAck { id: 1 });
+        assert!(!writer.seqs.contains_key(&1));
+        sessions.written(1);
+        assert!(!sessions.release(1, false));
+        sessions.insert(1, events.clone(), true).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_session_holds_its_id_through_both_close_frames() {
+        let sessions = Sessions::new();
+        let events = mpsc::channel(1).0;
+        let insert = || sessions.insert(1, events.clone(), true);
+        insert().unwrap();
+        assert!(sessions.release(1, true));
+        assert!(matches!(
+            sessions.peer_close(1, CloseFrame::Request),
+            Some((_, true))
+        ));
+        sessions.written(1);
+        assert_eq!(insert().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        sessions.written(1);
+        insert().unwrap();
     }
 }

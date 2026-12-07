@@ -74,19 +74,14 @@ impl Trojan {
         &self,
         mut stream: BoxStream,
     ) -> Option<(Option<Arc<str>>, u8, Address, BoxStream)> {
-        let mut salt: Option<([u8; 32], usize, &SaltFilter)> = None;
+        let mut salt = None;
         let stream = match &self.ss {
             Some(SsOption { layer, salts }) => {
                 let salt_len = layer.salt_len();
-                let stream = if salt_len > 0 && salt_len <= 32 {
+                let stream = if salt_len > 0 {
                     let mut buf = vec![0u8; salt_len];
                     stream.read_exact(&mut buf).await.ok()?;
-                    if salts.seen(&buf) {
-                        return None;
-                    }
-                    let mut copy = [0u8; 32];
-                    copy.get_mut(..salt_len)?.copy_from_slice(&buf);
-                    salt = Some((copy, salt_len, salts));
+                    salt = Some((buf.clone(), salts));
                     Box::new(PeekedStream::new(buf, stream)) as BoxStream
                 } else {
                     stream
@@ -97,8 +92,8 @@ impl Trojan {
         };
         let mut buffered = BufReader::with_capacity(512, stream);
         let (user, command, dst) = self.request(&mut buffered).await?;
-        if let Some((bytes, len, salts)) = salt
-            && !salts.record(bytes.get(..len)?)
+        if let Some((salt, salts)) = salt
+            && !salts.record(&salt)
         {
             return None;
         }
@@ -335,20 +330,6 @@ mod tests {
         near.write_all(&captured).await.unwrap();
         drop(near);
         assert!(reloaded.open_request(Box::new(far)).await.is_none());
-
-        // A recorded salt is refused as soon as it is read, before anything follows it.
-        let (mut near, far) = tokio::io::duplex(4096);
-        near.write_all(captured.get(..16).unwrap_or_default())
-            .await
-            .unwrap();
-        let early = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            reloaded.open_request(Box::new(far)),
-        )
-        .await
-        .expect("the salt alone is enough to refuse");
-        assert!(early.is_none());
-        drop(near);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::util::lock;
 /// or when a stream they carried finishes.
 pub(super) struct Pool {
     all: Mutex<Live>,
-    disable_reuse: bool,
+    pub(super) disable_reuse: bool,
     min_idle: usize,
     cleaner: Mutex<Option<JoinHandle<()>>>,
     pub(super) tasks: Tasks,
@@ -93,11 +93,7 @@ impl Pool {
         true
     }
 
-    pub(super) fn return_idle(&self, seq: u64, close: impl FnOnce()) {
-        if self.disable_reuse {
-            close();
-            return;
-        }
+    pub(super) fn return_idle(&self, seq: u64) {
         let mut all = lock(&self.all);
         if let Some(session) = all.sessions.get(&seq).filter(|s| !s.is_closed()).cloned() {
             all.idle.push((session, Instant::now()));
@@ -188,7 +184,7 @@ mod tests {
         let newer = Session::start(Box::new(near), 2, &pool, padding, "");
         for session in [&newer, &older] {
             assert!(pool.register(session.clone(), pool.ticket()));
-            pool.return_idle(session.client_seq(), || session.close());
+            pool.return_idle(session.client_seq());
         }
         assert_eq!(pool.take_idle().unwrap().client_seq(), 2);
         assert_eq!(pool.take_idle().unwrap().client_seq(), 1);
@@ -207,12 +203,12 @@ mod tests {
         }
 
         let timeout = Duration::from_secs(60);
-        pool.return_idle(older.client_seq(), || older.close());
+        pool.return_idle(older.client_seq());
         lock(&pool.all).idle[0].1 = Instant::now() - timeout - Duration::from_secs(1);
         pool.clean(timeout);
         assert!(!older.is_closed(), "the pool floor keeps the older session");
 
-        pool.return_idle(newer.client_seq(), || newer.close());
+        pool.return_idle(newer.client_seq());
         pool.clean(timeout);
         assert!(
             !older.is_closed(),
@@ -230,10 +226,10 @@ mod tests {
         let ticket = pool.ticket();
         let session = Session::start(Box::new(near), 1, &pool, padding, "");
         assert!(pool.register(session.clone(), ticket));
-        pool.return_idle(session.client_seq(), || session.close());
+        pool.return_idle(session.client_seq());
         pool.close_all();
         assert!(pool.take_idle().is_none());
-        pool.return_idle(session.client_seq(), || session.close());
+        pool.return_idle(session.client_seq());
         assert!(pool.take_idle().is_none());
     }
 

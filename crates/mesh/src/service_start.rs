@@ -288,7 +288,6 @@ pub(crate) fn node_config(spec: &TailscaleSpec) -> String {
         "exit_node": ts.exit_node,
         "exit_node_allow_lan_access": ts.exit_node_allow_lan_access,
         "via": !ts.dialer_proxy.is_empty(),
-        "netmap": true,
         "extra_root_cas": spec
             .custom_root_cas()
             .iter()

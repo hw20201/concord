@@ -204,62 +204,51 @@ impl ConnAuth {
     }
 }
 
-enum ConnPhase {
-    Initial {
-        permit: OwnedQuotaGuard,
-        deadline: Instant,
-    },
-    InitialChallenged {
-        permit: OwnedQuotaGuard,
-        deadline: Instant,
-    },
-    KeepAlive,
-    KeepAliveChallenged {
-        deadline: Instant,
-    },
+/// The handshake permit and deadline a connection holds before its first request is handed
+/// on: a plain request gives the permit up on entering forward or upgrade, CONNECT once its
+/// 200 is written. `idle` is whether the keep-alive idle limit applies to the next head.
+struct ConnPhase {
+    permit: Option<OwnedQuotaGuard>,
+    deadline: Option<Instant>,
+    idle: bool,
 }
 
 impl ConnPhase {
-    fn auth_deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Initial { deadline, .. }
-            | Self::InitialChallenged { deadline, .. }
-            | Self::KeepAliveChallenged { deadline } => Some(*deadline),
-            Self::KeepAlive => None,
+    fn initial(permit: OwnedQuotaGuard, deadline: Instant) -> Self {
+        Self {
+            permit: Some(permit),
+            deadline: Some(deadline),
+            idle: false,
+        }
+    }
+
+    fn keep_alive() -> Self {
+        Self {
+            permit: None,
+            deadline: None,
+            idle: true,
         }
     }
 
     fn head_deadline(&self, now: Instant) -> Instant {
-        self.auth_deadline().unwrap_or(now + HANDSHAKE_TIMEOUT)
+        self.deadline.unwrap_or(now + HANDSHAKE_TIMEOUT)
     }
 
     fn idle_until(&self, now: Instant) -> Option<Instant> {
-        match self {
-            Self::Initial { .. } => None,
-            Self::InitialChallenged { deadline, .. } | Self::KeepAliveChallenged { deadline } => {
-                Some((now + KEEP_ALIVE_IDLE).min(*deadline))
-            }
-            Self::KeepAlive => Some(now + KEEP_ALIVE_IDLE),
-        }
+        self.idle.then(|| {
+            let until = now + KEEP_ALIVE_IDLE;
+            self.deadline.map_or(until, |deadline| until.min(deadline))
+        })
     }
 
-    fn into_challenged(self, now: Instant) -> Self {
-        match self {
-            Self::Initial { permit, deadline } | Self::InitialChallenged { permit, deadline } => {
-                Self::InitialChallenged { permit, deadline }
-            }
-            Self::KeepAlive => Self::KeepAliveChallenged {
-                deadline: now + HANDSHAKE_TIMEOUT,
-            },
-            Self::KeepAliveChallenged { deadline } => Self::KeepAliveChallenged { deadline },
-        }
+    fn into_challenged(mut self, now: Instant) -> Self {
+        self.idle = true;
+        self.deadline.get_or_insert(now + HANDSHAKE_TIMEOUT);
+        self
     }
 
     fn take_or_acquire_permit(self, quota: &Arc<Quota>) -> Option<OwnedQuotaGuard> {
-        match self {
-            Self::Initial { permit, .. } | Self::InitialChallenged { permit, .. } => Some(permit),
-            Self::KeepAlive | Self::KeepAliveChallenged { .. } => quota.try_acquire_owned(1),
-        }
+        self.permit.or_else(|| quota.try_acquire_owned(1))
     }
 }
 
@@ -335,10 +324,7 @@ async fn serve_session<S: Stream>(
         upstreams,
         auth: ConnAuth::initial(creds),
     };
-    let mut phase = ConnPhase::Initial {
-        permit,
-        deadline: Instant::now() + HANDSHAKE_TIMEOUT,
-    };
+    let mut phase = ConnPhase::initial(permit, Instant::now() + HANDSHAKE_TIMEOUT);
 
     loop {
         let head = match read_next_request_head(&mut session, &phase).await {
@@ -375,7 +361,7 @@ async fn serve_session<S: Stream>(
             connect(&ctx, session, peer, head, permit).await;
             return;
         }
-        phase = ConnPhase::KeepAlive;
+        phase = ConnPhase::keep_alive();
         let request = Request {
             head,
             framing,
@@ -919,10 +905,14 @@ mod tests {
             client.write_all(get.as_bytes()).await.unwrap();
             let response = async {
                 let mut buffered = BytesMut::new();
-                let reply = head::read_response_head(client, &mut buffered)
-                    .await
-                    .unwrap()
-                    .expect("expected a complete response");
+                let (reply, _) = head::read_response_head_bounded(
+                    client,
+                    &mut buffered,
+                    head::MAX_RESPONSE_HEAD,
+                )
+                .await
+                .unwrap()
+                .expect("expected a complete response");
                 assert_eq!(reply.status, 200);
                 if buffered.len() < 2 {
                     let mut rest = [0; 2];
@@ -1078,7 +1068,11 @@ mod tests {
             auth: ConnAuth::Open(Client::default()),
         };
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let phase = ConnPhase::KeepAliveChallenged { deadline };
+        let phase = ConnPhase {
+            permit: None,
+            deadline: Some(deadline),
+            idle: true,
+        };
         tokio::time::advance(HANDSHAKE_TIMEOUT).await;
         let err = read_next_request_head(&mut session, &phase)
             .await

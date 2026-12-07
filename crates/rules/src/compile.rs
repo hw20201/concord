@@ -14,6 +14,7 @@ use indexmap::IndexMap;
 use crate::Behavior;
 use crate::eval::{GeoIpSource, Node, PortKind, ProcessMode, inbound_bit};
 use crate::geo::{GeoError, GeoFile};
+use crate::payload::cond_payload;
 use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
 use crate::ruleset::RuleSetHandle;
 use crate::runs::{CompiledUrl, UrlNode, UrlSlots};
@@ -75,18 +76,12 @@ impl Loc<'_> {
     }
 }
 
-enum CompileMode<'s> {
-    Program(&'s mut UrlSlots, ProgramScope<'s>),
-    Classical,
-}
+type RuleSetUse = (Arc<RuleSetHandle>, bool, bool);
 
-impl CompileMode<'_> {
-    fn section(&self) -> Cow<'static, str> {
-        match self {
-            Self::Program(_, scope) => scope.section(),
-            Self::Classical => Cow::Borrowed("classical"),
-        }
-    }
+enum CompileMode<'s> {
+    /// The URL slots and the rule sets the program depends on.
+    Program(&'s mut UrlSlots, &'s mut Vec<RuleSetUse>),
+    Classical,
 }
 
 struct Cx<'e> {
@@ -96,8 +91,8 @@ struct Cx<'e> {
     sub_ids: HashMap<&'e str, u32>,
     empty_sub: u32,
     demands: Demands,
-    rule_sets: Vec<(Arc<RuleSetHandle>, bool, bool)>,
     mode: CompileMode<'e>,
+    scope: ProgramScope<'e>,
     deferred_geo: Vec<GeoFile>,
     scripts: Vec<Box<str>>,
 }
@@ -111,8 +106,8 @@ impl<'e> Cx<'e> {
             sub_ids: HashMap::new(),
             empty_sub: 0,
             demands: Demands::default(),
-            rule_sets: Vec::new(),
             mode,
+            scope: ProgramScope::Main,
             deferred_geo: Vec::new(),
             scripts: Vec::new(),
         }
@@ -122,8 +117,11 @@ impl<'e> Cx<'e> {
         matches!(self.mode, CompileMode::Program(..))
     }
 
-    fn allows_rule_set(&self, behavior: Behavior) -> bool {
-        behavior != Behavior::Classical || self.is_program()
+    fn section(&self) -> Cow<'static, str> {
+        match self.mode {
+            CompileMode::Program(..) => self.scope.section(),
+            CompileMode::Classical => Cow::Borrowed("classical"),
+        }
     }
 
     fn add_url_leaf(&mut self, url: CompiledUrl, loc: &Loc<'_>) -> Result<UrlNode, CompileError> {
@@ -140,6 +138,12 @@ impl<'e> Cx<'e> {
         }
     }
 
+    fn use_rule_set(&mut self, used: RuleSetUse) {
+        if let CompileMode::Program(_, uses) = &mut self.mode {
+            uses.push(used);
+        }
+    }
+
     fn rule_set(&self, name: &str, loc: &Loc<'_>) -> Result<Arc<RuleSetHandle>, CompileError> {
         let handle = self
             .env
@@ -151,7 +155,7 @@ impl<'e> Cx<'e> {
                 line: loc.line.to_string(),
                 name: name.to_string(),
             })?;
-        if !self.allows_rule_set(handle.behavior()) {
+        if handle.behavior() == Behavior::Classical && !self.is_program() {
             return Err(loc.invalid("classical rule sets cannot reference classical rule sets"));
         }
         Ok(handle.clone())
@@ -231,7 +235,8 @@ fn compile_from<D: Borrow<RuleDef>>(
         .unknown_sub_rule(&rule.target),
     })?;
     let mut url_slots = UrlSlots::default();
-    let mode = CompileMode::Program(&mut url_slots, ProgramScope::Main);
+    let mut rule_sets = Vec::new();
+    let mode = CompileMode::Program(&mut url_slots, &mut rule_sets);
     let mut cx = Cx::new(env, mode);
     for (id, name) in sub_rules.keys().enumerate() {
         cx.sub_ids.insert(name, id as u32);
@@ -240,36 +245,39 @@ fn compile_from<D: Borrow<RuleDef>>(
     let mut progs = Vec::with_capacity(sub_rules.len() + 2);
     progs.push(compile_list(&mut cx, rules)?);
     for (name, list) in sub_rules {
-        let sub = ProgramScope::SubRule(name);
-        let CompileMode::Program(_, scope) = &mut cx.mode else {
-            unreachable!()
-        };
-        *scope = sub;
-        progs.push(compile_list(&mut cx, validated(list, sub))?);
+        let scope = ProgramScope::SubRule(name);
+        cx.scope = scope;
+        progs.push(compile_list(&mut cx, validated(list, scope))?);
     }
     progs.push(Default::default());
+    let Cx {
+        targets,
+        demands,
+        deferred_geo,
+        scripts,
+        ..
+    } = cx;
     let mut classical: Vec<Arc<RuleSetHandle>> = Vec::new();
-    for (handle, _, _) in &cx.rule_sets {
+    for (handle, _, _) in &rule_sets {
         if handle.behavior() == Behavior::Classical
             && !classical.iter().any(|known| Arc::ptr_eq(known, handle))
         {
             classical.push(handle.clone());
         }
     }
-    let pass_target = cx
-        .targets
+    let pass_target = targets
         .iter()
         .position(|name| &**name == "PASS")
         .map(|i| i as u16);
     Ok(RouteProgram {
         progs: progs.into_boxed_slice(),
         sub_rule_names: sub_rules.keys().map(|name| name.as_str().into()).collect(),
-        targets: cx.targets.into_boxed_slice(),
-        rule_sets: cx.rule_sets.into_boxed_slice(),
+        targets: targets.into_boxed_slice(),
+        rule_sets: rule_sets.into_boxed_slice(),
         classical: classical.into_boxed_slice(),
-        demands: cx.demands,
-        deferred_geo: cx.deferred_geo.into_boxed_slice(),
-        scripts: cx.scripts.into_boxed_slice(),
+        demands,
+        deferred_geo: deferred_geo.into_boxed_slice(),
+        scripts: scripts.into_boxed_slice(),
         url_set: url_slots.build().map_err(|err| CompileError::Invalid {
             section: err.section,
             index: err.index,
@@ -294,7 +302,7 @@ fn rule_target<'a>(
         // mihomo lets a top-level SUB-RULE aimed at a proxy fall back to an empty list.
         Cond::SubRule(inner) => {
             resolve_sub_target(cx.sub_ids.get(name.as_str()).copied(), cx.empty_sub, || {
-                matches!(cx.mode, CompileMode::Program(_, ProgramScope::Main)) && known()
+                cx.is_program() && matches!(cx.scope, ProgramScope::Main) && known()
             })
             .map(|id| Some((inner.as_ref(), id)))
             .ok_or_else(|| loc.unknown_sub_rule(name))
@@ -373,21 +381,21 @@ fn node_for_cond(
 ) -> Result<Node, CompileError> {
     Ok(match cond {
         Cond::Match => Node::Match,
-        Cond::Domain(p) => {
+        Cond::Domain(_) => {
             cx.demands.domain = true;
-            Node::Domain(p.to_lowercase().into())
+            Node::Domain(cond_payload(cond).into())
         }
-        Cond::DomainSuffix(p) => {
+        Cond::DomainSuffix(_) => {
             cx.demands.domain = true;
-            Node::Suffix(p.to_lowercase().into())
+            Node::Suffix(cond_payload(cond).into())
         }
-        Cond::DomainKeyword(p) => {
+        Cond::DomainKeyword(_) => {
             cx.demands.domain = true;
-            Node::Keyword(p.to_lowercase().into())
+            Node::Keyword(cond_payload(cond).into())
         }
-        Cond::DomainWildcard(p) => {
+        Cond::DomainWildcard(_) => {
             cx.demands.domain = true;
-            Node::Wildcard(p.to_lowercase().into_bytes().into())
+            Node::Wildcard(cond_payload(cond).into_bytes().into())
         }
         Cond::DomainRegex(p) => {
             cx.demands.domain = true;
@@ -500,7 +508,7 @@ fn node_for_cond(
             cx.demands.domain = true;
             ip_view(cx, src, resolves && !src);
             let handle = cx.rule_set(name, loc)?;
-            cx.rule_sets.push((handle.clone(), src, resolves && !src));
+            cx.use_rule_set((handle.clone(), src, resolves && !src));
             Node::RuleSet {
                 handle,
                 src,

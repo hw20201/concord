@@ -491,6 +491,65 @@ fn classical_entries_lost_to_a_missing_geo_file_are_reported() {
 }
 
 #[test]
+fn a_classical_entry_that_does_not_compile_is_left_out_alone() {
+    let oversized = r"(?:\w{500}){500}";
+    assert!(concord_config::mitm::check_pattern(oversized).is_ok());
+    for merge in [1, 2, 1000] {
+        let mut env = env();
+        env.merge_min = merge;
+        let entries: Vec<String> = [
+            "DOMAIN-SUFFIX,example.com",
+            &format!("URL-REGEX,{oversized}"),
+            &format!("AND,((URL-REGEX,/ok),(URL-REGEX,{oversized}))"),
+            "DOMAIN-SUFFIX,example.org",
+        ]
+        .map(String::from)
+        .into();
+        let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &env);
+        assert_eq!(parsed.set.count(), 2, "merge={merge}");
+        assert_eq!(parsed.warnings.len(), 2, "merge={merge}");
+        assert!(
+            parsed.warnings[0].contains("URL-REGEX"),
+            "{:?}",
+            parsed.warnings
+        );
+        assert!(parsed.warnings[1].contains("AND"), "{:?}", parsed.warnings);
+        assert!(!parsed.set.demands().http, "merge={merge}");
+        assert!(host_matches(&parsed.set, "a.example.com"), "merge={merge}");
+        assert!(host_matches(&parsed.set, "example.org"), "merge={merge}");
+    }
+}
+
+#[test]
+fn classical_warnings_follow_the_input_order() {
+    let oversized = r"(?:\w{500}){500}";
+    let mut entries: Vec<String> = [
+        "DOMAIN,ok.test",
+        "AND,((SCRIPT,ads),(DOMAIN,a.test))",
+        "MATCH,DIRECT",
+        "GEOSITE,cn",
+        "FOO,bar",
+        "IP-ASN,13335",
+        "RULE-SET,x",
+        "DOMAIN,ok2.test",
+    ]
+    .map(String::from)
+    .into();
+    entries.insert(4, format!("URL-REGEX,{oversized}"));
+    entries.insert(6, format!("OR,((URL-REGEX,/ok),(URL-REGEX,{oversized}))"));
+    let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &env());
+    let bad: Vec<&String> = entries
+        .iter()
+        .filter(|entry| !entry.ends_with("ok.test") && !entry.ends_with("ok2.test"))
+        .collect();
+    assert_eq!(parsed.set.count(), 2);
+    assert_eq!(parsed.warnings.len(), bad.len(), "{:?}", parsed.warnings);
+    for (warning, entry) in parsed.warnings.iter().zip(bad) {
+        assert!(warning.contains(entry.as_str()), "{warning} vs {entry}");
+    }
+}
+
+#[test]
 fn classical_sets_skip_what_does_not_parse() {
     let limit = concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
     let parsed = RuleSet::parse_bounded(

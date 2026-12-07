@@ -48,9 +48,9 @@ async fn watchdog_critical_evicts_the_production_smux_session_and_allows_a_new_o
         CoreOptions::default(),
     )
     .await;
-    let source = ControllableSource::new(AvailableSupport::Unsupported, sample(10 * MIB, None));
+    let source = ControllableSource::new(false, sample(10 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
-    watchdog.configure(limit(100 * MIB));
+    watchdog.apply(Some(limit(100 * MIB)));
     let runtime = fx.engine.shared.tunnel.runtime().unwrap();
     let outbound = match runtime.outbounds.node("muxnode").unwrap() {
         concord_group::Node::Leaf(leaf) => leaf.outbound().clone(),
@@ -80,7 +80,7 @@ async fn watchdog_critical_evicts_the_production_smux_session_and_allows_a_new_o
         .unwrap();
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
     drop(second);
-    watchdog.stop_for_listeners();
+    watchdog.stop();
     finish_tasks(tracker).await;
     fx.engine.shutdown().await;
     server.abort();
@@ -90,9 +90,9 @@ async fn watchdog_critical_evicts_the_production_smux_session_and_allows_a_new_o
 async fn first_sample_waits_minimum_interval_and_external_pressure_wakes_the_sampler() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new_async().await;
-    let source = ControllableSource::new(AvailableSupport::Unsupported, sample(10 * MIB, None));
+    let source = ControllableSource::new(false, sample(10 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
-    watchdog.configure(limit(100 * MIB));
+    watchdog.apply(Some(limit(100 * MIB)));
     tokio::task::yield_now().await;
     tokio::time::advance(MIN_INTERVAL - Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
@@ -109,7 +109,7 @@ async fn first_sample_waits_minimum_interval_and_external_pressure_wakes_the_sam
         concord_common::pressure::memory_pressure(),
         MemoryPressure::Warning
     );
-    watchdog.stop_for_listeners();
+    watchdog.stop();
     finish_tasks(tracker).await;
     fx.engine.shutdown().await;
 }
@@ -218,12 +218,12 @@ async fn watchdog_closes_connections_resets_outbounds_clears_dns_and_drains_pool
 
     let resets = fx.install_spy_outbounds();
     let tun_pool = concord_tun::testing::registered_chunk_pool();
-    let source = ControllableSource::new(AvailableSupport::Unsupported, sample(10 * MIB, None));
+    let source = ControllableSource::new(false, sample(10 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
     let (record, _registration) = fx.register_conn();
     let closing = fx.engine.table.closing();
     seed_all_pools(&tun_pool);
-    watchdog.configure(limit(100 * MIB));
+    watchdog.apply(Some(limit(100 * MIB)));
 
     *lock(&source.current) = sample(96 * MIB, None);
     watchdog.notify_external_pressure();
@@ -233,7 +233,7 @@ async fn watchdog_closes_connections_resets_outbounds_clears_dns_and_drains_pool
     assert!(record.is_closed());
     assert!(resets.load(Ordering::SeqCst) > 0);
     assert_all_pools_drained(&tun_pool);
-    watchdog.stop_for_listeners();
+    watchdog.stop();
     finish_tasks(tracker).await;
 
     tokio::time::timeout(PATIENCE, dns_closed.notified())

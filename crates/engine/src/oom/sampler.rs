@@ -37,10 +37,10 @@ pub(super) async fn run_loop(args: RunArgs) {
         }
         let sample = args.source.sample();
         let pressure = &args.host.pressure;
-        let Some((connections, outcome)) = pressure.with_watchdog_action(&args.stop, |state| {
+        let Some((connections, outcome)) = pressure.with_watchdog_action(&args.stop, |levels| {
             let connections = args.host.table.len();
             let outcome = core.tick(Instant::now(), sample, connections);
-            pressure.write_watchdog_locked(state, outcome.pressure);
+            pressure.write_watchdog_locked(levels, outcome.pressure);
             args.host.apply_outcome(outcome);
             (connections, outcome)
         }) else {

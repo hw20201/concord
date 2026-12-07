@@ -4,7 +4,9 @@ use concord_common::options::{CONGESTION_CONTROLLERS, FindProcessMode, LogLevel,
 
 use crate::dns::{CacheAlgorithm, EnhancedMode, FakeIpFilterMode};
 use crate::keys;
-use crate::proxy::{NowhereCipher, T0_PROXY_TYPES, T1_PROXY_TYPES, T2_PROXY_TYPES};
+use crate::proxy::{
+    NowhereCipher, NowhereMorphGrade, T0_PROXY_TYPES, T1_PROXY_TYPES, T2_PROXY_TYPES,
+};
 use crate::rule::{T0_RULE_TYPES, T1_RULE_TYPES};
 
 fn tiers(t0: &[&str], t1: &[&str], t2: &[&str]) -> Value {
@@ -77,6 +79,7 @@ pub fn config_schema() -> Value {
         json!({
             "ip-stack.congestion-controller": CONGESTION_CONTROLLERS,
             "nowhere.cipher": names(&NowhereCipher::ALL, NowhereCipher::as_str),
+            "nowhere.grade": names(&NowhereMorphGrade::ALL, NowhereMorphGrade::as_str),
         }),
     );
     schema.insert(

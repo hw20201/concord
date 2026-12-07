@@ -2,9 +2,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::Map;
-use crate::crypt;
 use crate::error::{ConfigError, Result};
-use crate::raw::{expect_strings, parse_raw_with_key};
+use crate::raw::{expect_strings, parse_encrypted_document, parse_raw_with_key};
 use crate::rule::RuleLines;
 use crate::yaml::{self, ParsedDocument};
 
@@ -107,10 +106,7 @@ fn rules_after(added: Option<Value>, profile: RuleLines) -> Result<RuleLines> {
 }
 
 fn value_after(added: Option<Value>, profile: Value) -> Result<Value> {
-    if no_rules(added.as_ref()) {
-        return Ok(profile);
-    }
-    let Some(added) = added else {
+    let Some(added) = added.filter(|added| !no_rules(Some(added))) else {
         return Ok(profile);
     };
     match (added, profile) {
@@ -130,11 +126,7 @@ pub fn merge_document(
     overlay: &str,
     age_secret_key: Option<&str>,
 ) -> Result<ParsedDocument> {
-    let keys: Vec<&str> = age_secret_key.into_iter().collect();
-    let plain = crypt::decrypt_config(profile, &keys)?;
-    let text = std::str::from_utf8(&plain)
-        .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))?;
-    let mut merged = yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text))?;
+    let mut merged = parse_encrypted_document(profile, age_secret_key)?;
     let overlay = yaml::parse_document(overlay.strip_prefix('\u{feff}').unwrap_or(overlay))?;
     let mut root = overlay.root;
     for key in PROFILE_SECTIONS {
@@ -300,6 +292,20 @@ rules:
         assert_eq!(again.rules.len(), 4);
         assert_eq!(again.proxies.len(), 2);
         assert_eq!(again.proxies[1]["reality-opts"]["short-id"], "0123");
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_key() {
+        let profile =
+            "\u{feff}proxies:\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1080}\n";
+        assert_eq!(merged(profile.as_bytes(), "").unwrap().proxies.len(), 1);
+        assert_eq!(
+            parse_raw_with_key(profile.as_bytes(), None)
+                .unwrap()
+                .proxies
+                .len(),
+            1
+        );
     }
 
     #[test]

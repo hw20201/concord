@@ -110,7 +110,7 @@ func (n *node) request(raw []byte) (_ []byte, err error) {
 	}()
 	switch req.Op {
 	case "set_exit_node":
-		return []byte("{}"), n.backend.setExitNode(ctx, strings.TrimSpace(req.ExitNode))
+		return []byte("{}"), n.backend.setExitNode(ctx, req.ExitNode)
 	case "logout":
 		return []byte("{}"), n.backend.logout(ctx)
 	case "ping":
@@ -166,10 +166,6 @@ func (n *node) ping(ctx context.Context, addr string) ([]byte, error) {
 }
 
 func (n *node) traffic(ctx context.Context) ([]byte, error) {
-	if !n.trafficBusy.CompareAndSwap(false, true) {
-		return nil, errors.New("traffic sample already in progress")
-	}
-	defer n.trafficBusy.Store(false)
 	status, err := n.backend.status(ctx)
 	if err != nil {
 		return nil, err

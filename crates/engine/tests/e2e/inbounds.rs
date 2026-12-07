@@ -1571,6 +1571,45 @@ async fn shadowquic_listener_serves_concord_clients_and_falls_back_strangers() {
     rig.engine.shutdown().await;
 }
 
+// Linux routes all of 127.0.0.0/8 to loopback, so a reply's default source is another address.
+#[cfg(all(feature = "server", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadowquic_wildcard_listener_answers_a_stranger_from_the_address_it_reached() {
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let echo = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+            let _ = upstream.send_to(&buf[..n], peer).await;
+        }
+    });
+    let port = port_to_bind_later();
+    let rig = Rig::new();
+    let yaml = format!(
+        "listeners:\n\
+         \x20 - {{name: in-sq, type: shadowquic, listen: 0.0.0.0, port: {port}, users: [{{username: u, password: p}}], alpn: [h3], jls-upstream: {{addr: '{upstream_addr}', sni: sq.test, proxy: DIRECT}}}}\n\
+         rules:\n\
+         \x20 - IN-TYPE,INNER,DIRECT\n\
+         \x20 - MATCH,REJECT\n"
+    );
+    rig.apply(&yaml).await.unwrap();
+    rig.engine.start_listeners().await;
+    assert_eq!(rig.engine.faults(), []);
+
+    let stranger = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let reached = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port));
+    stranger.send_to(b"STRANGER", reached).await.unwrap();
+    let mut buf = [0u8; 64];
+    let (n, from) = timeout(Duration::from_secs(5), stranger.recv_from(&mut buf))
+        .await
+        .expect("stranger UDP fallback timed out")
+        .unwrap();
+    assert_eq!((&buf[..n], from), (b"STRANGER".as_slice(), reached));
+
+    echo.abort();
+    rig.engine.shutdown().await;
+}
+
 #[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shadowquic_multi_port_fallback_nat_rebinding_and_bulk_upload() {

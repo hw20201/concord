@@ -3,7 +3,6 @@
 
 mod auth;
 mod packet;
-mod session_io;
 mod stream;
 mod udp_session;
 
@@ -21,12 +20,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub(crate) use self::auth::Replays;
 use self::auth::Users;
 use self::packet::MieruUdp;
-use self::session_io::ServerStream;
 use self::stream::MieruTcp;
 use super::{ServerError, packets};
 use crate::addr_codec::SOCKS;
 use crate::dgram::StreamSession;
 use crate::mieru::pattern::Pattern;
+use crate::mieru::stream::MieruStream;
 use crate::mieru::{CONNECT, UDP_ASSOCIATE, udp};
 
 /// `enfein/mieru/v3` `apis/server/server.go:141`.
@@ -76,7 +75,7 @@ pub(super) fn build(server: &MieruServer, kept: &Arc<Replays>) -> Result<Protoco
 }
 
 struct Association {
-    stream: ServerStream,
+    stream: MieruStream,
     dst: Address,
     inbound: InboundInfo,
 }
@@ -85,7 +84,7 @@ struct Association {
 /// does (`listener/mieru/server.go:19-86`; mieru leaves the reply to its application), and
 /// hands a `CONNECT` flow to the tunnel. A UDP association is the underlay's to serve.
 async fn accept_session(
-    mut stream: ServerStream,
+    mut stream: MieruStream,
     user: Arc<str>,
     peer: Peer,
     cx: &InboundCx,
@@ -134,7 +133,7 @@ async fn accept_session(
 }
 
 /// Over the TCP underlay the association's datagrams are read straight off the stream.
-async fn serve_over_tcp(stream: ServerStream, user: Arc<str>, peer: Peer, cx: Arc<InboundCx>) {
+async fn serve_over_tcp(stream: MieruStream, user: Arc<str>, peer: Peer, cx: Arc<InboundCx>) {
     let Some(association) = accept_session(stream, user, peer, &cx).await else {
         return;
     };
@@ -150,7 +149,7 @@ async fn serve_over_tcp(stream: ServerStream, user: Arc<str>, peer: Peer, cx: Ar
     .await;
 }
 
-async fn serve_over_udp(stream: ServerStream, user: Arc<str>, peer: Peer, cx: Arc<InboundCx>) {
+async fn serve_over_udp(stream: MieruStream, user: Arc<str>, peer: Peer, cx: Arc<InboundCx>) {
     let Some(association) = accept_session(stream, user, peer, &cx).await else {
         return;
     };

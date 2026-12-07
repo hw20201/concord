@@ -11,6 +11,58 @@ use crate::protocol::test_support::{encode_target, write_request, write_request_
 
 use super::*;
 
+// Concord: the borrowed UDP validator must accept the owning codec's wire form and limits.
+#[test]
+fn borrowed_validation_preserves_addresses_ports_boundaries_and_trailing_payload() {
+    for target in [
+        Target::try_from("192.0.2.1:53").unwrap(),
+        Target::try_from("[2001:db8::1]:65535").unwrap(),
+        Target::domain("a", 1).unwrap(),
+        Target::domain(
+            format!(
+                "{}.{}.{}.{}",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(61)
+            ),
+            443,
+        )
+        .unwrap(),
+    ] {
+        let mut wire = encode_target(&target).unwrap();
+        for end in 0..wire.len() {
+            assert!(validate_target(&wire[..end]).is_err());
+            assert!(decode_target(&wire[..end]).is_err());
+        }
+        assert!(validate_target(&wire).is_ok());
+        let length = wire.len();
+        wire.extend_from_slice(b"\x00payload\xff");
+        assert!(validate_target(&wire).is_ok());
+        assert_eq!(decode_target(&wire).unwrap(), (target, length));
+        wire[length - 2..length].fill(0);
+        assert!(validate_target(&wire).is_err());
+        assert!(decode_target(&wire).is_err());
+    }
+    for domain in [
+        Vec::new(),
+        b"a..b".to_vec(),
+        b"-a".to_vec(),
+        b"a-".to_vec(),
+        b"a_b".to_vec(),
+        vec![0xff],
+        vec![b'a'; 64],
+        vec![b'a'; 254],
+    ] {
+        let mut wire = vec![TARGET_ATYP_DOMAIN, domain.len() as u8];
+        wire.extend_from_slice(&domain);
+        wire.extend_from_slice(&53u16.to_be_bytes());
+        assert!(validate_target(&wire).is_err());
+        assert!(decode_target(&wire).is_err());
+    }
+    assert!(validate_target(&[2, 1, 2, 3, 4, 0, 53]).is_err());
+}
+
 #[test]
 fn flow_requests_encode_all_targets_into_the_supplied_buffer() {
     for target in [
@@ -29,21 +81,23 @@ fn flow_requests_encode_all_targets_into_the_supplied_buffer() {
         )
         .unwrap(),
     ] {
-        for kind in [FlowKind::Tcp, FlowKind::Udp] {
+        {
             let mut buffer = [0xa5; TARGET_MAX_ENCODED_LEN + 2];
-            let length = encode_flow_request_into(kind, &target, &mut buffer).unwrap();
-            assert_eq!(buffer[0], kind as u8);
+            let length = encode_flow_request_into(FlowRequest::Tcp(&target), &mut buffer).unwrap();
+            assert_eq!(buffer[0], 0);
             let (decoded, consumed) = decode_target(&buffer[1..length]).unwrap();
             assert_eq!(decoded, target);
             assert_eq!(consumed + 1, length);
             assert!(buffer[length..].iter().all(|&byte| byte == 0xa5));
-            assert!(encode_flow_request_into(kind, &target, &mut buffer[..length - 1]).is_err());
+            assert!(
+                encode_flow_request_into(FlowRequest::Tcp(&target), &mut buffer[..length - 1])
+                    .is_err()
+            );
         }
     }
     assert!(
         encode_flow_request_into(
-            FlowKind::Tcp,
-            &Target::Ip("127.0.0.1:80".parse().unwrap()),
+            FlowRequest::Tcp(&Target::Ip("127.0.0.1:80".parse().unwrap())),
             &mut []
         )
         .is_err()
@@ -205,4 +259,14 @@ fn honest_address_accessors_distinguish_ip_and_domain() {
     assert_eq!(domain.domain_name(), Some("example.com"));
     assert_eq!(domain.port(), 80);
     assert_eq!(domain.socket_addr(), None);
+}
+
+#[test]
+fn udp_request_is_only_flow_start() {
+    let mut buffer = [0xa5; 8];
+    assert_eq!(
+        encode_flow_request_into(FlowRequest::Udp, &mut buffer).unwrap(),
+        1
+    );
+    assert_eq!(buffer, [1, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
 }

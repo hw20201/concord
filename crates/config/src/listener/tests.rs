@@ -1081,7 +1081,6 @@ fn a_hysteria2_realm_listener_reads_defaults_limits_and_validates_pattern() {
         server.realm_name_pattern,
         "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
     );
-    assert_eq!(server.alpn, ["h2", "http/1.1"]);
     assert!(server.tls.is_none());
 
     let def = one(json!({
@@ -1098,7 +1097,6 @@ fn a_hysteria2_realm_listener_reads_defaults_limits_and_validates_pattern() {
     assert_eq!(server.max_realms_per_ip, 2);
     assert_eq!(server.trusted_proxy_header, "X-Forwarded-For");
     assert_eq!(server.realm_name_pattern, "^[a-z]+$");
-    assert_eq!(server.alpn, ["http/1.1"]);
 
     let def = one(json!({
         "name": "rm-empty-pat", "type": "hysteria2-realm", "token": "t",

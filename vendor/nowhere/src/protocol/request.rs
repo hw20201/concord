@@ -133,15 +133,23 @@ pub fn encode_target_into(target: &Target, output: &mut [u8]) -> Result<usize> {
     Ok(encoded_len)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FlowRequest<'a> {
+    Tcp(&'a Target),
+    Udp,
+}
+
 pub(crate) fn encode_flow_request_into(
-    kind: FlowKind,
-    target: &Target,
+    request: FlowRequest<'_>,
     output: &mut [u8],
 ) -> Result<usize> {
     let Some((start, address)) = output.split_first_mut() else {
         bail!("protocol::request::encode_flow_request_into: output too short");
     };
-    let length = encode_target_into(target, address)?;
+    let (kind, length) = match request {
+        FlowRequest::Tcp(target) => (FlowKind::Tcp, encode_target_into(target, address)?),
+        FlowRequest::Udp => (FlowKind::Udp, 0),
+    };
     *start = kind as u8;
     Ok(length + 1)
 }
@@ -174,27 +182,46 @@ pub fn decode_target(input: &[u8]) -> Result<(Target, usize)> {
             ))
         }
         TARGET_ATYP_DOMAIN => {
-            let Some(&domain_len) = input.get(1) else {
-                bail!("protocol::request::decode_target: missing domain length");
-            };
-            let domain_len = domain_len as usize;
-            validate_domain_bytes(
-                input.get(2..2 + domain_len).ok_or_else(|| {
-                    anyhow::anyhow!("protocol::request::decode_target: truncated domain")
-                })?,
-                "protocol::request::decode_target",
-            )?;
-            let encoded_len = 1 + 1 + domain_len + 2;
-            if input.len() < encoded_len {
-                bail!("protocol::request::decode_target: truncated domain port");
-            }
-            let host = String::from_utf8(input[2..2 + domain_len].to_vec())
-                .expect("ASCII domain is UTF-8");
-            let port = u16::from_be_bytes([input[encoded_len - 2], input[encoded_len - 1]]);
-            Ok((Target::domain(host, port)?, encoded_len))
+            let (host, port, encoded_len) = decode_domain(input)?;
+            Ok((
+                Target::Domain {
+                    host: host.to_owned(),
+                    port,
+                },
+                encoded_len,
+            ))
         }
         value => bail!("protocol::request::decode_target: unknown address type: {value}"),
     }
+}
+
+// Concord: receive accounting validates domain bytes without constructing a discarded String.
+pub(crate) fn validate_target(input: &[u8]) -> Result<()> {
+    if input.first() != Some(&TARGET_ATYP_DOMAIN) {
+        return decode_target(input).map(|_| ());
+    }
+    decode_domain(input).map(|_| ())
+}
+
+fn decode_domain(input: &[u8]) -> Result<(&str, u16, usize)> {
+    let Some(&domain_len) = input.get(1) else {
+        bail!("protocol::request::decode_target: missing domain length");
+    };
+    let domain_len = usize::from(domain_len);
+    let domain = input
+        .get(2..2 + domain_len)
+        .ok_or_else(|| anyhow::anyhow!("protocol::request::decode_target: truncated domain"))?;
+    validate_domain_bytes(domain, "protocol::request::decode_target")?;
+    let port = input.get(2 + domain_len..4 + domain_len).ok_or_else(|| {
+        anyhow::anyhow!("protocol::request::decode_target: truncated domain port")
+    })?;
+    let port = u16::from_be_bytes([port[0], port[1]]);
+    validate_port(port, "protocol::request::Target::domain")?;
+    Ok((
+        std::str::from_utf8(domain).expect("ASCII domain is UTF-8"),
+        port,
+        4 + domain_len,
+    ))
 }
 
 pub async fn read_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Target> {

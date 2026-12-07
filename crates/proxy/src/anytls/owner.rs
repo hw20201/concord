@@ -1,16 +1,19 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 
 use concord_common::CoreError;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 
+use super::pool::Pool;
 use super::reader::FrameReader;
-use super::session::{CONTROL_WRITE_TIMEOUT, ClientSide, Role, Session};
+use super::session::{CONTROL_WRITE_TIMEOUT, Role, Session};
+use super::writer::{ControlEnd, Out};
 use crate::util::lock;
 
 pub(super) struct SessionCloseGuard(Option<Arc<Session>>);
@@ -69,16 +72,8 @@ impl LentReader {
                 *self = Self::Returned(reader);
                 true
             }
-            Self::Lent { flow: lent, reader } => {
-                *self = Self::Lent { flow: lent, reader };
-                false
-            }
-            Self::Home => {
-                *self = Self::Home;
-                false
-            }
-            Self::Returned(reader) => {
-                *self = Self::Returned(reader);
+            other => {
+                *self = other;
                 false
             }
         }
@@ -87,12 +82,8 @@ impl LentReader {
     pub(super) fn take_returned(&mut self) -> Option<Box<FrameReader>> {
         match std::mem::take(self) {
             Self::Returned(reader) => Some(reader),
-            Self::Home => {
-                *self = Self::Home;
-                None
-            }
-            Self::Lent { flow, reader } => {
-                *self = Self::Lent { flow, reader };
+            other => {
+                *self = other;
                 None
             }
         }
@@ -105,44 +96,6 @@ pub(super) enum Chunk {
     Lent,
 }
 
-/// RAII lease on one outbound frame a server `sid` still owes, counted in its `StreamSlot`.
-pub(super) struct QueuedLease(Option<(u32, Weak<Session>)>);
-
-impl QueuedLease {
-    pub(super) const NONE: Self = Self(None);
-
-    /// Clients never reuse a `sid`, so only a server stream's frames hold its slot.
-    fn claim(sid: u32, session: &Arc<Session>, queued: &mut usize) -> QueuedLease {
-        if matches!(&session.role, Role::Client(_)) {
-            return QueuedLease::NONE;
-        }
-        *queued += 1;
-        QueuedLease(Some((sid, Arc::downgrade(session))))
-    }
-}
-
-impl Drop for QueuedLease {
-    fn drop(&mut self) {
-        if let Some((sid, session)) = self.0.take()
-            && let Some(session) = session.upgrade()
-        {
-            lock(&session.streams).release_queued(sid);
-        }
-    }
-}
-
-pub(super) struct MatchedSlot<'a> {
-    sid: u32,
-    session: &'a Arc<Session>,
-    queued: &'a mut usize,
-}
-
-impl MatchedSlot<'_> {
-    pub(super) fn claim(self) -> QueuedLease {
-        QueuedLease::claim(self.sid, self.session, self.queued)
-    }
-}
-
 pub(super) struct Entry {
     pub(super) tx: mpsc::Sender<Chunk>,
     pub(super) flow: Arc<Flow>,
@@ -151,28 +104,6 @@ pub(super) struct Entry {
 impl Entry {
     pub(super) fn new(tx: mpsc::Sender<Chunk>, flow: Arc<Flow>) -> Self {
         Entry { tx, flow }
-    }
-}
-
-pub(super) enum StreamSlot {
-    Open {
-        entry: Entry,
-        queued: usize,
-    },
-    /// A closed stream whose queued frames still hold its `sid` and admission slot.
-    Draining(usize),
-}
-
-impl StreamSlot {
-    pub(super) fn open(entry: Entry) -> Self {
-        Self::Open { entry, queued: 0 }
-    }
-
-    pub(super) fn entry(&self) -> Option<&Entry> {
-        match self {
-            Self::Open { entry, .. } => Some(entry),
-            Self::Draining(_) => None,
-        }
     }
 }
 
@@ -187,24 +118,37 @@ pub(super) enum FlowClose {
     SessionAbort,
 }
 
+/// The stream's turn for the session's one queue slot, wanted or held.
 #[derive(Default)]
+struct WriteSide {
+    place: Option<PollSender<Out>>,
+    /// The write waiting for it: dropping a `PollSender` wakes nobody.
+    waiter: Option<Waker>,
+}
+
 enum FlowState {
-    #[default]
-    Open,
+    Open(WriteSide),
     CleanEnd,
     RemoteRefused(String),
     Aborted,
 }
 
+impl Default for FlowState {
+    fn default() -> Self {
+        Self::Open(WriteSide::default())
+    }
+}
+
 impl FlowState {
     fn is_open(&self) -> bool {
-        matches!(self, Self::Open)
+        matches!(self, Self::Open(_))
     }
 }
 
 /// Single owner of per-stream close state and RX-enqueue commitment.
 #[derive(Default)]
 pub(super) struct Flow {
+    /// Taken after the stream table's lock where both are held; nothing takes that one under it.
     gate: Mutex<FlowState>,
     cancel: CancellationToken,
     pub(super) reads: OnceLock<ReadBufferOptions>,
@@ -227,8 +171,66 @@ impl Flow {
             FlowClose::Remote(RemoteClose::Refused(message)) => FlowState::RemoteRefused(message),
             FlowClose::SessionAbort => FlowState::Aborted,
         };
-        *lock(&self.gate) = next;
+        let last = std::mem::replace(&mut *lock(&self.gate), next);
         self.cancel.cancel();
+        // Outside the gate, as both run other tasks' wakers.
+        if let FlowState::Open(WriteSide { place, waiter }) = last {
+            drop(place);
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        }
+    }
+
+    /// Ready once the queue has a place for this stream's next frame. The place belongs to the
+    /// open state, so a stream that ends gives it back whether or not its writer polls again.
+    pub(super) fn poll_place(
+        &self,
+        cx: &mut Context<'_>,
+        queue: impl FnOnce() -> mpsc::Sender<Out>,
+    ) -> Poll<io::Result<()>> {
+        let mut gate = lock(&self.gate);
+        let FlowState::Open(side) = &mut *gate else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        let place = side.place.get_or_insert_with(|| PollSender::new(queue()));
+        let Poll::Ready(reserved) = place.poll_reserve(cx) else {
+            side.waiter = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        side.waiter = None;
+        Poll::Ready(reserved.map_err(|_| io::ErrorKind::BrokenPipe.into()))
+    }
+
+    /// Queues `item` in the place `poll_place` got. `item` runs only if the stream is open.
+    pub(super) fn send(&self, item: impl FnOnce() -> Out) -> io::Result<()> {
+        match &mut *lock(&self.gate) {
+            FlowState::Open(WriteSide {
+                place: Some(place), ..
+            }) => place
+                .send_item(item())
+                .map_err(|_| io::ErrorKind::BrokenPipe.into()),
+            _ => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    /// The write half is gone, and its place and its wait with it.
+    pub(super) fn drop_write_side(&self) {
+        let side = match &mut *lock(&self.gate) {
+            FlowState::Open(side) => Some(std::mem::take(side)),
+            _ => None,
+        };
+        // Outside the gate: giving the place back wakes the next in line.
+        drop(side);
+    }
+
+    /// Gives back a place the writer ended up not needing.
+    pub(super) fn give_up_place(&self) {
+        if let FlowState::Open(side) = &mut *lock(&self.gate)
+            && let Some(place) = &mut side.place
+        {
+            place.abort_send();
+        }
     }
 
     pub(super) fn commit_chunk(&self, permit: mpsc::OwnedPermit<Chunk>, chunk: Chunk) -> bool {
@@ -246,7 +248,7 @@ impl Flow {
                 Err(CoreError::TargetRefused(message.clone()).into())
             }
             FlowState::CleanEnd => Ok(()),
-            FlowState::Open | FlowState::Aborted => Err(io::Error::new(
+            FlowState::Open(_) | FlowState::Aborted => Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "anytls session closed",
             )),
@@ -269,10 +271,9 @@ impl Flow {
 
 /// Post-close lifecycle obligation produced directly by `StreamTable` removal.
 pub(super) enum ReleaseAction {
-    #[cfg(feature = "server")]
     None,
     Close,
-    Pool(Arc<ClientSide>),
+    Pool(Arc<Pool>, u64),
 }
 
 /// Completed stream removal carrying the exact post-unlock obligations owned by `StreamTable`.
@@ -288,13 +289,15 @@ pub(super) enum AcceptStream<R> {
     Rejected,
 }
 
-pub(super) type FinRequest = (u32, tokio::time::Instant, QueuedLease);
+pub(super) type FinRequest = (u32, tokio::time::Instant, ControlEnd);
 
-/// Server FIN bound: each queued FIN holds one admission slot until it drains.
-/// The FIN channel's fixed capacity caps all open and draining server slots.
+/// A server takes a stream only while the FIN channel has room for the FIN of every live one,
+/// so closing its streams never overflows the channel. A client's full channel ends the session.
 pub(super) struct StreamTable {
-    pub(super) map: HashMap<u32, StreamSlot>,
-    pub(super) next_sid: Option<u32>,
+    pub(super) map: HashMap<u32, Entry>,
+    /// The highest id a `SYN` of this session has named. A stream's frames may still be queued
+    /// after it closes, so no later stream may take its id.
+    pub(super) last_sid: u32,
     fin_tx: mpsc::Sender<FinRequest>,
 }
 
@@ -302,67 +305,35 @@ impl StreamTable {
     pub(super) fn new(fin_tx: mpsc::Sender<FinRequest>) -> Self {
         StreamTable {
             map: HashMap::new(),
-            next_sid: Some(1),
+            last_sid: 0,
             fin_tx,
         }
     }
 
     pub(super) fn open_entry(&self, sid: u32) -> Option<&Entry> {
-        self.map.get(&sid).and_then(StreamSlot::entry)
+        self.map.get(&sid)
     }
 
-    pub(super) fn match_open<'a>(
-        &'a mut self,
-        sid: u32,
-        flow: &Arc<Flow>,
-        session: &'a Arc<Session>,
-    ) -> Option<MatchedSlot<'a>> {
-        match self.map.get_mut(&sid)? {
-            StreamSlot::Open { entry, queued } if Arc::ptr_eq(&entry.flow, flow) => {
-                Some(MatchedSlot {
-                    sid,
-                    session,
-                    queued,
-                })
-            }
-            _ => None,
-        }
+    pub(super) fn holds(&self, sid: u32, flow: &Arc<Flow>) -> bool {
+        self.open_entry(sid)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.flow, flow))
     }
 
-    fn release_queued(&mut self, sid: u32) {
-        match self.map.get_mut(&sid) {
-            Some(StreamSlot::Open { queued, .. }) => *queued = queued.saturating_sub(1),
-            Some(StreamSlot::Draining(queued)) => {
-                *queued = queued.saturating_sub(1);
-                if *queued == 0 {
-                    self.map.remove(&sid);
-                }
-            }
-            None => {}
-        }
+    /// A server takes only increasing ids, so `release_action` retires a session that has
+    /// issued the last one.
+    pub(super) fn alloc_sid(&mut self) -> u32 {
+        self.last_sid = self.last_sid.wrapping_add(1);
+        self.last_sid
     }
 
-    pub(super) fn reserve_write(
-        &mut self,
-        sid: u32,
-        flow: &Arc<Flow>,
-        session: &Arc<Session>,
-    ) -> Option<QueuedLease> {
-        Some(self.match_open(sid, flow, session)?.claim())
-    }
-
-    /// Allocates the next strictly monotonic client stream ID using checked arithmetic;
-    /// returns `None` once `u32::MAX` has already been issued so IDs never wrap around.
-    pub(super) fn alloc_sid(&mut self) -> Option<u32> {
-        let sid = self.next_sid?;
-        self.next_sid = sid.checked_add(1);
-        Some(sid)
-    }
-
-    fn release_action(&self, role: &Role) -> ReleaseAction {
+    fn release_action(&self, role: &Role, pool: Option<&Arc<Pool>>) -> ReleaseAction {
         match role {
-            Role::Client(_) if self.next_sid.is_none() => ReleaseAction::Close,
-            Role::Client(side) => ReleaseAction::Pool(side.clone()),
+            Role::Client(side) => match pool {
+                Some(pool) if self.last_sid != u32::MAX && !pool.disable_reuse => {
+                    ReleaseAction::Pool(pool.clone(), side.seq)
+                }
+                _ => ReleaseAction::Close,
+            },
             #[cfg(feature = "server")]
             Role::Server(_) => ReleaseAction::None,
         }
@@ -374,50 +345,55 @@ impl StreamTable {
         sid: u32,
         make: impl FnOnce() -> (Entry, R),
     ) -> AcceptStream<R> {
-        match self.map.get(&sid) {
-            Some(StreamSlot::Open { .. }) => {
-                tracing::debug!(sid, "anytls: ignoring duplicate active SYN");
-                return AcceptStream::Ignored;
-            }
-            Some(StreamSlot::Draining(_)) => return AcceptStream::Rejected,
-            None => {}
+        if self.map.contains_key(&sid) {
+            tracing::debug!(sid, "anytls: ignoring duplicate active SYN");
+            return AcceptStream::Ignored;
         }
-        if self.map.len() >= self.fin_tx.max_capacity() {
+        if sid <= self.last_sid {
+            return AcceptStream::Rejected;
+        }
+        self.last_sid = sid;
+        if self.map.len() >= self.fin_tx.capacity() {
             return AcceptStream::Rejected;
         }
         let (entry, out) = make();
-        self.map.insert(sid, StreamSlot::open(entry));
+        self.map.insert(sid, entry);
         AcceptStream::Accepted(out)
     }
 
-    /// Removes an open `sid`, holding `Entry` alive until AFTER `FlowState` is published so no
-    /// reader observes an aborted channel before clean EOF, enqueues any FIN at this same close
-    /// commit point, and retains the server admission slot as `Draining` until all queued frames
-    /// finish.
-    fn finish(&mut self, sid: u32, close: FlowClose, session: &Arc<Session>) -> Option<ClosePlan> {
-        let (entry, mut queued) = match self.map.remove(&sid)? {
-            StreamSlot::Open { entry, queued } => (entry, queued),
-            draining @ StreamSlot::Draining(_) => {
-                self.map.insert(sid, draining);
-                return None;
-            }
-        };
-        let send_fin = matches!(
-            close,
-            FlowClose::Local | FlowClose::Remote(RemoteClose::Refused(_))
-        );
+    /// Removes `sid`, holding `Entry` alive until AFTER `FlowState` is published so no reader
+    /// observes an aborted channel before clean EOF, and enqueues any FIN at this same close
+    /// commit point.
+    fn finish(
+        &mut self,
+        sid: u32,
+        close: FlowClose,
+        role: &Role,
+        pool: Option<&Arc<Pool>>,
+    ) -> Option<ClosePlan> {
+        let entry = self.map.remove(&sid)?;
+        let local = matches!(close, FlowClose::Local);
+        let send_fin = local || matches!(close, FlowClose::Remote(RemoteClose::Refused(_)));
         entry.flow.close(close);
-        let mut release = self.release_action(&session.role);
-        if send_fin && !matches!(release, ReleaseAction::Close) {
+        let mut release = self.release_action(role, pool);
+        if send_fin {
             let deadline = tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT;
+            // Data this side already reported as written is queued ahead of the FIN, so the
+            // writer closes a session that ends here, after sending both.
+            let retire = local && matches!(release, ReleaseAction::Close);
+            let end = if retire {
+                ControlEnd::CloseSession
+            } else {
+                ControlEnd::KeepOpen
+            };
             if let Ok(permit) = self.fin_tx.try_reserve() {
-                permit.send((sid, deadline, QueuedLease::claim(sid, session, &mut queued)));
+                permit.send((sid, deadline, end));
+                if retire {
+                    release = ReleaseAction::None;
+                }
             } else {
                 release = ReleaseAction::Close;
             }
-        }
-        if queued > 0 && !matches!(release, ReleaseAction::Close) {
-            self.map.insert(sid, StreamSlot::Draining(queued));
         }
         Some(ClosePlan { entry, release })
     }
@@ -426,32 +402,32 @@ impl StreamTable {
         &mut self,
         sid: u32,
         flow: &Arc<Flow>,
-        session: &Arc<Session>,
+        role: &Role,
+        pool: Option<&Arc<Pool>>,
     ) -> Option<ClosePlan> {
-        self.match_open(sid, flow, session)?;
-        self.finish(sid, FlowClose::Local, session)
+        if !self.holds(sid, flow) {
+            return None;
+        }
+        self.finish(sid, FlowClose::Local, role, pool)
     }
 
     pub(super) fn finish_remote(
         &mut self,
         sid: u32,
         close: RemoteClose,
-        session: &Arc<Session>,
+        role: &Role,
+        pool: Option<&Arc<Pool>>,
     ) -> Option<ClosePlan> {
-        self.finish(sid, FlowClose::Remote(close), session)
+        self.finish(sid, FlowClose::Remote(close), role, pool)
     }
 
     pub(super) fn close_all(&mut self) -> Vec<Entry> {
-        let mut removed = Vec::with_capacity(self.map.len());
-        for (_, slot) in self.map.drain() {
-            match slot {
-                StreamSlot::Open { entry, .. } => {
-                    entry.flow.close(FlowClose::SessionAbort);
-                    removed.push(entry);
-                }
-                StreamSlot::Draining(_) => {}
-            }
-        }
-        removed
+        self.map
+            .drain()
+            .map(|(_, entry)| {
+                entry.flow.close(FlowClose::SessionAbort);
+                entry
+            })
+            .collect()
     }
 }

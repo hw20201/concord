@@ -1307,6 +1307,11 @@ fn a_rule_set_leaves_out_its_script_rules() {
             .iter()
             .all(|warning| warning.contains("SCRIPT"))
     );
+    assert!(
+        built.warnings[0].contains("unsupported rule type on classical rule-set: SCRIPT"),
+        "{:?}",
+        built.warnings
+    );
 }
 
 fn classical(kit: &Kit, entries: &[&str]) -> RuleSet {
@@ -1515,6 +1520,68 @@ fn a_url_run_rejects_a_bad_pattern_as_a_lone_rule_does() {
 }
 
 #[test]
+fn a_domain_rule_matches_its_condition_whether_it_is_alone_or_merged() {
+    let kit = Kit::new();
+    let mut rules = defs(&["DOMAIN,a.test,A", "DOMAIN,b.test,B", "DOMAIN,c.test,C"]);
+    rules[1].cond = Cond::Domain("X.test".into());
+    for merge in MERGES {
+        let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
+        for (host, want) in [("x.test", pick(1, "B")), ("b.test", None)] {
+            let flow = Flow::domain(host);
+            assert_eq!(
+                accepted(&kit, &program, &flow),
+                want,
+                "{host} merge={merge}"
+            );
+        }
+    }
+}
+
+#[test]
+fn typed_empty_domain_rules_match_alike_alone_or_merged() {
+    let kit = Kit::new();
+    let cases = [
+        (Cond::Domain(String::new()), "", pick(1, "B")),
+        (Cond::DomainSuffix(String::new()), "", pick(1, "B")),
+        (Cond::DomainSuffix(String::new()), "a.com.", pick(1, "B")),
+        (Cond::Domain(String::new()), "a.com.", None),
+    ];
+    for (cond, host, want) in cases {
+        let mut rules = defs(&["DOMAIN,a.test,A", "DOMAIN,b.test,B", "DOMAIN,c.test,C"]);
+        rules[1].cond = cond;
+        for merge in MERGES {
+            let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
+            let flow = Flow::domain(host);
+            assert_eq!(
+                accepted(&kit, &program, &flow),
+                want,
+                "{host:?} merge={merge}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_typed_wildcard_matches_alike_whether_it_is_alone_or_merged() {
+    let kit = Kit::new();
+    let mut rules = defs(&[
+        "DOMAIN,a.test,A",
+        "DOMAIN-WILDCARD,*.b.test,B",
+        "DOMAIN,c.test,C",
+    ]);
+    rules[1].cond = Cond::DomainWildcard("*.EXAMPLE.COM".into());
+    for merge in MERGES {
+        let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
+        let flow = Flow::domain("x.example.com");
+        assert_eq!(
+            accepted(&kit, &program, &flow),
+            pick(1, "B"),
+            "merge={merge}"
+        );
+    }
+}
+
+#[test]
 fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
     let kit = Kit::new();
     let oversized = r"(?:\w{500}){500}";
@@ -1531,6 +1598,11 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
             "classical bad_at={bad_at}"
         );
         assert!(merged.set.demands().http, "classical bad_at={bad_at}");
+        for parsed in [&merged, &lone] {
+            assert_eq!(parsed.set.count(), 7, "classical bad_at={bad_at}");
+            assert_eq!(parsed.warnings.len(), 1, "classical bad_at={bad_at}");
+            assert!(parsed.warnings[0].contains(&entries[bad_at]));
+        }
     }
 
     let env_known = |merge: usize| {

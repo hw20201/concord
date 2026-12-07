@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
-use super::urlx::{EscapeMode, escape, query_pairs, user_text};
+use super::urlx::{EscapeMode, bracketed, escape, query_pairs, user_text, write_pairs};
 use crate::Map;
 use crate::lenient::scalar_text;
 
@@ -71,7 +71,7 @@ fn share_url(scheme: &str, user: Option<String>, host: &str, query: &Query, name
     out.push_str(host);
     if !query.is_empty() {
         out.push('?');
-        out.push_str(&super::urlx::encode_query(query));
+        out.push_str(&super::urlx::write_pairs(query));
     }
     if !name.is_empty() {
         out.push('#');
@@ -81,11 +81,7 @@ fn share_url(scheme: &str, user: Option<String>, host: &str, query: &Query, name
 }
 
 fn join_host_port(host: &str, port: &str) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
+    format!("{}:{port}", bracketed(host))
 }
 
 fn host_port(f: Fields<'_>) -> String {
@@ -205,17 +201,7 @@ fn ws_early_data_path(network: &str, opts: Fields<'_>) -> String {
     pairs.retain(|(key, _)| key != "ed");
     pairs.push(("ed".to_string(), early));
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let encoded: Vec<String> = pairs
-        .iter()
-        .map(|(k, v)| {
-            format!(
-                "{}={}",
-                escape(k, EscapeMode::Query),
-                escape(v, EscapeMode::Query)
-            )
-        })
-        .collect();
-    format!("{base}?{}", encoded.join("&"))
+    format!("{base}?{}", write_pairs(pairs.iter().map(|(k, v)| (k, v))))
 }
 
 fn vmess(f: Fields<'_>) -> String {
@@ -531,8 +517,15 @@ fn nowhere(f: Fields<'_>) -> String {
     if f.str("morph") == "false" {
         set(&mut query, "morph", "0");
     }
-    if f.str("grade") == "core" {
-        set(&mut query, "grade", "core");
+    if f.0
+        .and_then(|map| map.get("grade"))
+        .is_some_and(|v| !v.is_null())
+    {
+        let grade = f.str("grade");
+        if !matches!(grade.as_str(), "full" | "core") {
+            return String::new();
+        }
+        set(&mut query, "grade", &grade);
     }
     set_if(&mut query, "sni", f.str("sni"));
     set_if(&mut query, "pin", f.str("pin"));
@@ -585,10 +578,7 @@ fn mieru(f: Fields<'_>) -> String {
     set_if(&mut query, "multiplexing", f.str("multiplexing"));
     set_if(&mut query, "handshake-mode", f.str("handshake-mode"));
     set_if(&mut query, "traffic-pattern", f.str("traffic-pattern"));
-    let mut host = f.str("server");
-    if host.contains(':') {
-        host = format!("[{host}]");
-    }
+    let host = bracketed(&f.str("server"));
     let user = user_text(&f.str("username"), Some(&f.str("password")));
     share_url("mierus", Some(user), &host, &query, &f.str("name"))
 }

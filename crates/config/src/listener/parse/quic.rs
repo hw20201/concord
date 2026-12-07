@@ -165,10 +165,8 @@ pub(super) fn hysteria2_realm_server(f: &mut Fields<'_>) -> R<Hysteria2RealmServ
         ));
     }
     let tls = server_tls(f)?;
-    let alpn = match f.strings("alpn")? {
-        list if !list.is_empty() => list,
-        _ => vec!["h2".to_owned(), "http/1.1".to_owned()],
-    };
+    // mihomo reads `alpn` and its realm server never advertises it.
+    f.strings("alpn")?;
     Ok(Hysteria2RealmServer {
         token,
         max_realms,
@@ -176,6 +174,5 @@ pub(super) fn hysteria2_realm_server(f: &mut Fields<'_>) -> R<Hysteria2RealmServ
         trusted_proxy_header,
         realm_name_pattern,
         tls,
-        alpn,
     })
 }

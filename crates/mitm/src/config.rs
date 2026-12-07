@@ -13,7 +13,7 @@ use crate::rules::{
     FileRecord, PreparedResources, ResourceDir, Rules, compile_body_rewrite,
     compile_header_rewrite, compile_map_local, compile_url_rewrite,
 };
-use crate::script::{ScriptBatch, ScriptHost, ScriptProgram, compile_script};
+use crate::script::{ScriptHost, ScriptProgram, compile_script};
 use crate::sources::SourceList;
 use crate::view::{LineView, SourcesView};
 
@@ -190,7 +190,7 @@ impl Config {
         &mut self,
         def: &MitmDef,
         env: &ParseEnv,
-        script_batch: Option<Box<dyn ScriptBatch>>,
+        compile_limit: usize,
         prepared: &PreparedResources,
         newly_compiled: &mut Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
         visit: &mut Visit<'_>,
@@ -225,7 +225,7 @@ impl Config {
                 items(read, view)
             },
         );
-        let files = self.add_rules(def, env, script_batch, prepared, newly_compiled, visit);
+        let files = self.add_rules(def, env, compile_limit, prepared, newly_compiled, visit);
         Resources {
             dir: env.resources.path().to_path_buf(),
             runtime,
@@ -237,7 +237,7 @@ impl Config {
         &mut self,
         def: &MitmDef,
         env: &ParseEnv,
-        mut script_batch: Option<Box<dyn ScriptBatch>>,
+        compile_limit: usize,
         prepared: &PreparedResources,
         newly_compiled: &mut Vec<([u8; 32], Arc<dyn ScriptProgram>)>,
         visit: &mut Visit<'_>,
@@ -315,7 +315,7 @@ impl Config {
                     script_def,
                     &env.scripts,
                     &mut files,
-                    &mut script_batch,
+                    compile_limit,
                     prepared,
                     newly_compiled,
                 ) {
@@ -410,13 +410,12 @@ impl PreparedCandidate {
             config.limits.script_memory as usize,
             config.limits.script_concurrency,
         );
-        let script_batch = env.scripts.batch_with_limit(compile_slot);
         let mut errors = Vec::new();
         let mut newly_compiled = Vec::new();
         let resources = Arc::new(config.add_lines(
             &def,
             env,
-            script_batch,
+            compile_slot,
             prepared,
             &mut newly_compiled,
             &mut |key, index, text, origin, read| {

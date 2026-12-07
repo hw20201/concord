@@ -12,9 +12,9 @@ use concord_config::net::IpCidr;
 
 use super::views::users_of;
 use super::{Engine, Outcome};
+use crate::LifeTicket;
 use crate::apply::Applied;
 use crate::error::Failure;
-use crate::oom::LifeTicket;
 use crate::resources::GeoUrls;
 
 pub struct TunPatch {
@@ -47,12 +47,7 @@ pub struct UpdateRequest {
 }
 
 impl Engine {
-    fn commit_init_home(
-        &self,
-        guard: crate::oom::InitGuard,
-        home: Arc<concord_platform::HomeDir>,
-        sdk: i32,
-    ) {
+    fn commit_init_home(&self, home: Arc<concord_platform::HomeDir>, sdk: i32) {
         self.sdk_version.store(sdk, Ordering::SeqCst);
         self.shared.geo.set_home(home.clone());
         self.shared.geo.reopen();
@@ -61,7 +56,6 @@ impl Engine {
         #[cfg(not(feature = "mitm"))]
         self.home.store(Some(home));
         self.initialized.store(true, Ordering::SeqCst);
-        guard.commit();
     }
 
     async fn start_mitm(
@@ -95,30 +89,18 @@ impl Engine {
     /// Holds the config guard so no commit runs across the switch of home.
     pub(super) async fn run_init_switch(
         self: Arc<Self>,
-        guard: crate::oom::InitGuard,
-        state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
+        _state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
         mut home: concord_platform::HomeDir,
         sdk: i32,
     ) -> Result<(), Failure> {
-        let result = match home.validate_root() {
-            Err(err) => {
-                drop(guard);
-                Err(err.into())
-            }
-            Ok(()) => match self.start_mitm(Arc::new(home)).await {
-                Err(err) => {
-                    drop(guard);
-                    Err(err)
-                }
-                Ok(effective_home) => {
-                    self.commit_init_home(guard, effective_home, sdk);
-                    Ok(())
-                }
-            },
-        };
-        drop(state);
-        self.watchdog.resync();
-        result
+        home.validate_root()?;
+        let previous = self.home();
+        let home = self.start_mitm(Arc::new(home)).await?;
+        if previous.is_none_or(|previous| !Arc::ptr_eq(&previous, &home)) {
+            self.selected_file.close().await;
+        }
+        self.commit_init_home(home, sdk);
+        Ok(())
     }
 
     #[cfg(feature = "mitm")]
@@ -195,10 +177,18 @@ impl Engine {
         self.shared.options.current.store(Arc::new(merged));
     }
 
-    pub(super) fn apply_options(&self, options: &concord_common::CoreOptions) {
+    /// Hands the watchdog over around the install, as a reload does: the one in force never
+    /// samples once options it was not started from are in.
+    fn patch_options(&self, options: &concord_common::CoreOptions, applied: &Applied) {
         let merged = self.merge_options(options);
+        let config = self
+            .is_running()
+            .then(|| self.watchdog_config_for_options(&merged, applied));
+        let watchdog = self.watchdog.prepare(config);
+        self.watchdog.retire(&watchdog);
         self.mitm.set_trusted_ca(merged.mitm_trusted_ca.clone());
         self.install_merged_options(merged);
+        self.watchdog.start(watchdog);
     }
 
     pub(super) fn watchdog_config_for_options(
@@ -218,26 +208,8 @@ impl Engine {
     }
 
     pub(super) fn sync_watchdog(&self, applied: &Applied) {
-        if !self.is_running() {
-            self.watchdog.stop_for_listeners();
-            return;
-        }
-        self.watchdog.configure(self.watchdog_config_for(applied));
-    }
-
-    pub(super) async fn reload_watchdog_and_install(
-        &self,
-        origin: Origin,
-        plan: crate::oom::ReloadPlan,
-        steps: crate::oom::CommitSteps<impl FnOnce(), impl FnOnce()>,
-    ) {
-        let mut seq = self.intent.lock().await;
-        let notice = self.watchdog.reload_handover(plan, steps);
-        self.publish_change(&mut seq, origin, Change::Applied);
-        drop(seq);
-        if let Some(notice) = notice {
-            notice.emit();
-        }
+        let config = self.is_running().then(|| self.watchdog_config_for(applied));
+        self.watchdog.apply(config);
     }
 
     pub async fn update(self: &Arc<Self>, request: UpdateRequest) -> Result<(), Failure> {
@@ -339,10 +311,10 @@ impl Engine {
             request.authentication,
             request.host_credential,
         );
-        if let Some(options) = &request.options {
-            self.apply_options(options);
+        match &request.options {
+            Some(options) => self.patch_options(options, applied),
+            None => self.sync_watchdog(applied),
         }
-        self.sync_watchdog(applied);
         self.reconcile_listeners(applied).await;
         if tun_on && self.tun_fault().is_some() {
             applied.tun.enable = false;
@@ -368,7 +340,6 @@ impl Engine {
             general.geo_auto_update,
             general.geo_update_interval,
             self.shared.fetcher.clone(),
-            &self.tasks,
         );
         if reset {
             self.route.reset(self.is_running());
@@ -517,7 +488,6 @@ impl Engine {
         selections: Arc<concord_group::SelectionStore>,
         deferred_geo: Vec<concord_rules::geo::GeoFile>,
         rule_providers: Arc<crate::resources::RuleProviders>,
-        apply_guard: impl Drop,
         prepared_mitm: super::mitm::PreparedApply,
         applied: Applied,
         save: Option<Vec<u8>>,
@@ -533,45 +503,39 @@ impl Engine {
             let next_watchdog = self
                 .is_running()
                 .then(|| self.watchdog_config_for_options(&merged_options, &applied));
-            let reload = self.watchdog.prepare_reload(next_watchdog);
+            let watchdog = self.watchdog.prepare(next_watchdog);
             if let Some(bytes) = save {
                 crate::apply::save_profile(&home, bytes).await?;
             }
-            let persisted = self.mitm.persist_prepared(prepared_mitm).await?;
             let selected = if applied.store_selected {
                 self.selected_file.open(&home).await
             } else {
                 None
             };
             let resolver = runtime.dns.clone();
-            let mut post_commit: Option<super::mitm::PostCommitWork> = None;
-            let mesh = || Self::apply_mesh(mesh);
-            let install = || {
-                post_commit = Some(
-                    self.mitm
-                        .commit_apply_locked(persisted, merged_options.mitm_trusted_ca.clone()),
-                );
-                self.install_merged_options(merged_options);
-                if let Some(old) = state.as_ref() {
-                    old.stop.cancel();
-                }
-                globals.put_in_force(&self.shared);
-                self.warnings.store(Arc::new(warnings));
-                self.selected_file.install(selected, &outbounds);
-                self.install_committed_state(&mut state, &runtime, applied);
-            };
-            self.reload_watchdog_and_install(
-                origin,
-                reload,
-                crate::oom::CommitSteps { mesh, install },
-            )
-            .await;
+            let mut seq = self.intent.lock().await;
+            Self::apply_mesh(mesh);
+            // The old watchdog goes before the install and the new one starts after it, so
+            // neither samples or sheds a runtime it was not configured for.
+            self.watchdog.retire(&watchdog);
+            let post_commit = self
+                .mitm
+                .commit_apply_locked(prepared_mitm, merged_options.mitm_trusted_ca.clone());
+            self.install_merged_options(merged_options);
+            if let Some(old) = state.as_ref() {
+                old.stop.cancel();
+            }
+            globals.put_in_force(&self.shared);
+            self.warnings.store(Arc::new(warnings));
+            self.selected_file.install(selected, &outbounds);
+            self.install_committed_state(&mut state, &runtime, applied);
+            self.watchdog.start(watchdog);
+            self.publish_change(&mut seq, origin, Change::Applied);
+            drop(seq);
             if let Some(line) = &host_credential {
                 self.set_host_credential(line);
             }
-            let post_commit = post_commit.expect("install ran");
             self.mitm.finish_post_commit(post_commit).await;
-            drop(apply_guard);
             let applied_ref = state.as_ref().expect("applied installed in commit");
             self.start_applied_services(
                 &home,
@@ -664,7 +628,6 @@ impl Engine {
             self.shared.fetcher.clone(),
             &applied.stop,
             &answered,
-            &self.tasks,
         );
         rule_providers.start(applied.stop.clone(), answered, &self.tasks);
         self.shared.rule_providers.store(Some(rule_providers));
@@ -674,7 +637,25 @@ impl Engine {
             applied.general.geo_auto_update,
             applied.general.geo_update_interval,
             self.shared.fetcher.clone(),
-            &self.tasks,
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::same_directory;
+
+    /// A firmlink, like a bind mount, keeps its own canonical path.
+    #[test]
+    fn a_directory_is_known_by_its_identity_whatever_its_path() {
+        // Not under `TMPDIR`, which may already be spelled through the firmlink.
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let mut firmlink = std::ffi::OsString::from("/System/Volumes/Data");
+        firmlink.push(&canonical);
+        let firmlink = std::path::PathBuf::from(firmlink);
+        assert_ne!(std::fs::canonicalize(&firmlink).unwrap(), canonical);
+        assert!(same_directory(&canonical, &firmlink));
+        assert!(!same_directory(&canonical, &canonical.join("new")));
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
@@ -25,39 +25,6 @@ use crate::rules::PreparedResources;
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
 use crate::task::{ScriptOutput, ScriptRunError};
 
-/// Callback implemented by the engine's resource store so [`SnapshotPin`] releases pinned files
-/// once every candidate and live [`MitmEngine`] referencing them has been dropped.
-pub trait FilePinOwner: Send + Sync {
-    fn release_files(&self, files: &[String]);
-}
-
-/// Concrete RAII handle keeping a set of resource filenames pinned on disk for the lifetime of a
-/// prepared candidate and its active [`MitmEngine`].
-pub struct SnapshotPin {
-    owner: Weak<dyn FilePinOwner>,
-    files: Vec<String>,
-}
-
-impl SnapshotPin {
-    pub fn new(owner: Weak<dyn FilePinOwner>, files: Vec<String>) -> Arc<Self> {
-        Arc::new(Self { owner, files })
-    }
-
-    pub fn files(&self) -> &[String] {
-        &self.files
-    }
-}
-
-impl Drop for SnapshotPin {
-    fn drop(&mut self) {
-        if !self.files.is_empty()
-            && let Some(owner) = self.owner.upgrade()
-        {
-            owner.release_files(&self.files);
-        }
-    }
-}
-
 /// Input to the single [`Mitm::prepare`] transition path. Construct via [`PrepareTarget::from_def`]
 /// so enable/disable branching has one owner and resolved [`Limits`] are supplied up front.
 pub enum PrepareTarget {
@@ -66,7 +33,6 @@ pub enum PrepareTarget {
         def: Box<MitmDef>,
         limits: Limits,
         trust: Arc<TrustStore>,
-        pin: Arc<SnapshotPin>,
         inline_files: HashMap<String, Vec<u8>>,
     },
 }
@@ -76,7 +42,6 @@ impl PrepareTarget {
         def: MitmDef,
         limits: Limits,
         trust: Arc<TrustStore>,
-        pin: Arc<SnapshotPin>,
         inline_files: HashMap<String, Vec<u8>>,
     ) -> Self {
         if def.enable {
@@ -84,7 +49,6 @@ impl PrepareTarget {
                 def: Box::new(def),
                 limits,
                 trust,
-                pin,
                 inline_files,
             }
         } else {
@@ -133,12 +97,10 @@ enum PreparedKind {
     Disable,
     KeepUnchanged {
         applied: Arc<Applied>,
-        pin: Arc<SnapshotPin>,
     },
     Enable {
         compiled: Box<CompiledSection>,
         trust: Arc<TrustStore>,
-        pin: Arc<SnapshotPin>,
         prepared_ca: Option<Box<PreparedCa>>,
     },
 }
@@ -161,20 +123,16 @@ impl PreparedMitm {
     fn errors(&self) -> Vec<String> {
         match &self.kind {
             PreparedKind::Disable => Vec::new(),
-            PreparedKind::KeepUnchanged { applied, .. } => applied.errors(true),
+            PreparedKind::KeepUnchanged { applied } => applied.errors(true),
             PreparedKind::Enable { compiled, .. } => compiled.applied.errors(true),
         }
     }
 }
 
-/// Result of [`Mitm::commit`] / [`Mitm::close`]. Carries any retired engine or unused
-/// [`SnapshotPin`] out to the caller so pins are never dropped while holding an outer store lock.
 #[must_use]
 pub struct CommitOutcome {
     pub errors: Vec<String>,
     pub all_errors: Vec<String>,
-    _retired_engine: Option<Arc<MitmEngine>>,
-    _retired_pin: Option<Arc<SnapshotPin>>,
 }
 
 pub struct Mitm {
@@ -224,7 +182,6 @@ fn prepare_blocking(
     limits: Limits,
     profile: LimitsProfile,
     trust: Arc<TrustStore>,
-    pin: Arc<SnapshotPin>,
     inline_files: HashMap<String, Vec<u8>>,
     previous: Option<(Arc<Applied>, Arc<TrustStore>)>,
     env: &ParseEnv,
@@ -236,7 +193,7 @@ fn prepare_blocking(
         && applied.compiles_from(&def, env, &prepared)
     {
         return PreparedMitm {
-            kind: PreparedKind::KeepUnchanged { applied, pin },
+            kind: PreparedKind::KeepUnchanged { applied },
             trusted: None,
         };
     }
@@ -254,7 +211,6 @@ fn prepare_blocking(
         kind: PreparedKind::Enable {
             compiled: Box::new(compiled),
             trust,
-            pin,
             prepared_ca,
         },
         trusted: None,
@@ -384,7 +340,6 @@ impl Mitm {
             def,
             limits,
             trust,
-            pin,
             inline_files,
         } = target
         else {
@@ -402,7 +357,6 @@ impl Mitm {
                     limits,
                     profile,
                     trust,
-                    pin,
                     inline_files,
                     previous,
                     &env,
@@ -427,15 +381,19 @@ impl Mitm {
     }
 
     /// Atomically installs a prepared section (or disables MITM when given
-    /// [`PreparedMitm::disable`]). Callers serialize `prepare -> commit` externally; retired
-    /// engines and unused pins are returned so callers holding an outer resource lock can drop
-    /// them after unlocking.
+    /// [`PreparedMitm::disable`]). Callers serialize `prepare -> commit` externally.
     pub fn commit(&self, prepared: PreparedMitm, tasks: Tasks) -> CommitOutcome {
         let mut state = lock(&self.state);
         let PreparedMitm { kind, trusted } = prepared;
         match kind {
-            PreparedKind::Disable => self.disable_locked(&mut state, trusted),
-            PreparedKind::KeepUnchanged { applied, pin } => {
+            PreparedKind::Disable => {
+                self.disable_locked(&mut state, trusted);
+                CommitOutcome {
+                    errors: Vec::new(),
+                    all_errors: Vec::new(),
+                }
+            }
+            PreparedKind::KeepUnchanged { applied } => {
                 if let Some(trusted) = trusted {
                     self.shared.authority.set_host(trusted);
                 }
@@ -447,14 +405,11 @@ impl Mitm {
                 CommitOutcome {
                     errors: applied.errors(false),
                     all_errors: applied.errors(true),
-                    _retired_engine: None,
-                    _retired_pin: Some(pin),
                 }
             }
             PreparedKind::Enable {
                 compiled,
                 trust,
-                pin,
                 prepared_ca,
             } => {
                 let previous = self.current.load_full();
@@ -481,21 +436,10 @@ impl Mitm {
                     if state.running {
                         previous.notify(EVENT_PROFILE_RELOADED);
                     }
-                    return CommitOutcome {
-                        errors,
-                        all_errors,
-                        _retired_engine: None,
-                        _retired_pin: Some(pin),
-                    };
+                    return CommitOutcome { errors, all_errors };
                 }
                 state.applied = Some(applied);
-                let engine = Arc::new(MitmEngine::new(
-                    config,
-                    self.shared.clone(),
-                    trust,
-                    pin,
-                    tasks,
-                ));
+                let engine = Arc::new(MitmEngine::new(config, self.shared.clone(), trust, tasks));
                 self.current.store(Some(engine.clone()));
                 if let Some(previous) = &previous {
                     previous.stop();
@@ -509,24 +453,16 @@ impl Mitm {
                         EVENT_ENGINE_STARTED
                     });
                 }
-                CommitOutcome {
-                    errors,
-                    all_errors,
-                    _retired_engine: previous,
-                    _retired_pin: None,
-                }
+                CommitOutcome { errors, all_errors }
             }
         }
     }
 
-    /// Disables MITM, returning any retired engine so callers can drop it outside outer resource
-    /// locks.
-    pub fn close(&self) -> CommitOutcome {
-        let mut state = lock(&self.state);
-        self.disable_locked(&mut state, None)
+    pub fn close(&self) {
+        self.disable_locked(&mut lock(&self.state), None);
     }
 
-    fn disable_locked(&self, state: &mut State, trusted: Option<HostPin>) -> CommitOutcome {
+    fn disable_locked(&self, state: &mut State, trusted: Option<HostPin>) {
         self.shared
             .authority
             .commit_section(None, Section::Off, trusted);
@@ -536,12 +472,6 @@ impl Mitm {
         if let Some(previous) = previous.as_deref() {
             previous.stop();
             previous.wind_down();
-        }
-        CommitOutcome {
-            errors: Vec::new(),
-            all_errors: Vec::new(),
-            _retired_engine: previous,
-            _retired_pin: None,
         }
     }
 

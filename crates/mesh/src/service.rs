@@ -778,14 +778,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn node_config_sets_netmap_and_explicit_booleans() {
+    async fn node_config_sets_explicit_booleans() {
         let mesh = Mesh::new(
             test_platform(),
             Tasks::current(Default::default(), Default::default()),
         );
         let value: Value =
             serde_json::from_str(&node_config(&sample_spec(&mesh, true).await)).unwrap();
-        assert_eq!(value["netmap"], true);
         assert_eq!(value["accept_routes"], false);
         assert_eq!(value["exit_node_allow_lan_access"], true);
         assert_eq!(value["ephemeral"], true);

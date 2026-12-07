@@ -387,7 +387,8 @@ impl Node {
 
     /// Offers up to `BATCH` packets for the tailnet, passing a TCP GSO segment payload size per
     /// packet (0 for a plain packet), and returns how many were taken; Go copies them before it
-    /// returns. A short count is followed by one `Host::writable`.
+    /// returns. A short count is followed by one `Host::writable`. A segment size may be given
+    /// only where the packet's TCP payload > segment: Go does not checksum a shorter one.
     pub fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize {
         let mut ptrs = [std::ptr::null::<u8>(); BATCH];
         let mut lens = [0usize; BATCH];

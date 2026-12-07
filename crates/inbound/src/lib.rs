@@ -6,6 +6,8 @@ mod ctx;
 mod http;
 mod listener;
 mod listeners;
+#[cfg(test)]
+mod log_capture;
 mod socks;
 mod socks4;
 mod socks5;

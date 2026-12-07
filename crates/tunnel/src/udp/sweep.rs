@@ -39,18 +39,7 @@ pub(super) async fn scan(inner: Arc<Inner>) {
         finish_expired(expired_flows, expired_sessions);
         nat.forget_departed();
 
-        let mut live = Vec::new();
-        lock(&nat.assocs).retain(|w| w.upgrade().inspect(|a| live.push(a.clone())).is_some());
-        for assoc in live {
-            assoc.sweep_idle(idle);
-        }
-
-        let empty = || {
-            nat.flows.is_empty()
-                && nat.slots.is_empty()
-                && nat.assoc_flows.load(Ordering::Acquire) == 0
-                && nat.assoc_slots.load(Ordering::Acquire) == 0
-        };
+        let empty = || nat.flows.is_empty() && nat.slots.is_empty();
         if empty() {
             nat.scanning.store(false, Ordering::Release);
             if empty() || nat.scanning.swap(true, Ordering::AcqRel) {

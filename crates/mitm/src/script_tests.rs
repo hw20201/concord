@@ -791,6 +791,193 @@ async fn a_head_only_response_script_keeps_how_the_unread_body_is_encoded() {
 }
 
 #[tokio::test]
+async fn a_script_head_cannot_bring_back_what_its_connection_header_names() {
+    let names = sync_program(|_| {
+        let header = [("Connection", "Content-Encoding"), ("X-A", "b")]
+            .map(|(name, value)| (name.to_string(), vec![value.to_string()]));
+        Ok(ScriptResult {
+            header: Some(header.into_iter().collect()),
+            ..ScriptResult::default()
+        })
+    });
+    let handler: Handler = Arc::new(|_| Reply {
+        status: 200,
+        headers: vec![("Content-Encoding".into(), "br".into())],
+        body: b"opaque".to_vec(),
+    });
+    let server = start_server(true, &["http/1.1"], handler).await;
+    let rig = scripted_on(&server, vec![("names", names)]);
+    rig.config(config(json!([
+        r"Q = type=http-request,pattern=^https://example\.test/,script-path=names.js",
+        r"R = type=http-response,pattern=^https://example\.test/,script-path=names.js",
+    ])))
+    .await;
+    let mut client = rig.client().await;
+    let request = client.request("POST", "/p", &[("Content-Encoding", "br")], "sealed");
+    let answer = client.send(request).await.unwrap();
+    assert_eq!(answer.header("x-a"), "b");
+    assert!(!answer.headers.contains_key("content-encoding"));
+    let sent = server.requests().remove(0);
+    assert_eq!(sent.headers.get("x-a").unwrap(), "b");
+    assert!(!sent.headers.contains_key("content-encoding"));
+}
+
+#[tokio::test]
+async fn a_length_a_script_head_names_in_connection_stays_out() {
+    let drops = sync_program(|_| {
+        let header = [("Connection", "Content-Length"), ("Content-Length", "10")]
+            .map(|(name, value)| (name.to_string(), vec![value.to_string()]));
+        Ok(ScriptResult {
+            header: Some(header.into()),
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok("0123456789"))).await;
+    let rig = scripted_on(&server, vec![("drops", drops)]);
+    rig.config(config(json!([
+        r"R = type=http-response,pattern=^https://example\.test/,script-path=drops.js",
+    ])))
+    .await;
+    let mut client = rig.client().await;
+    let request = client.request("HEAD", "/p", &[], "");
+    let head = client.send(request).await.unwrap();
+    assert!(!head.headers.contains_key("content-length"));
+}
+
+#[tokio::test]
+async fn an_answer_a_script_makes_204_carries_nothing_over_http2() {
+    let gone = sync_program(|_| {
+        Ok(ScriptResult {
+            status: 204,
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["h2"], Arc::new(|_| Reply::ok("0123456789"))).await;
+    let rig = scripted_on(&server, vec![("gone", gone)]);
+    let mut raw = config(json!([
+        r"G = type=http-response,pattern=^https://example\.test/,script-path=gone.js",
+    ]));
+    raw["h2"] = json!(true);
+    rig.config(raw).await;
+    let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    let answer = client.get("/p").await;
+    assert_eq!(answer.status.as_u16(), 204);
+    assert!(!answer.headers.contains_key("content-length"));
+    assert!(answer.body.is_empty());
+}
+
+#[tokio::test]
+async fn a_response_rule_reads_the_request_line_its_connection_took() {
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok("ok"))).await;
+    let rig = rig_for(&server, None);
+    let mut raw = config(json!([]));
+    raw["header-rewrite"] = json!([
+        r"http-response ^https://example\.test/ request-head HTTP/1\.1 header-add X-Line h1",
+    ]);
+    raw["h2"] = json!(true);
+    let errors = rig.config(raw).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    assert_eq!(client.get("/p").await.header("x-line"), "h1");
+}
+
+#[tokio::test]
+async fn a_response_script_reads_the_head_that_was_sent() {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let reads = {
+        let seen = seen.clone();
+        sync_program(move |invocation| {
+            *lock(&seen) = invocation.request.as_ref().map(|r| r.header.clone());
+            Ok(ScriptResult::default())
+        })
+    };
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let rig = scripted_on(&server, vec![("reads", reads)]);
+    rig.config(config(json!([
+        r"R = type=http-response,pattern=^https://example\.test/,script-path=reads.js",
+    ])))
+    .await;
+    let mut client = rig.client().await;
+    let headers = [("Connection", "x-hop"), ("X-Hop", "1"), ("X-Kept", "1")];
+    let request = client.request("GET", "/p", &headers, "");
+    client.send(request).await.unwrap();
+    let header = lock(&seen).take().unwrap();
+    assert_eq!(header["X-Kept"], ["1"]);
+    assert_eq!(header["Host"], ["example.test"]);
+    assert!(!header.contains_key("X-Hop"));
+}
+
+#[tokio::test]
+async fn a_response_script_head_leaves_the_length_to_the_answer() {
+    let adds = sync_program(|_| {
+        Ok(ScriptResult {
+            header: Some([("X-Added".into(), vec!["1".into()])].into()),
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok("0123456789"))).await;
+    let rig = scripted_on(&server, vec![("adds", adds)]);
+    rig.config(config(json!([
+        r"R = type=http-response,pattern=^https://example\.test/,script-path=adds.js",
+    ])))
+    .await;
+    let mut client = rig.client().await;
+    let request = client.request("HEAD", "/p", &[], "");
+    let head = client.send(request).await.unwrap();
+    assert_eq!(head.header("x-added"), "1");
+    assert_eq!(head.header("content-length"), "10");
+}
+
+#[tokio::test]
+async fn a_304_a_script_makes_200_states_the_length_of_what_it_sends() {
+    let revives = sync_program(|_| {
+        Ok(ScriptResult {
+            status: 200,
+            header: Some([("X-Added".into(), vec!["1".into()])].into()),
+            ..ScriptResult::default()
+        })
+    });
+    // Written by hand: a test server leaves the length off its own 304.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request_head(&mut socket).await;
+        let reply =
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 123\r\nConnection: close\r\n\r\n";
+        socket.write_all(reply).await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("revives".into(), revives);
+    let rig = rig_dialing(addr, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    write_scripts(&rig, &["revives"]);
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "hostname": ["example.test"],
+            "script": [r"R = type=http-response,pattern=^http://example\.test/,script-path=revives.js"],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    rig.mitm.set_capture(true);
+    let request = "GET /p HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+    let wire = wire_exchange(&rig, request).await;
+    let (head, body) = split_head(&wire);
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-length: 0"), "{head}");
+    assert!(body.is_empty());
+    // The wire alone would not tell: the server writing it corrects a length its body belies.
+    let answered = rig.mitm.exchange(1).unwrap().response_header.unwrap();
+    assert_eq!(answered["Content-Length"], ["0"]);
+    origin.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_trailer_a_script_declares_for_an_unread_body_decides_what_frames_it() {
     let declares = sync_program(|request| {
         let url = &request.request.as_ref().unwrap().url;
@@ -876,11 +1063,34 @@ async fn an_encoding_a_script_names_for_an_unread_body_stands_over_the_one_recor
     let answer = client.send(request).await.unwrap();
     let sent = server.requests().remove(0).headers;
     assert_eq!(sent.get("content-encoding").unwrap(), "x-named");
-    assert_eq!(sent.get("trailer").unwrap(), "x-named");
+    assert!(!sent.contains_key("trailer"), "no field of it ever came");
     assert_eq!(answer.header("content-encoding"), "x-named");
+    assert!(!answer.headers.contains_key("trailer"));
     assert!(!answer.headers.contains_key("transfer-encoding"));
     assert_eq!(answer.header("content-length"), wire.len().to_string());
     assert_eq!(answer.body, wire);
+}
+
+#[tokio::test]
+async fn a_response_script_reads_the_length_of_the_body_a_rewrite_left() {
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = seen.clone();
+    let reads = sync_program(move |invocation| {
+        let response = invocation.response.as_ref().unwrap();
+        *lock(&sink) = crate::testing::header_value(&response.header, "content-length");
+        Ok(ScriptResult::default())
+    });
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok("a"))).await;
+    let rig = scripted_on(&server, vec![("reads", reads)]);
+    let mut raw = config(json!([
+        r"R = type=http-response,pattern=^https://example\.test/,script-path=reads.js",
+    ]));
+    raw["body-rewrite"] = json!([r"http-response ^https://example\.test/ a aaaa"]);
+    let errors = rig.config(raw).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let answer = rig.client().await.get("/p").await;
+    assert_eq!(answer.text(), "aaaa");
+    assert_eq!(*lock(&seen), "4");
 }
 
 #[tokio::test]
@@ -934,7 +1144,7 @@ async fn a_head_only_response_script_keeps_the_length_when_inflation_passes_the_
 }
 
 #[tokio::test]
-async fn a_replayed_body_keeps_an_encoding_its_connection_header_names() {
+async fn a_replayed_body_loses_an_encoding_its_connection_header_names() {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::Write::write_all(&mut gz, b"hello world").unwrap();
     let wire = gz.finish().unwrap();
@@ -959,12 +1169,34 @@ async fn a_replayed_body_keeps_an_encoding_its_connection_header_names() {
     )]);
     let errors = rig.config(raw).await;
     assert!(errors.is_empty(), "{errors:?}");
-    let mut client = Client::tls(&rig, "example.test", 443, &["http/1.1"])
-        .await
-        .unwrap();
+    let mut client = rig.client().await;
     let answer = client.get("/p").await;
     assert_eq!(answer.body, wire);
-    assert_eq!(answer.header("content-encoding"), "gzip");
+    assert!(!answer.headers.contains_key("content-encoding"));
+}
+
+#[tokio::test]
+async fn a_body_a_rewrite_read_whole_is_framed_by_what_it_holds_not_by_a_scripts_trailer() {
+    let declares = sync_program(|_| {
+        Ok(ScriptResult {
+            header: Some([("Trailer".into(), vec!["x-named".into()])].into()),
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok("as it came"))).await;
+    let rig = scripted_on(&server, vec![("declare", declares)]);
+    let mut raw = config(json!([
+        r"R = type=http-response,pattern=^https://example\.test/,script-path=declare.js",
+    ]));
+    raw["body-rewrite"] = json!([r"http-response ^https://example\.test/ unmatched changed"]);
+    let errors = rig.config(raw).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = rig.client().await;
+    let answer = client.get("/p").await;
+    assert_eq!(answer.header("content-length"), "10");
+    assert!(!answer.headers.contains_key("trailer"));
+    assert!(!answer.headers.contains_key("transfer-encoding"));
+    assert_eq!(answer.text(), "as it came");
 }
 
 #[tokio::test]
@@ -2096,6 +2328,175 @@ async fn script_permit_held_until_runtime_thread_exits_and_shared_across_reloads
 
 #[cfg(feature = "script")]
 #[tokio::test]
+async fn a_bad_framing_value_a_script_hands_back_reaches_the_check() {
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let rig = rig_for(&server, None);
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(
+        rig.resources().join("frames.js"),
+        r"
+        const length = ['Content-Length', '3'];
+        const answers = {
+            '/value': { 'Content-Length': ['3', '3\u0001'] },
+            '/alias': { 'content-length': '9', 'Content-Length': '3' },
+            '/coding': { 'Content-Length': '3', 'Transfer-Encoding': 'chunked\u0001' },
+            '/entries': [
+                { field: length[0], value: length[1] },
+                { field: length[0], value: '3\u0001' },
+            ],
+            '/plain': { 'Content-Length': '3', 'X-Bad': 'a\u0001' },
+        };
+        $done({ headers: answers['/' + $request.url.split('/').pop()] });
+        ",
+    )
+    .unwrap();
+    rig.config(config(json!([
+        r"F = type=http-request,pattern=^https://example\.test/,requires-body=1,script-path=frames.js",
+    ])))
+    .await;
+    let client = || Client::tls(&rig, "example.test", 443, &["http/1.1"]);
+    for path in ["/value", "/alias", "/coding", "/entries"] {
+        let mut rejected = client().await.unwrap();
+        let request = rejected.request("POST", path, &[], "old");
+        assert!(rejected.send(request).await.is_err(), "{path}");
+    }
+    assert_eq!(server.heads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let mut plain = client().await.unwrap();
+    let request = plain.request("POST", "/plain", &[], "old");
+    assert_eq!(plain.send(request).await.unwrap().status, 200);
+    assert!(!server.requests().remove(0).headers.contains_key("x-bad"));
+}
+
+#[tokio::test]
+async fn a_response_script_without_the_body_may_not_return_one() {
+    let replaces = sync_program(|_| {
+        Ok(ScriptResult {
+            body: Some(b"replaced".to_vec()),
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok("secret"))).await;
+    let rig = scripted_on(&server, vec![("replaces", replaces)]);
+    rig.config(config(json!([
+        r"R = type=http-response,pattern=^https://example\.test/,script-path=replaces.js",
+    ])))
+    .await;
+    let mut client = rig.client().await;
+    let request = client.request("GET", "/p", &[], "");
+    assert!(client.send(request).await.is_err());
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn an_unpaired_surrogate_does_not_pass_a_result_unjudged() {
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let rig = rig_for(&server, None);
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(
+        rig.resources().join("length.js"),
+        r"$done({ headers: { 'Content-Length': '3\ud800' } });",
+    )
+    .unwrap();
+    std::fs::write(rig.resources().join("body.js"), r"$done('\ud800');").unwrap();
+    rig.config(config(json!([
+        r"L = type=http-request,pattern=^https://example\.test/length,requires-body=1,script-path=length.js",
+        r"B = type=http-response,pattern=^https://example\.test/body,script-path=body.js",
+    ])))
+    .await;
+    let client = || Client::tls(&rig, "example.test", 443, &["http/1.1"]);
+    let mut rejected = client().await.unwrap();
+    let request = rejected.request("POST", "/length", &[], "old");
+    assert!(rejected.send(request).await.is_err());
+    assert_eq!(server.heads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let mut aborted = client().await.unwrap();
+    let request = aborted.request("GET", "/body", &[], "");
+    assert!(aborted.send(request).await.is_err());
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
+async fn a_field_the_host_cannot_read_does_not_pass_a_result_unjudged() {
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let rig = rig_for(&server, None);
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(
+        rig.resources().join("holes.js"),
+        r"
+        const padding = ['a', 'b'];
+        delete padding[0];
+        $done({ headers: { 'Content-Length': '9', 'X-A': padding } });
+        ",
+    )
+    .unwrap();
+    std::fs::write(
+        rig.resources().join("status.js"),
+        r"$done({ status: 1e30, body: 'unasked' });",
+    )
+    .unwrap();
+    rig.config(config(json!([
+        r"H = type=http-request,pattern=^https://example\.test/holes,requires-body=1,script-path=holes.js",
+        r"S = type=http-response,pattern=^https://example\.test/status,script-path=status.js",
+    ])))
+    .await;
+    let client = || Client::tls(&rig, "example.test", 443, &["http/1.1"]);
+    let mut rejected = client().await.unwrap();
+    let request = rejected.request("POST", "/holes", &[], "old");
+    assert!(rejected.send(request).await.is_err());
+    assert_eq!(server.heads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let mut aborted = client().await.unwrap();
+    let request = aborted.request("GET", "/status", &[], "");
+    assert!(aborted.send(request).await.is_err());
+}
+
+#[tokio::test]
+async fn an_empty_body_a_rewrite_gave_up_on_is_not_handed_to_a_script() {
+    let replaces = sync_program(|_| {
+        Ok(ScriptResult {
+            body: Some(b"given".to_vec()),
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok(""))).await;
+    let rig = scripted_on(&server, vec![("replaces", replaces)]);
+    let mut raw = config(json!([
+        r"R = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=replaces.js",
+    ]));
+    raw["limits"] = json!({"max-body-size": 64, "body-buffer": 512});
+    raw["body-rewrite"] = json!([format!(
+        r"http-response ^https://example\.test/ ^ {}",
+        "x".repeat(600)
+    )]);
+    rig.config(raw).await;
+    let mut client = rig.client().await;
+    assert_eq!(client.get("/p").await.text(), "");
+}
+
+#[tokio::test]
+async fn a_request_that_had_no_body_takes_the_one_its_script_gives() {
+    let fills = sync_program(|invocation| {
+        assert!(invocation.request.as_ref().unwrap().body.is_none());
+        Ok(ScriptResult {
+            body: Some(b"given".to_vec()),
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let rig = scripted_on(&server, vec![("fills", fills)]);
+    rig.config(config(json!([
+        r"F = type=http-request,pattern=^https://example\.test/,requires-body=1,script-path=fills.js",
+    ])))
+    .await;
+    let mut client = rig.client().await;
+    let request = client.request("POST", "/p", &[("content-encoding", "gzip")], "");
+    assert_eq!(client.send(request).await.unwrap().status, 200);
+    let sent = server.requests().remove(0);
+    assert_eq!(sent.body, b"given");
+    assert_eq!(sent.headers["content-length"], "5");
+    assert!(!sent.headers.contains_key("content-encoding"));
+}
+
+#[cfg(feature = "script")]
+#[tokio::test]
 async fn quickjs_runtime_enforces_per_slot_memory_share() {
     let server = start_server(true, &["http/1.1"], echo()).await;
     let rig = rig_for(&server, None);
@@ -2208,7 +2609,6 @@ async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
                 def,
                 limits,
                 mitm.current_trust(),
-                crate::testing::empty_pin(),
                 std::collections::HashMap::new(),
             ),
             &tasks,
@@ -2233,19 +2633,19 @@ async fn android_mitm_uses_android_defaults_and_rejects_invalid_limits() {
     let _ = mitm.run_script("Probe").await.unwrap();
     assert_eq!(*lock(&observed), vec![12 << 20]);
 
-    // Invalid limits (budget too small) must be rejected by resolve_limits before prepare and keep
+    // Invalid limits (script pool too small) must be rejected by resolve_limits before prepare and keep
     // the active engine intact.
     let bad: RawConfig = serde_json::from_value(json!({
         "enable": true,
         "hostname": ["example.test"],
         "skip-server-cert-verify": true,
-        "limits": { "memory-budget": 1024 },
+        "limits": { "script-concurrency": 4, "script-memory": 2 },
         "script": ["Probe = type=generic, script-path=probe.js"],
     }))
     .unwrap();
     assert!(
         crate::resolve_limits(MitmDef::read(&bad).limits, true).is_err(),
-        "too-small memory-budget must be rejected"
+        "a script pool below one byte a slot must be rejected"
     );
     assert_eq!(
         mitm.engine().unwrap().core.config.limits,
@@ -2323,7 +2723,9 @@ async fn shrink_reload_caps_delayed_old_gen_and_blocks_new_until_old_exits() {
         let engine = gen1.clone();
         async move { engine.run_script("Hold").await }
     });
-    entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the first script is admitted");
     assert_eq!(*lock(&seen), vec![32 << 20]);
 
     // Reload to Gen 2: shrink to 16 MiB pool, C = 2 -> 8 MiB per slot.
@@ -2492,16 +2894,14 @@ async fn committed_background_compile_queues_behind_busy_slot_and_installs_after
     assert!(out.error.is_empty(), "{}", out.error);
     assert_eq!(out.result, r#"{"ok":true}"#);
 
-    // Hold the sole live ScriptPool slot while preparing and committing cold `small.js` on a
-    // current_thread runtime: compile uses the dedicated CompileGate outside ScriptPool so
-    // prepare/commit succeed immediately without blocking on live scripts.
     let held = mitm
         .engine()
         .unwrap()
         .core
         .shared
         .script_pool
-        .try_enter()
+        .enter(Duration::ZERO)
+        .await
         .unwrap();
     let small_raw: RawConfig = serde_json::from_value(json!({
         "enable": true,
@@ -2562,6 +2962,7 @@ async fn cancelled_compile_does_not_pollute_program_cache_or_overwrite_newer_gen
             &self,
             name: &str,
             _source: &[u8],
+            _memory_limit: usize,
         ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
             if name == "stale.js" {
                 *concord_common::sync::lock(&self.entered.0) = true;
@@ -2820,6 +3221,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
             &self,
             _name: &str,
             _source: &[u8],
+            _memory_limit: usize,
         ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
             let count = self.0.clone();
             Ok(sync_program(move |_| {
@@ -3280,6 +3682,7 @@ async fn wire_http1_connection_trailer_and_header_only_script_after_bypass_prese
             &self,
             _name: &str,
             _source: &[u8],
+            _memory_limit: usize,
         ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
             let runs = self.0.clone();
             Ok(sync_program(move |invocation| {
@@ -3455,6 +3858,7 @@ async fn outbound_framing_clears_or_renames_trailers_and_preserves_trailers_when
             &self,
             name: &str,
             _source: &[u8],
+            _memory_limit: usize,
         ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
             match name {
                 "clear.js" => Ok(sync_program(|_| {

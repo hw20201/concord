@@ -19,26 +19,12 @@ use concord_tunnel::{ConnTable, Tunnel};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::super::index::{index_path, managed_path, managed_rel, marker_path, staging_dir};
+use super::super::index::{index_path, managed_path, managed_rel, staging_dir};
 use super::*;
 use crate::engine::events::OrderedEvents;
 use crate::engine::mitm::DeviceClock;
 use crate::engine::tests::{block_index, unblock_index};
 use crate::error::ResourceError;
-
-impl ResourceStore {
-    pub(crate) fn has_active_profile(&self) -> bool {
-        matches!(lock(&self.state).lifecycle, Lifecycle::Active(_))
-    }
-
-    pub(crate) fn is_closed_for_test(&self) -> bool {
-        matches!(lock(&self.state).lifecycle, Lifecycle::Closed)
-    }
-
-    pub(crate) fn pin_count(&self, file: &str) -> usize {
-        lock(&self.state).pins.get(file).copied().unwrap_or(0)
-    }
-}
 
 #[derive(Default)]
 struct RecordingSink {
@@ -151,14 +137,13 @@ impl Rig {
         let ordered = OrderedEvents::new(events_sink.clone(), tasks.clone());
         let table = ConnTable::new(events_sink.clone(), tasks.clone());
         let tunnel = Tunnel::new(table.clone(), LoopbackGuard::new(false), tasks.clone());
-        let apply_gate = Arc::new(tokio::sync::Mutex::new(()));
         let handles = StoreHandles {
             home: home.clone(),
             fetcher: answers.clone(),
             events: ordered,
             table,
             io_tasks: tasks.clone(),
-            apply_gate,
+            gate: Arc::default(),
         };
         let store = ResourceStore::open(handles);
         let env = MitmEnv {
@@ -198,15 +183,18 @@ impl Rig {
         self.store.prepare_apply(self.mitm.clone(), applied).await
     }
 
-    async fn try_apply_modules(&self, modules: Vec<AppliedModule>) -> Result<(), Failure> {
-        let _apply = self.store.apply_gate.lock().await;
-        let prepared = self.prepare(listing_modules(), modules).await?;
-        prepared.persist().await?.commit().finish().await;
+    async fn try_apply(
+        &self,
+        section: MitmDef,
+        modules: Vec<AppliedModule>,
+    ) -> Result<(), Failure> {
+        let prepared = self.prepare(section, modules).await?;
+        prepared.commit(None).finish().await;
         Ok(())
     }
 
     async fn apply_modules(&self, modules: Vec<AppliedModule>) {
-        self.try_apply_modules(modules).await.unwrap();
+        self.try_apply(listing_modules(), modules).await.unwrap();
     }
 
     async fn wait_idle(&self) {
@@ -237,6 +225,19 @@ impl Rig {
 
     fn read_resource(&self, rel: &str) -> Vec<u8> {
         std::fs::read(self.dir.path().join(RESOURCES_DIR).join(rel)).unwrap()
+    }
+
+    async fn fetched(&self, url: &str, body: &[u8]) -> String {
+        self.answers.set(url, 200, body);
+        self.apply_modules(vec![reading(&[url], &[])]).await;
+        self.wait_idle().await;
+        let rel = managed_rel(&stored_name(url, body));
+        assert_eq!(self.store.stored(url).as_deref(), Some(rel.as_str()));
+        rel
+    }
+
+    async fn run(&self, script: &str) -> String {
+        self.mitm.run_script(script).await.unwrap().result
     }
 
     fn resource_exists(&self, rel: &str) -> bool {
@@ -300,190 +301,96 @@ fn scripting(urls: &[&str]) -> AppliedModule {
     module
 }
 
-fn adopting(url: &str, file: &str) -> AppliedModule {
-    let mut module = reading(&[url], &[]);
-    module.spec.adopt_resources = BTreeMap::from([(url.to_string(), file.to_string())]);
-    module
+#[tokio::test]
+async fn an_index_that_cannot_be_read_starts_empty_and_the_files_are_fetched_again() {
+    let keep = stored_name("https://keep.test/a.js", b"keep");
+    for broken in ["{not valid json", "a directory"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
+        std::fs::write(dir.path().join(managed_path(&keep)), b"keep").unwrap();
+        let index = dir.path().join(index_path());
+        if broken == "a directory" {
+            std::fs::create_dir(&index).unwrap();
+        } else {
+            std::fs::write(&index, broken).unwrap();
+        }
+        let rig = Rig::at(dir);
+        assert!(lock(&rig.store.state).index.urls.is_empty(), "{broken}");
+        assert!(!rig.resource_exists(&managed_rel(&keep)), "{broken}");
+        if broken == "a directory" {
+            std::fs::remove_dir(rig.dir.path().join(index_path())).unwrap();
+        }
+        rig.fetched(URL, b"again").await;
+        drop(rig.shutdown_into_dir().await);
+    }
 }
 
 #[tokio::test]
-async fn fresh_home_opens_twice_read_write_and_unknown_or_unclaimed_opens_read_only() {
-    // 1. Fresh home opens ReadWrite twice; creates marker and v2 index.
-    let rig1 = Rig::new();
-    assert_eq!(rig1.store.access(), StoreAccess::ReadWrite);
-    assert!(rig1.dir.path().join(marker_path()).is_file());
-    let v2: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(rig1.dir.path().join(index_path())).unwrap())
-            .unwrap();
-    assert_eq!(v2["version"], 2);
-    assert!(v2.get("inline").is_none());
-    let dir = rig1.shutdown_into_dir().await;
+async fn a_file_missing_or_of_another_length_is_fetched_again_and_a_damaged_one_rewritten() {
+    let rig = Rig::new();
+    let rel = rig.fetched(URL, b"content").await;
+    let mut dir = rig.shutdown_into_dir().await;
 
-    let rig2 = Rig::at(dir);
-    assert_eq!(rig2.store.access(), StoreAccess::ReadWrite);
-    drop(rig2.shutdown_into_dir().await);
+    for damaged in [None, Some(&b"short"[..])] {
+        let file = dir.path().join(RESOURCES_DIR).join(&rel);
+        match damaged {
+            Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let rig = Rig::at(dir);
+        assert_eq!(rig.store.stored(URL), None, "{damaged:?}");
+        assert!(!rig.resource_exists(&rel), "{damaged:?}");
+        rig.fetched(URL, b"content").await;
+        assert_eq!(rig.read_resource(&rel), b"content");
+        dir = rig.shutdown_into_dir().await;
+    }
 
-    // 2. Missing JSON with an existing empty managed/ -> ReadOnly("index_missing_with_data").
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
-    let rig_empty = Rig::at(dir);
-    assert_eq!(
-        rig_empty.store.access(),
-        StoreAccess::ReadOnly("index_missing_with_data"),
-        "missing JSON with existing empty managed/ must open ReadOnly"
-    );
-    assert!(!rig_empty.dir.path().join(index_path()).exists());
-    drop(rig_empty.shutdown_into_dir().await);
-
-    // 2c. Missing JSON + valid regular .concord-managed marker + no legacy resources ->
-    //     MUST open ReadOnly("index_missing_with_data"), without writing index or deleting staging.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
-    std::fs::write(dir.path().join(marker_path()), b"concord-mitm-managed-v1\n").unwrap();
-    std::fs::create_dir_all(dir.path().join(staging_dir())).unwrap();
-    std::fs::write(dir.path().join(staging_dir()).join("keep.tmp"), b"keep").unwrap();
-    let rig_marker_only = Rig::at(dir);
-    assert_eq!(
-        rig_marker_only.store.access(),
-        StoreAccess::ReadOnly("index_missing_with_data"),
-        "missing JSON with valid .concord-managed marker and no legacy data must open ReadOnly"
-    );
-    assert!(!rig_marker_only.dir.path().join(index_path()).exists());
-    assert!(
-        rig_marker_only
-            .dir
-            .path()
-            .join(staging_dir())
-            .join("keep.tmp")
-            .is_file(),
-        "ReadOnly open must not wipe .staging/"
-    );
-    drop(rig_marker_only.shutdown_into_dir().await);
-
-    // 3. Index missing with existing managed/ file -> ReadOnly, rejects at first admission with
-    //    ZERO staging files and ZERO HTTP calls, preserves file.
-    let dir = tempfile::tempdir().unwrap();
-    let keep_name = stored_name(URL, b"keep-me");
-    std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
-    std::fs::write(dir.path().join(managed_path(&keep_name)), b"keep-me").unwrap();
+    // The same length passes the open; the next refresh puts the content back.
+    std::fs::write(dir.path().join(RESOURCES_DIR).join(&rel), b"CONTENT").unwrap();
     let rig = Rig::at(dir);
-    assert_eq!(
-        rig.store.access(),
-        StoreAccess::ReadOnly("index_missing_with_data")
-    );
-    rig.answers.set(URL, 200, b"overwrite");
+    assert_eq!(rig.store.stored(URL), Some(rel.clone()));
+    rig.answers.set(URL, 200, b"content");
     rig.apply_modules(vec![reading(&[URL], &[])]).await;
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
+    assert_eq!(rig.read_resource(&rel), b"content");
     assert_eq!(
-        rig.answers.calls.load(Ordering::SeqCst),
-        0,
-        "ReadOnly store must reject before any HTTP request"
+        rig.sink.module_phases("m").last(),
+        Some(&ResourcePhase::Updated)
     );
-    assert!(
-        !rig.dir.path().join(staging_dir()).exists(),
-        "ReadOnly store must not create .staging/"
-    );
-    assert!(rig.dir.path().join(managed_path(&keep_name)).is_file());
-    assert!(!rig.dir.path().join(index_path()).exists());
-    assert!(
-        rig.sink
-            .module_phases("m")
-            .iter()
-            .any(|p| matches!(p, ResourcePhase::Failed(_))),
-        "ReadOnly store must report Failed on first admission"
-    );
-    drop(rig.shutdown_into_dir().await);
 
-    // 4. Index missing with legacy file -> ReadOnly, preserves legacy file.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(RESOURCES_DIR)).unwrap();
-    std::fs::write(dir.path().join(RESOURCES_DIR).join("old.js"), b"legacy").unwrap();
+    // An entry naming anything but a file of `managed/` is not taken.
+    let dir = rig.shutdown_into_dir().await;
+    let index = dir.path().join(index_path());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    json["urls"]["https://invalid.test/bad.js"] = serde_json::json!({ "file": "../bad.js" });
+    std::fs::write(&index, serde_json::to_vec(&json).unwrap()).unwrap();
+    std::fs::write(dir.path().join(MANAGED_DIR).join("../bad.js"), b"bad").unwrap();
     let rig = Rig::at(dir);
-    assert_eq!(
-        rig.store.access(),
-        StoreAccess::ReadOnly("index_missing_with_data")
-    );
-    assert!(rig.dir.path().join(RESOURCES_DIR).join("old.js").is_file());
-    drop(rig.shutdown_into_dir().await);
-
-    // 5. Corrupt JSON -> ReadOnly, preserves corrupt file and managed/ files.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
-    std::fs::write(dir.path().join(index_path()), b"{not valid json").unwrap();
-    std::fs::write(dir.path().join(managed_path(&keep_name)), b"keep-me").unwrap();
-    let rig = Rig::at(dir);
-    assert_eq!(rig.store.access(), StoreAccess::ReadOnly("index_corrupt"));
-    assert_eq!(
-        std::fs::read(rig.dir.path().join(index_path())).unwrap(),
-        b"{not valid json"
-    );
-    assert!(rig.dir.path().join(managed_path(&keep_name)).is_file());
-    drop(rig.shutdown_into_dir().await);
-
-    // 6. Unreadable index (directory at index path) -> ReadOnly("index_unreadable").
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(index_path())).unwrap();
-    let rig = Rig::at(dir);
-    assert_eq!(
-        rig.store.access(),
-        StoreAccess::ReadOnly("index_unreadable")
-    );
-    drop(rig.shutdown_into_dir().await);
-
-    // 7. Non-empty managed/ without .concord-managed marker (even with valid v2 index) -> ReadOnly.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
-    std::fs::write(dir.path().join(managed_path(&keep_name)), b"unclaimed").unwrap();
-    std::fs::write(dir.path().join(index_path()), br#"{"version":2,"urls":{}}"#).unwrap();
-    let rig = Rig::at(dir);
-    assert_eq!(
-        rig.store.access(),
-        StoreAccess::ReadOnly("unclaimed_managed_dir")
-    );
-    assert!(rig.dir.path().join(managed_path(&keep_name)).is_file());
+    assert_eq!(rig.store.stored("https://invalid.test/bad.js"), None);
+    assert_eq!(rig.store.stored(URL), Some(rel));
+    assert!(rig.resource_exists("bad.js"));
     drop(rig.shutdown_into_dir().await);
 }
 
 #[tokio::test]
-async fn copy_only_v1_migration_preserves_legacy_files_and_inline_stays_in_memory() {
+async fn an_index_of_an_older_format_starts_empty_and_inline_stays_in_memory() {
+    const OLD: &str = "https://old.test/a.js";
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(RESOURCES_DIR)).unwrap();
-    std::fs::write(dir.path().join(RESOURCES_DIR).join("legacy.js"), b"v1-body").unwrap();
     std::fs::write(
         dir.path().join(index_path()),
-        r#"{
-            "urls": {
-                "https://legacy.test/a.js": {"file": "legacy.js"},
-                "https://evil.test/b.js": {"file": "../escape.js"}
-            },
-            "inline": ["old-inline.js"]
-        }"#,
+        serde_json::json!({ "urls": { OLD: { "file": "a.js" } }, "inline": [] }).to_string(),
     )
     .unwrap();
-
     let rig = Rig::at(dir);
-    assert_eq!(rig.store.access(), StoreAccess::ReadWrite);
-    let expected = stored_name("https://legacy.test/a.js", b"v1-body");
-    assert_eq!(
-        rig.store.stored("https://legacy.test/a.js").as_deref(),
-        Some(managed_rel(&expected).as_str())
-    );
-    assert_eq!(rig.store.stored("https://evil.test/b.js"), None);
-    assert_eq!(rig.read_resource(&managed_rel(&expected)), b"v1-body");
-    // Copy-only migration NEVER deletes legacy files in mitm/resources/.
-    assert_eq!(
-        std::fs::read(rig.dir.path().join(RESOURCES_DIR).join("legacy.js")).unwrap(),
-        b"v1-body"
-    );
-    let v2: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(rig.dir.path().join(index_path())).unwrap()).unwrap();
-    assert_eq!(v2["version"], 2);
-    assert!(v2.get("inline").is_none());
+    assert_eq!(rig.store.stored(OLD), None);
+    rig.fetched(OLD, b"fetched").await;
 
-    // Inline scripts stay in candidate memory only and are never written to disk.
-    let mod_inline = reading(&[], &["$done({ inline: true });"]);
-    let inline_name = mod_inline.def.inline_files[0].file.clone();
-    rig.apply_modules(vec![mod_inline]).await;
+    let module = reading(&[], &["$done({ inline: true });"]);
+    let inline_name = module.def.inline_files[0].file.clone();
+    rig.apply_modules(vec![module]).await;
     rig.wait_idle().await;
     assert!(!rig.resource_exists(&inline_name));
     assert!(!rig.resource_exists(&managed_rel(&inline_name)));
@@ -491,119 +398,54 @@ async fn copy_only_v1_migration_preserves_legacy_files_and_inline_stays_in_memor
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn fetched_file_persists_replacement_unlinks_after_a_failed_index_replace_and_pin_drop_no_sweep()
- {
+async fn a_replaced_file_stays_until_the_next_open_and_an_unwritten_index_installs_nothing() {
     let rig = Rig::new();
     assert_eq!(
         rig.store.state_of_for_module("m", URL),
         (None, ResourceState::Missing, None)
     );
-
-    rig.answers.set(URL, 200, b"one");
-    rig.apply_modules(vec![reading(&[URL], &[])]).await;
-    rig.wait_idle().await;
-
-    let first_bare = stored_name(URL, b"one");
-    let first_rel = managed_rel(&first_bare);
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(first_rel.as_str()));
-    assert_eq!(rig.read_resource(&first_rel), b"one");
+    let first = rig.fetched(URL, b"one").await;
     assert_eq!(
         rig.store.state_of_for_module("m", URL),
-        (Some(first_rel.clone()), ResourceState::Ok, None)
+        (Some(first.clone()), ResourceState::Ok, None)
     );
-
-    // Hold an external SnapshotPin on `first_bare` to verify pin drop does NOT trigger sweep.
-    let external_pin = {
-        let mut state = lock(&rig.store.state);
-        rig.store
-            .pin_files_locked(&mut state.pins, vec![first_bare.clone()])
-    };
-    assert!(rig.store.pin_count(&first_bare) >= 1);
+    let second = rig.fetched(URL, b"one").await;
+    assert_eq!(second, first);
 
     rig.answers.set(URL, 200, b"two");
     rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
+    let second = managed_rel(&stored_name(URL, b"two"));
+    assert_eq!(rig.store.stored(URL).as_deref(), Some(second.as_str()));
+    assert!(rig.resource_exists(&first), "nothing is removed while open");
 
-    let second_bare = stored_name(URL, b"two");
-    let second_rel = managed_rel(&second_bare);
-    assert_ne!(second_bare, first_bare);
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(second_rel.as_str()));
-    assert_eq!(rig.read_resource(&second_rel), b"two");
-    assert!(
-        rig.resource_exists(&first_rel),
-        "external SnapshotPin must protect old file during post-persist sweep"
-    );
-
-    // Dropping the last SnapshotPin releases pin count to 0 without triggering filesystem sweep.
-    drop(external_pin);
-    assert_eq!(rig.store.pin_count(&first_bare), 0);
-    assert!(
-        rig.resource_exists(&first_rel),
-        "dropping last SnapshotPin must NOT trigger filesystem sweep"
-    );
-
-    // Verify composed script module pins its managed file inside the active MitmEngine and
-    // releases it cleanly on profile replacement without deadlock.
-    rig.apply_modules(vec![scripting(&[URL])]).await;
-    rig.wait_idle().await;
-    assert!(
-        rig.store.pin_count(&second_bare) >= 1,
-        "composed script module must pin second_bare inside active MitmEngine"
-    );
-    rig.apply_modules(vec![reading(&[], &["$done({});"])]).await;
-    rig.wait_idle().await;
-    assert_eq!(rig.store.pin_count(&second_bare), 0);
-
-    // Restore URL module with `two` for the index-persist fault check below.
-    rig.answers.set(URL, 200, b"two");
-    rig.apply_modules(vec![reading(&[URL], &[])]).await;
-    rig.wait_idle().await;
-
-    // The index cannot be written: new file `three` must remain in `managed/`, memory index
-    // keeps `two`, module gets `Failed`.
     let index_file = rig.dir.path().join(index_path());
     let index_aside = block_index(&index_file);
     rig.answers.set(URL, 200, b"three");
     rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
-
-    let third_bare = stored_name(URL, b"three");
-    let third_rel = managed_rel(&third_bare);
-    assert!(
-        rig.resource_exists(&third_rel),
-        "a failed index persist must not delete the renamed new file"
-    );
-    assert_eq!(
-        rig.store.stored(URL).as_deref(),
-        Some(second_rel.as_str()),
-        "memory index must retain old version on uncertain index persist"
-    );
+    assert_eq!(rig.store.stored(URL).as_deref(), Some(second.as_str()));
     assert!(
         matches!(
             rig.sink.module_phases("m").last(),
             Some(ResourcePhase::Failed(_))
         ),
-        "module must receive Failed on uncertain index persist: {:?}",
+        "{:?}",
         rig.sink.module_phases("m")
     );
-
-    // Clean reopen sweeps the unreferenced & unpinned `first_bare` and `third_bare`.
     unblock_index(&index_file, &index_aside);
+
     let dir = rig.shutdown_into_dir().await;
     let reopened = Rig::at(dir);
-    assert!(!reopened.resource_exists(&first_rel));
-    assert!(!reopened.resource_exists(&third_rel));
-    assert_eq!(
-        reopened.store.stored(URL).as_deref(),
-        Some(second_rel.as_str())
-    );
+    assert!(!reopened.resource_exists(&first));
+    assert!(!reopened.resource_exists(&managed_rel(&stored_name(URL, b"three"))));
+    assert_eq!(reopened.store.stored(URL).as_deref(), Some(second.as_str()));
     drop(reopened.shutdown_into_dir().await);
 }
 
 #[tokio::test]
-async fn shutdown_revokes_in_flight_fetch_and_waits_for_held_publish_gate() {
-    // Case (a): shutdown while a fetch is blocked in the fetcher -> revocation wins, staging
-    // cleaned, no new file in managed/ or index.
+async fn a_close_ends_the_refreshes_and_waits_for_the_apply_in_flight() {
+    // A fetch still with the fetcher publishes nothing.
     {
         let rig = Rig::new();
         rig.answers.set(URL, 200, b"before-close");
@@ -624,62 +466,36 @@ async fn shutdown_revokes_in_flight_fetch_and_waits_for_held_publish_gate() {
         let target_rel = managed_rel(&stored_name(URL, b"before-close"));
         assert!(!rig.resource_exists(&target_rel));
         assert_eq!(rig.store.stored(URL), None);
-        let staging = rig.dir.path().join(staging_dir());
-        let left = std::fs::read_dir(&staging)
-            .map(|it| it.count())
-            .unwrap_or(0);
-        assert_eq!(left, 0, "private staging file must be cleaned on abort");
         drop(rig.shutdown_into_dir().await);
     }
 
-    // Case (b): shutdown while publish_gate is held waits until the holder releases, then closes.
-    // A profile candidate staged before close cannot persist after close_async finishes.
+    // An apply holds the gate until it commits or is dropped.
     {
         let rig = Rig::new();
-        rig.answers.set(URL, 200, b"v1");
-        rig.apply_modules(vec![reading(&[URL], &[])]).await;
-        rig.wait_idle().await;
-        // Lists no module, so persisting it would prune the entry from the index.
+        rig.fetched(URL, b"v1").await;
+        // Lists no module, so committing it would prune the entry from the index.
         let candidate = rig.prepare(listing_modules(), vec![]).await.unwrap();
-        let canary_name = stored_name("https://canary.test/unreferenced.js", b"canary");
-        let canary_path = rig.dir.path().join(MANAGED_DIR).join(&canary_name);
-        std::fs::write(&canary_path, b"canary").unwrap();
-        let index_before_close = std::fs::read(rig.dir.path().join(index_path())).unwrap();
-
+        let index_before = std::fs::read(rig.dir.path().join(index_path())).unwrap();
         {
-            let held = rig.store.publish_gate.clone().lock_owned().await;
-            let close_fut = rig.store.close_async(&rig.mitm);
-            tokio::pin!(close_fut);
+            let close = rig.store.close_async(&rig.mitm);
+            tokio::pin!(close);
             tokio::select! {
                 biased;
-                () = &mut close_fut => panic!("close_async must wait on held publish_gate"),
+                () = &mut close => panic!("a close must wait for the apply"),
                 () = tokio::task::yield_now() => {}
             }
-            drop(held);
-            tokio::time::timeout(TIMEOUT, close_fut).await.unwrap();
+            drop(candidate);
+            tokio::time::timeout(TIMEOUT, close).await.unwrap();
         }
-        assert!(rig.store.is_closed_for_test());
-
-        // Persisting the candidate prepared before close must fail without touching disk.
-        let Err(err) = candidate.persist().await else {
-            panic!("post-close persist must fail");
-        };
-        assert!(err.to_string().contains("closed"), "unexpected err: {err}");
+        assert!(!rig.store.has_profile());
         assert_eq!(
             std::fs::read(rig.dir.path().join(index_path())).unwrap(),
-            index_before_close,
-            "closed store must not overwrite index"
+            index_before
         );
-        assert!(
-            canary_path.is_file(),
-            "closed store must not sweep managed/"
-        );
-
         drop(rig.shutdown_into_dir().await);
     }
 
-    // Case (c): shutdown after a refresh finished downloading and queued behind apply_gate -> it
-    // never takes the gates, so nothing reaches managed/ or the index.
+    // A refresh that has its downloads and waits for the gate publishes nothing.
     {
         let rig = Rig::new();
         rig.answers.set(URL, 200, b"queued");
@@ -692,12 +508,20 @@ async fn shutdown_revokes_in_flight_fetch_and_waits_for_held_publish_gate() {
             .await
             .unwrap()
             .unwrap();
-        let apply = rig.store.apply_gate.clone().lock_owned().await;
+        let held = rig.store.gate.clone().lock_owned().await;
         let _ = dl_rel.send(());
-        wait_queued_on_apply(&rig).await;
-
-        rig.store.close_async(&rig.mitm).await;
-        drop(apply);
+        wait_queued_on_gate(&rig).await;
+        {
+            let close = rig.store.close_async(&rig.mitm);
+            tokio::pin!(close);
+            tokio::select! {
+                biased;
+                () = &mut close => panic!("a close must wait for the gate"),
+                () = tokio::task::yield_now() => {}
+            }
+            drop(held);
+            tokio::time::timeout(TIMEOUT, close).await.unwrap();
+        }
         rig.wait_idle().await;
 
         let target_rel = managed_rel(&stored_name(URL, b"queued"));
@@ -707,38 +531,33 @@ async fn shutdown_revokes_in_flight_fetch_and_waits_for_held_publish_gate() {
     }
 }
 
-/// Returns once a refresh waits on `apply_gate`, which the caller holds: the refresh's wait
-/// holds a clone of the gate.
-async fn wait_queued_on_apply(rig: &Rig) {
-    let held = Arc::strong_count(&rig.store.apply_gate);
+/// Returns once a refresh waits on the gate, which the caller holds: its wait holds a clone.
+async fn wait_queued_on_gate(rig: &Rig) {
+    let held = Arc::strong_count(&rig.store.gate);
     tokio::time::timeout(TIMEOUT, async {
-        while Arc::strong_count(&rig.store.apply_gate) == held {
+        while Arc::strong_count(&rig.store.gate) == held {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the refresh queued on apply_gate");
+    .expect("the refresh queued on the gate");
 }
 
 #[tokio::test]
-async fn a_refresh_cancelled_before_it_takes_the_gates_never_publishes() {
+async fn a_refresh_that_a_newer_profile_replaced_never_publishes() {
     let rig = Rig::new();
-    rig.answers.set(URL, 200, b"v1");
-    rig.apply_modules(vec![reading(&[URL], &[])]).await;
-    rig.wait_idle().await;
-    let v1 = rig.store.stored(URL);
-
+    let v1 = rig.fetched(URL, b"v1").await;
+    let newer = rig
+        .prepare(listing_modules(), vec![reading(&[URL], &[])])
+        .await
+        .unwrap();
     rig.answers.set(URL, 200, b"v2");
-    let apply = rig.store.apply_gate.clone().lock_owned().await;
     rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
-    wait_queued_on_apply(&rig).await;
-    // A newer profile cancels the refresh and releases apply_gate before the refresh runs
-    // again, so it finds both gates free and its token cancelled in the same poll.
-    rig.store.cancel_active_profile();
-    drop(apply);
+    wait_queued_on_gate(&rig).await;
+    newer.commit(None).finish().await;
     rig.wait_idle().await;
 
-    assert_eq!(rig.store.stored(URL), v1);
+    assert_eq!(rig.store.stored(URL), Some(v1));
     assert!(!rig.resource_exists(&managed_rel(&stored_name(URL, b"v2"))));
     drop(rig.shutdown_into_dir().await);
 }
@@ -802,72 +621,29 @@ async fn module_refreshes_download_at_most_download_concurrency_at_once() {
 }
 
 #[tokio::test]
-async fn repeated_refresh_while_a_gate_is_held_bounds_staging_and_tasks() {
-    for hold_apply in [false, true] {
-        let rig = Rig::new();
-        rig.answers.set(URL, 200, b"initial");
-        rig.apply_modules(vec![reading(&[URL], &[])]).await;
-        rig.wait_idle().await;
-
-        let staging = rig.dir.path().join(staging_dir());
-        let list_staging = || -> Vec<String> {
-            std::fs::read_dir(&staging)
-                .map(|it| {
-                    it.filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        let gate = if hold_apply {
-            &rig.store.apply_gate
-        } else {
-            &rig.store.publish_gate
-        };
-        let held_gate = gate.clone().lock_owned().await;
-        let mut prev_staging_file: Option<String> = None;
-
-        for round in 1..=4usize {
-            let payload = format!("round-body-{round}");
-            rig.answers.set(URL, 200, payload.as_bytes());
-            let expected_calls = 1 + round;
-            rig.store.fill(Arc::clone(&rig.mitm), Refetch::All).unwrap();
-            let current_file = tokio::time::timeout(TIMEOUT, async {
-                loop {
-                    let files = list_staging();
-                    if rig.answers.calls.load(Ordering::SeqCst) >= expected_calls
-                        && files.len() == 1
-                        && rig.tracker.len() == 1
-                        && prev_staging_file.as_deref() != Some(files[0].as_str())
-                    {
-                        break files.into_iter().next().unwrap();
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect(
-                "superseded refresh waiting on a gate must immediately drop its staging file and exit its tracked task",
-            );
-            prev_staging_file = Some(current_file);
-        }
-
-        drop(held_gate);
-        rig.wait_idle().await;
-        assert!(
-            list_staging().is_empty(),
-            "staging dir must be empty after the gate releases"
-        );
-        assert_eq!(rig.tracker.len(), 0);
-        let expected_final = managed_rel(&stored_name(URL, b"round-body-4"));
-        assert_eq!(
-            rig.store.stored(URL).as_deref(),
-            Some(expected_final.as_str()),
-            "latest refresh must publish after the gate releases"
-        );
-        drop(rig.shutdown_into_dir().await);
+async fn a_newer_refresh_ends_the_one_waiting_for_the_gate() {
+    let rig = Rig::new();
+    rig.fetched(URL, b"initial").await;
+    let held = rig.store.gate.clone().lock_owned().await;
+    for round in 1..=4usize {
+        rig.answers
+            .set(URL, 200, format!("round-body-{round}").as_bytes());
+        rig.store.fill(Arc::clone(&rig.mitm), Refetch::All).unwrap();
+        tokio::time::timeout(TIMEOUT, async {
+            while rig.answers.calls.load(Ordering::SeqCst) < 1 + round || rig.tracker.len() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a superseded refresh ends while the gate is held");
     }
+    drop(held);
+    rig.wait_idle().await;
+    assert_eq!(
+        rig.store.stored(URL),
+        Some(managed_rel(&stored_name(URL, b"round-body-4")))
+    );
+    drop(rig.shutdown_into_dir().await);
 }
 
 #[tokio::test]
@@ -981,288 +757,167 @@ async fn failed_fetch_preserves_source_chain_and_keeps_existing_file_in_force() 
 }
 
 #[tokio::test]
-async fn adopt_copies_valid_legacy_file_ignores_traversal_and_broken_module_blocks_collect() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(RESOURCES_DIR)).unwrap();
-    std::fs::write(dir.path().join(RESOURCES_DIR).join("host.js"), b"x").unwrap();
-    // Write empty valid v2 index so opening with legacy host.js is ReadWrite (not index_missing_with_data).
-    std::fs::write(dir.path().join(index_path()), br#"{"version":2,"urls":{}}"#).unwrap();
-    let rig = Rig::at(dir);
-    assert_eq!(rig.store.access(), StoreAccess::ReadWrite);
-
-    rig.apply_modules(vec![adopting(URL, "../host.js")]).await;
-    rig.wait_idle().await;
-    assert_eq!(rig.store.stored(URL), None);
-
-    rig.apply_modules(vec![adopting(URL, "host.js")]).await;
-    rig.wait_idle().await;
-    let expected = managed_rel(&stored_name(URL, b"x"));
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(expected.as_str()));
-    assert_eq!(rig.read_resource(&expected), b"x");
-    assert_eq!(
-        std::fs::read(rig.dir.path().join(RESOURCES_DIR).join("host.js")).unwrap(),
-        b"x",
-        "adopt must copy without deleting legacy host file"
-    );
-
-    // Broken module prevents collection of existing URLs.
+async fn a_broken_module_keeps_the_index_and_an_unwritten_index_only_warns() {
+    let rig = Rig::new();
+    let rel = rig.fetched(URL, b"v1").await;
     let broken = AppliedModule {
         problem: Some(ModuleProblem::Duplicate),
         ..AppliedModule::default()
     };
     rig.apply_modules(vec![broken]).await;
     rig.wait_idle().await;
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(expected.as_str()));
+    assert_eq!(rig.store.stored(URL), Some(rel));
+
+    let index_file = rig.dir.path().join(index_path());
+    let index_aside = block_index(&index_file);
+    rig.apply_modules(Vec::new()).await;
+    rig.wait_idle().await;
+    assert_eq!(rig.store.stored(URL), None);
+    unblock_index(&index_file, &index_aside);
     drop(rig.shutdown_into_dir().await);
 }
 
 #[tokio::test]
-async fn persist_failures_across_profile_index_v1_migration_and_v2_prune_keep_safe_state() {
+async fn an_open_keeps_a_file_the_index_names_in_another_case() {
     let rig = Rig::new();
-    rig.answers.set(URL, 200, b"v1");
-    rig.apply_modules(vec![reading(&[URL], &[])]).await;
-    rig.wait_idle().await;
-    let v1_rel = managed_rel(&stored_name(URL, b"v1"));
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(v1_rel.as_str()));
-    std::fs::write(rig.dir.path().join(RESOURCES_DIR).join("adopt2.js"), b"ad2").unwrap();
-    let adopt_url = "https://cdn.test/adopt2.js";
-    let index_before_adopt = lock(&rig.store.state).index.clone();
-
-    // 1. A missing adopt source file returns Err (never warns-and-continues).
-    let err = rig
-        .try_apply_modules(vec![adopting(adopt_url, "missing-adopt.js")])
-        .await
-        .expect_err("missing adopt source file must abort transaction with Err");
-    assert!(err.to_string().contains("adopt"));
-    assert_eq!(rig.store.stored(URL).as_deref(), Some(v1_rel.as_str()));
-
-    assert_eq!(lock(&rig.store.state).index, index_before_adopt);
-
-    // 2. Profile adopt index persist failure returns Err and keeps the old memory index.
-    let index_file = rig.dir.path().join(index_path());
-    let index_aside = block_index(&index_file);
-    let err = rig
-        .try_apply_modules(vec![adopting(adopt_url, "adopt2.js")])
-        .await
-        .expect_err("profile index persist failure must return Err");
-    assert!(err.to_string().contains("persistence"));
-    assert_eq!(
-        rig.store.stored(adopt_url),
-        None,
-        "profile index persist failure must not expose unadmitted entry in memory index"
-    );
-    assert_eq!(
-        rig.store.stored(URL).as_deref(),
-        Some(v1_rel.as_str()),
-        "profile index persist failure must preserve previous memory index"
-    );
-    assert_eq!(lock(&rig.store.state).index, index_before_adopt);
-    unblock_index(&index_file, &index_aside);
-    drop(rig.shutdown_into_dir().await);
-
-    // 3. A v1 migration whose source is missing keeps the v1 index untouched for retry (never
-    //    writes a degraded v2 index dropping the mapping); retry succeeds.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(RESOURCES_DIR)).unwrap();
-    let large_body = vec![b'L'; 300 * 1024];
-    let v1_json = r#"{"urls":{"https://legacy.test/large.js":{"file":"large-v1.js"}}}"#;
-    std::fs::write(dir.path().join(index_path()), v1_json).unwrap();
-    let rig_missing = Rig::at(dir);
-    assert_eq!(
-        rig_missing.store.access(),
-        StoreAccess::ReadOnly("migration_copy_failed"),
-        "v1 migration NotFound must fail transaction and open ReadOnly"
-    );
-    assert_eq!(
-        std::fs::read_to_string(rig_missing.dir.path().join(index_path())).unwrap(),
-        v1_json,
-        "v1 migration NotFound must preserve v1 index untouched on disk"
-    );
-    let dir = rig_missing.shutdown_into_dir().await;
-    std::fs::write(
-        dir.path().join(RESOURCES_DIR).join("large-v1.js"),
-        &large_body,
-    )
-    .unwrap();
-    let rig_ok = Rig::at(dir);
-    assert_eq!(rig_ok.store.access(), StoreAccess::ReadWrite);
-    let expected_large = managed_rel(&stored_name("https://legacy.test/large.js", &large_body));
-    assert_eq!(
-        rig_ok
-            .store
-            .stored("https://legacy.test/large.js")
-            .as_deref(),
-        Some(expected_large.as_str())
-    );
-    assert_eq!(
-        rig_ok.read_resource(&expected_large).len(),
-        large_body.len()
-    );
-
-    // 4. v2 prune persist failure opens ReadOnly, preserves valid entries in memory index,
-    //    continues to reject invalid paths, and does not sweep managed/ files.
-    let dir = rig_ok.shutdown_into_dir().await;
-    let canary_name = stored_name("https://canary.test/unreferenced-prune.js", b"canary");
-    let canary_path = dir.path().join(managed_path(&canary_name));
-    std::fs::write(&canary_path, b"canary").unwrap();
-    let mut v2: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join(index_path())).unwrap()).unwrap();
-    v2["urls"]["https://invalid.test/bad.js"] = serde_json::json!({ "file": "../bad.js" });
-    std::fs::write(
-        dir.path().join(index_path()),
-        serde_json::to_vec(&v2).unwrap(),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let index_dir = dir
-            .path()
-            .join(index_path())
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let writable = std::fs::metadata(&index_dir).unwrap().permissions();
-        std::fs::set_permissions(&index_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        // A privileged user writes through the mode bits, and nothing fails to persist.
-        let probe = index_dir.join("probe");
-        if std::fs::write(&probe, b"").is_ok() {
-            std::fs::remove_file(&probe).unwrap();
-            std::fs::set_permissions(&index_dir, writable).unwrap();
-            return;
-        }
-        let rig_prune_fail = Rig::at(dir);
-        std::fs::set_permissions(&index_dir, writable).unwrap();
-        assert_eq!(
-            rig_prune_fail.store.access(),
-            StoreAccess::ReadOnly("prune_persist_failed")
-        );
-        assert_eq!(
-            rig_prune_fail
-                .store
-                .stored("https://legacy.test/large.js")
-                .as_deref(),
-            Some(expected_large.as_str()),
-            "ReadOnly store after prune persist failure must preserve valid v2 entries"
-        );
-        assert_eq!(
-            rig_prune_fail.store.stored("https://invalid.test/bad.js"),
-            None,
-            "ReadOnly store after prune persist failure must continue to reject invalid paths"
-        );
-        assert!(rig_prune_fail.resource_exists(&expected_large));
-        assert!(
-            canary_path.is_file(),
-            "prune persist failure must skip sweep_managed_dir via production error branch"
-        );
-
-        // A profile that adopts a file and lists no module of the indexed one changes neither
-        // managed/ nor the index of a read-only store.
-        let root = rig_prune_fail.dir.path();
-        std::fs::write(root.join(RESOURCES_DIR).join("adopt3.js"), b"ad3").unwrap();
-        let on_disk = || {
-            let mut names: Vec<_> = std::fs::read_dir(root.join(MANAGED_DIR))
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect();
-            names.sort();
-            (names, std::fs::read(root.join(index_path())).unwrap())
-        };
-        let before = on_disk();
-        rig_prune_fail
-            .apply_modules(vec![adopting("https://cdn.test/adopt3.js", "adopt3.js")])
-            .await;
-        rig_prune_fail.wait_idle().await;
-        assert_eq!(on_disk(), before);
-        drop(rig_prune_fail.shutdown_into_dir().await);
+    let rel = rig.fetched(URL, b"content").await;
+    let dir = rig.shutdown_into_dir().await;
+    let file = dir.path().join(RESOURCES_DIR).join(&rel);
+    std::fs::rename(&file, file.with_extension("JS")).unwrap();
+    let volume_ignores_case = file.exists();
+    let rig = Rig::at(dir);
+    if volume_ignores_case {
+        assert_eq!(rig.store.stored(URL), Some(rel.clone()));
+        assert_eq!(rig.read_resource(&rel), b"content");
+    } else {
+        assert_eq!(rig.store.stored(URL), None);
     }
+    drop(rig.shutdown_into_dir().await);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn non_regular_marker_and_managed_symlinks_are_rejected_and_staging_is_private_0600() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+async fn the_index_is_its_owners_alone_when_created_and_when_replaced() {
+    use std::os::unix::fs::PermissionsExt;
 
-    // 1. Symlink at .concord-managed must be rejected as unclaimed.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(MANAGED_DIR)).unwrap();
-    std::fs::write(dir.path().join("fake-marker"), b"concord-mitm-managed-v1\n").unwrap();
-    std::fs::write(dir.path().join(index_path()), br#"{"version":2,"urls":{}}"#).unwrap();
-    symlink(
-        dir.path().join("fake-marker"),
-        dir.path().join(marker_path()),
-    )
-    .unwrap();
-    let rig = Rig::at(dir);
-    assert_eq!(
-        rig.store.access(),
-        StoreAccess::ReadOnly("unclaimed_managed_dir")
-    );
-    drop(rig.shutdown_into_dir().await);
-
-    // 2. Symlink inside managed/ matching <64-hex>.js is NEVER unlinked by sweep;
-    //    private staging file has Unix mode 0o600 while download is in flight.
     let rig = Rig::new();
-    let outside = rig.dir.path().join("outside-target.js");
-    std::fs::write(&outside, b"keep-outside").unwrap();
-    let link_name = stored_name("https://unreferenced.test/link.js", b"link");
-    let link_path = rig.dir.path().join(managed_path(&link_name));
-    symlink(&outside, &link_path).unwrap();
-
-    let (g_in, g_in_rx) = tokio::sync::oneshot::channel();
-    let (g_rel, g_rel_rx) = tokio::sync::oneshot::channel();
-    lock(&rig.answers.gate).push_back((g_in, g_rel_rx));
-    rig.answers.set(URL, 200, b"staged-private");
-    rig.apply_modules(vec![reading(&[URL], &[])]).await;
-    tokio::time::timeout(TIMEOUT, g_in_rx)
-        .await
-        .unwrap()
-        .unwrap();
-
-    let staging_entries: Vec<_> = std::fs::read_dir(rig.dir.path().join(staging_dir()))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
-    assert_eq!(staging_entries.len(), 1);
-    let mode = staging_entries[0].metadata().unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        mode, 0o600,
-        "staging file must be created with private 0600 mode"
-    );
-    let _ = g_rel.send(());
+    let index = rig.dir.path().join(index_path());
+    let mode = || std::fs::metadata(&index).unwrap().permissions().mode() & 0o777;
+    rig.fetched(URL, b"v1").await;
+    assert_eq!(mode(), 0o600);
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
+    rig.answers.set(URL, 200, b"v2");
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
-
-    assert!(
-        std::fs::symlink_metadata(&link_path).is_ok(),
-        "sweep must never unlink non-regular symlink entries in managed/"
+    assert_eq!(
+        rig.store.stored(URL),
+        Some(managed_rel(&stored_name(URL, b"v2")))
     );
-    assert_eq!(std::fs::read(&outside).unwrap(), b"keep-outside");
+    assert_eq!(mode(), 0o600);
     drop(rig.shutdown_into_dir().await);
 }
 
-#[tokio::test(start_paused = true)]
-async fn shutdown_keeps_waiting_past_grace_warning_on_same_publish_gate_future() {
+#[cfg(unix)]
+#[tokio::test]
+async fn an_open_removes_only_its_own_leftovers_and_follows_no_link() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use concord_config::mitm::modules::MITM_DIR;
+
     let rig = Rig::new();
-    let held_publish = rig.store.publish_gate.clone().lock_owned().await;
-    let store = Arc::clone(&rig.store);
-    let mitm = Arc::clone(&rig.mitm);
-    let sd = tokio::spawn(async move {
-        store.close_async(&mitm).await;
-    });
-    tokio::task::yield_now().await;
-    assert!(!sd.is_finished());
+    let kept = rig.fetched(URL, b"kept").await;
+    let mode = std::fs::metadata(rig.dir.path().join(RESOURCES_DIR).join(&kept))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let dir = rig.shutdown_into_dir().await;
+    let root = dir.path().to_path_buf();
+    let managed = root.join(MANAGED_DIR);
+    let write = |path: std::path::PathBuf| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"x").unwrap();
+        path
+    };
+    let unreferenced = stored_name("https://unreferenced.test/a.js", b"x");
+    let outside = write(root.join("outside.js"));
+    let link = managed.join(stored_name("https://unreferenced.test/link.js", b"link"));
+    symlink(&outside, &link).unwrap();
+    let subdir = managed.join(stored_name("https://unreferenced.test/dir.js", b"dir"));
+    let fifo = managed.join(stored_name("https://unreferenced.test/fifo.js", b"fifo"));
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let removed = [
+        write(managed.join(&unreferenced)),
+        write(managed.join(format!(".{unreferenced}.12.1f0.tmp"))),
+        write(
+            root.join(MITM_DIR)
+                .join(".module-resources.json.12.1f0.tmp"),
+        ),
+        write(root.join(staging_dir()).join("1-2-3")),
+    ];
+    let left = [
+        write(managed.join("notes.txt")),
+        write(managed.join(".notes.txt.12.1f0.tmp")),
+        write(managed.join(format!(".{unreferenced}.12.nothex.tmp"))),
+        write(subdir.join(&unreferenced)),
+        write(root.join(MITM_DIR).join(".ca.pem.12.1f0.tmp")),
+        outside,
+    ];
 
-    // Advance well past SHUTDOWN_GRACE: shutdown must keep waiting on the same pinned future.
-    tokio::time::advance(SHUTDOWN_GRACE + Duration::from_secs(2)).await;
-    tokio::task::yield_now().await;
-    assert!(
-        !sd.is_finished(),
-        "shutdown must not return early after SHUTDOWN_GRACE warning"
-    );
+    let rig = Rig::at(dir);
+    for path in &removed {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in &left {
+        assert!(path.is_file(), "{}", path.display());
+    }
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(std::fs::symlink_metadata(&fifo).is_ok());
+    assert!(!root.join(staging_dir()).exists());
+    assert!(rig.resource_exists(&kept));
 
-    drop(held_publish);
-    tokio::time::timeout(TIMEOUT, sd).await.unwrap().unwrap();
+    // Nothing is removed through a `managed/` that is a link.
+    let dir = rig.shutdown_into_dir().await;
+    let moved = dir.path().join("moved");
+    std::fs::rename(&managed, &moved).unwrap();
+    symlink(&moved, &managed).unwrap();
+    let stray = write(moved.join(&unreferenced));
+    let rig = Rig::at(dir);
+    assert!(stray.is_file());
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refresh_does_not_wait_on_a_fifo_at_a_stored_name() {
+    let rig = Rig::new();
+    let rel = rig.fetched(URL, b"content").await;
+    let file = rig.dir.path().join(RESOURCES_DIR).join(&rel);
+    std::fs::remove_file(&file).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&file).status();
+    assert!(made.unwrap().success());
+
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
+    rig.tracker.close();
+    if tokio::time::timeout(TIMEOUT, rig.tracker.wait())
+        .await
+        .is_err()
+    {
+        // Dropping the runtime would wait for ever for a thread still opening the FIFO.
+        let both_ends = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file);
+        drop(both_ends);
+        panic!("the refresh waits on the FIFO");
+    }
+    rig.tracker.reopen();
+    assert!(matches!(
+        rig.sink.module_phases("m").last(),
+        Some(ResourcePhase::Failed(_))
+    ));
+    rig.apply_modules(vec![reading(&[URL], &[])]).await;
     drop(rig.shutdown_into_dir().await);
 }
 
@@ -1311,9 +966,9 @@ async fn a_refresh_installs_what_it_fetched_beside_a_failed_url_and_an_error_alr
     rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
     rig.wait_idle().await;
 
-    let new = stored_name(URL, b"$done({ v: 2 });");
-    assert!(
-        rig.store.pin_count(&new) >= 1,
+    assert_eq!(
+        rig.run("S0").await,
+        r#"{"v":2}"#,
         "the engine in force reads v2"
     );
     assert_eq!(rig.store.stored(KEPT), kept);
@@ -1325,22 +980,21 @@ async fn a_refresh_installs_what_it_fetched_beside_a_failed_url_and_an_error_alr
 }
 
 #[tokio::test]
-async fn a_file_that_cannot_be_staged_fails_the_refresh_and_records_nothing() {
+async fn a_download_that_cannot_be_spilled_is_recorded_on_its_url() {
     let rig = Rig::new();
+    std::fs::create_dir_all(rig.dir.path().join(RESOURCES_DIR)).unwrap();
     std::fs::write(rig.dir.path().join(staging_dir()), b"not a directory").unwrap();
     rig.answers.set(URL, 200, b"v1");
     rig.apply_modules(vec![reading(&[URL], &[])]).await;
     rig.wait_idle().await;
 
-    assert_eq!(
-        rig.store.state_of_for_module("m", URL),
-        (None, ResourceState::Missing, None)
-    );
+    let (stored, state, error) = rig.store.state_of_for_module("m", URL);
+    assert_eq!((stored, state), (None, ResourceState::Failed));
+    assert_eq!(error.unwrap().reason, FailureReason::Other);
     assert!(matches!(
         rig.sink.module_phases("m").last(),
         Some(ResourcePhase::Failed(_))
     ));
-    assert_eq!(rig.answers.calls.load(Ordering::SeqCst), 0);
     drop(rig.shutdown_into_dir().await);
 }
 
@@ -1362,9 +1016,7 @@ async fn a_profile_with_mitm_off_or_listing_no_modules_keeps_the_index() {
         ..listing_modules()
     };
     for section in [off, unlisted] {
-        let _apply = rig.store.apply_gate.lock().await;
-        let prepared = rig.prepare(section, vec![]).await.unwrap();
-        prepared.persist().await.unwrap().commit().finish().await;
+        rig.try_apply(section, vec![]).await.unwrap();
         assert_eq!(rig.store.stored(URL), stored);
     }
     drop(rig.shutdown_into_dir().await);

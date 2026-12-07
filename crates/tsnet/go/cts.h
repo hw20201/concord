@@ -186,7 +186,8 @@ typedef struct cts_callbacks {
    exported calls are main.go's: cts_abi_version, cts_rx_ring_layout, cts_start (a refused node
    returns -1 and its reason in the caller's buffer), cts_rx_ring_acquire, cts_rx_ring_release,
    cts_rx_space, cts_send (packets, lens, optional gso_sizes where 0 or NULL means a plain packet
-   and >0 is the TCP GSO segment payload size), cts_query_dns (-1 when the node is gone),
+   and >0 is the TCP GSO segment payload size; the caller gives it only where payload > segment),
+   cts_query_dns (-1 when the node is gone),
    cts_control (a JSON request of control.go, answered through control_reply; -1 when the node is
    gone), cts_link_changed and cts_stop. */
 

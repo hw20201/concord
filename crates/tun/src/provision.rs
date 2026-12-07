@@ -46,7 +46,6 @@ fn failed(step: StartStep, err: &io::Error) -> StartError {
         step,
         kind: err.kind(),
         detail: err.to_string(),
-        undo_failures: 0,
     }
 }
 
@@ -98,12 +97,13 @@ pub async fn provision(options: &TunOptions) -> Result<Provisioned, StartError> 
     let notes = match session.install().await {
         Ok(notes) => notes,
         Err(err) => {
-            let undo_failures = session.teardown().await.len();
+            for failure in session.teardown().await {
+                tracing::error!(%failure, "route teardown failed");
+            }
             return Err(StartError {
                 step: StartStep::Routes,
                 kind: err.source.kind(),
                 detail: err.to_string(),
-                undo_failures,
             });
         }
     };

@@ -137,7 +137,8 @@ fn get_bit(bitmap: &[u64], i: usize) -> bool {
 }
 
 impl DomainSet {
-    /// `None` when `keys` is empty, as mihomo's builder returns a nil set.
+    /// `None` when `keys` is empty or the trie would hold more than `u32::MAX` nodes, the bound
+    /// `read_bin` enforces through `validate_layout`.
     pub(crate) fn from_keys(mut keys: Vec<Vec<u8>>) -> Option<DomainSet> {
         if keys.is_empty() {
             return None;
@@ -176,24 +177,26 @@ impl DomainSet {
             std::mem::swap(&mut queue, &mut next);
             col += 1;
         }
-        set.index()?;
+        u32::try_from(node_id).ok()?;
+        set.index();
         Some(set)
     }
 
-    fn index(&mut self) -> Option<()> {
+    /// Every bit count here fits `u32` because the set has at most `u32::MAX` nodes: a loaded
+    /// one is checked by `validate_layout`, a built one by `from_keys` before it calls this.
+    fn index(&mut self) {
         self.ranks.clear();
         self.selects.clear();
         let mut ones = 0u32;
         self.ranks.push(0);
         for (w, word) in self.label_bitmap.iter().enumerate() {
-            let (after, sample) = rank_word(ones, *word)?;
-            ones = after;
-            if sample {
-                self.selects.push(u32::try_from(w).ok()?);
+            let after = ones + word.count_ones();
+            if ones.div_ceil(64) != after.div_ceil(64) {
+                self.selects.push(w as u32);
             }
+            ones = after;
             self.ranks.push(ones);
         }
-        Some(())
     }
 
     fn rank1(&self, i: usize) -> Option<usize> {
@@ -385,15 +388,10 @@ impl DomainSet {
             label_bitmap: read_words(&mut cur)?,
             ..DomainSet::default()
         };
-        let len = cur.i64()?;
-        if len < 1 {
-            return Err(FormatError::new("length is invalid"));
-        }
-        let len = usize::try_from(len).map_err(|_| FormatError::new("length is invalid"))?;
+        let len = cur.count()?;
         set.labels = cur.bytes(len)?.to_vec();
         set.validate_layout()?;
-        set.index()
-            .ok_or_else(|| FormatError::new("domain trie index is too large"))?;
+        set.index();
         Ok((set, cur.position()))
     }
 
@@ -440,11 +438,6 @@ fn zero_padding(bitmap: &[u64], bits: usize) -> bool {
         && (bitmap.len() <= bits / 64 || bitmap.last().is_some_and(|word| word >> (bits % 64) == 0))
 }
 
-fn rank_word(before: u32, word: u64) -> Option<(u32, bool)> {
-    let after = before.checked_add(word.count_ones())?;
-    Some((after, before.div_ceil(64) != after.div_ceil(64)))
-}
-
 fn write_words(out: &mut Vec<u8>, words: &[u64]) {
     out.extend_from_slice(&(words.len() as i64).to_be_bytes());
     for word in words {
@@ -453,11 +446,7 @@ fn write_words(out: &mut Vec<u8>, words: &[u64]) {
 }
 
 fn read_words(cur: &mut crate::mrs::Cursor<'_>) -> Result<Vec<u64>, FormatError> {
-    let len = cur.i64()?;
-    if len < 1 {
-        return Err(FormatError::new("length is invalid"));
-    }
-    let len = usize::try_from(len).map_err(|_| FormatError::new("length is invalid"))?;
+    let len = cur.count()?;
     if len > cur.remaining() / 8 {
         return Err(FormatError::new("unexpected end of data"));
     }
@@ -493,10 +482,6 @@ impl DomainSetBuilder {
             *first = "+".to_string();
         }
         self.keys.push(reverse_runes(&parts.join(".")));
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
     }
 
     pub fn build(self) -> Option<DomainSet> {
@@ -673,7 +658,6 @@ mod tests {
         ] {
             assert!(builder.insert(bad).is_err(), "{bad:?}");
         }
-        assert!(builder.is_empty());
         assert!(builder.build().is_none());
     }
 
@@ -706,13 +690,6 @@ mod tests {
             set.write_bin(&mut bytes);
             assert!(DomainSet::read_bin(&bytes).is_err());
         }
-    }
-
-    #[test]
-    fn rank_samples_do_not_round_the_count_past_u32() {
-        assert_eq!(rank_word(u32::MAX - 63, 1), Some((u32::MAX - 62, true)));
-        assert_eq!(rank_word(u32::MAX - 1, 1), Some((u32::MAX, false)));
-        assert_eq!(rank_word(u32::MAX - 1, 3), None);
     }
 
     #[test]

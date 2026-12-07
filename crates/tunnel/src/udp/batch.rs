@@ -293,10 +293,23 @@ fn send_held(inner: &Arc<Inner>, bytes: &[u8], staged: &[Staged], sessions: &[He
     }
 }
 
-pub(super) fn send_batch(inner: &Arc<Inner>, session: &Arc<Session>, mut rest: &[Datagram<'_>]) {
+fn waiting(datagram: &Datagram<'_>) -> (Queued, Address) {
+    (
+        Queued::Bytes(datagram.payload.into()),
+        Address::Socket(datagram.dst),
+    )
+}
+
+pub(super) fn send_batch(inner: &Arc<Inner>, session: &Arc<Session>, datagrams: &[Datagram<'_>]) {
+    let claimed = session
+        .overflow
+        .claim(datagrams, |all| all.iter().map(waiting));
+    let Some(mut rest) = claimed else {
+        return;
+    };
     while !rest.is_empty() {
-        if !idle(session) {
-            break;
+        if session.cancelled() {
+            return session.overflow.clear();
         }
         match poll_inline(|cx| session.inner.poll_send_batch(cx, rest)) {
             Poll::Ready(Ok(sent)) if sent > 0 => {
@@ -310,20 +323,11 @@ pub(super) fn send_batch(inner: &Arc<Inner>, session: &Arc<Session>, mut rest: &
                 if let Some(datagram) = rest.first()
                     && send_failed(inner, session, datagram.dst, &err)
                 {
-                    return;
+                    return session.overflow.clear();
                 }
                 rest = rest.get(1..).unwrap_or_default();
             }
         }
     }
-    enqueue(
-        inner,
-        session,
-        rest.iter().map(|datagram| {
-            (
-                Queued::Bytes(datagram.payload.into()),
-                Address::Socket(datagram.dst),
-            )
-        }),
-    );
+    hand_over(inner, session, rest.iter().map(waiting));
 }

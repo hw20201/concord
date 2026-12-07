@@ -402,20 +402,9 @@ pub(crate) fn extract_x_padding(req: &RequestView<'_>, cfg: &XhttpServerOptions)
 }
 
 pub(crate) fn extract_meta(req: &RequestView<'_>, cfg: &XhttpServerOptions) -> (Vec<u8>, Vec<u8>) {
-    let rest = req.rest;
-    let subpath: Vec<&[u8]> =
-        if cfg.session_placement == PLACEMENT_PATH || cfg.seq_placement == PLACEMENT_PATH {
-            rest.split(|&b| b == b'/').collect()
-        } else {
-            Vec::new()
-        };
-    let mut part = 0usize;
+    let mut segments = req.rest.split(|&b| b == b'/');
     let mut placed = |placement: &str, key: &str| match placement {
-        PLACEMENT_PATH => {
-            let v = subpath.get(part).copied().unwrap_or_default().to_vec();
-            part += 1;
-            v
-        }
+        PLACEMENT_PATH => segments.next().unwrap_or_default().to_vec(),
         PLACEMENT_QUERY => query_get(req.raw_query, key),
         PLACEMENT_HEADER => req.header(key).unwrap_or_default().to_vec(),
         PLACEMENT_COOKIE => req.cookie(key).unwrap_or_default().to_vec(),
@@ -433,27 +422,29 @@ pub(crate) enum PayloadError {
     TooLarge,
 }
 
-fn parse_canonical_index(suffix: &str) -> Option<usize> {
-    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+fn parse_canonical_index(suffix: &[u8]) -> Option<usize> {
+    if !suffix.iter().all(u8::is_ascii_digit) || (suffix.len() > 1 && suffix.starts_with(b"0")) {
         return None;
     }
-    if suffix.len() > 1 && suffix.starts_with('0') {
-        return None;
-    }
-    suffix.parse::<usize>().ok()
+    std::str::from_utf8(suffix).ok()?.parse().ok()
 }
 
-fn decode_indexed_chunks(
-    chunks: &HashMap<usize, &[u8]>,
+/// Decodes the base64 spread over `parts`, taken by their index suffix from 0 up to the first
+/// gap; the first part of an index counts.
+fn decode_indexed<'a>(
+    parts: impl Iterator<Item = (&'a [u8], &'a [u8])>,
     max_b64: usize,
     stop_on_empty: bool,
     bad_err: PayloadError,
 ) -> Result<Vec<u8>, PayloadError> {
+    let mut chunks: HashMap<usize, &[u8]> = HashMap::new();
+    for (suffix, chunk) in parts {
+        if let Some(index) = parse_canonical_index(suffix) {
+            chunks.entry(index).or_insert(chunk);
+        }
+    }
     let mut encoded = Vec::new();
-    for idx in 0usize.. {
-        let Some(&chunk) = chunks.get(&idx) else {
-            break;
-        };
+    for chunk in (0usize..).map_while(|index| chunks.get(&index)) {
         if stop_on_empty && chunk.is_empty() {
             break;
         }
@@ -463,59 +454,6 @@ fn decode_indexed_chunks(
         encoded.extend_from_slice(chunk);
     }
     URL_SAFE_NO_PAD.decode(&encoded).map_err(|_| bad_err)
-}
-
-fn extract_indexed_header_payload(
-    headers: &[(String, Vec<u8>)],
-    key: &str,
-    max_b64: usize,
-) -> Result<Vec<u8>, PayloadError> {
-    let prefix_len = key.len();
-    let mut chunks: HashMap<usize, &[u8]> = HashMap::new();
-    for (name, val) in headers {
-        let Some(head) = name.get(..prefix_len) else {
-            continue;
-        };
-        if !head.eq_ignore_ascii_case(key) {
-            continue;
-        }
-        let Some(rest) = name.get(prefix_len..) else {
-            continue;
-        };
-        let Some(suffix) = rest.strip_prefix('-') else {
-            continue;
-        };
-        if let Some(idx) = parse_canonical_index(suffix) {
-            chunks.entry(idx).or_insert(val.as_slice());
-        }
-    }
-    decode_indexed_chunks(&chunks, max_b64, true, PayloadError::BadHeaderBase64)
-}
-
-fn extract_indexed_cookie_payload(
-    headers: &[(String, Vec<u8>)],
-    key: &str,
-    max_b64: usize,
-) -> Result<Vec<u8>, PayloadError> {
-    let mut chunks: HashMap<usize, &[u8]> = HashMap::new();
-    for (name, val) in headers {
-        if !name.eq_ignore_ascii_case("cookie") {
-            continue;
-        }
-        for (k, v) in cookie_pairs(val) {
-            let Some(suffix) = k
-                .strip_prefix(key.as_bytes())
-                .and_then(|rest| rest.strip_prefix(b"_"))
-                .and_then(|suffix| std::str::from_utf8(suffix).ok())
-            else {
-                continue;
-            };
-            if let Some(idx) = parse_canonical_index(suffix) {
-                chunks.entry(idx).or_insert(v);
-            }
-        }
-    }
-    decode_indexed_chunks(&chunks, max_b64, false, PayloadError::BadCookieBase64)
 }
 
 pub(crate) fn extract_header_cookie_payload(
@@ -528,13 +466,30 @@ pub(crate) fn extract_header_cookie_payload(
     let key = &cfg.uplink_data_key;
 
     let header_payload = if placement == PLACEMENT_AUTO || placement == PLACEMENT_HEADER {
-        extract_indexed_header_payload(req.headers, key, max_b64)?
+        // `<key>-<index>` headers, the name in any case.
+        let parts = req.headers.iter().filter_map(|(name, value)| {
+            let (head, rest) = name.as_bytes().split_at_checked(key.len())?;
+            let suffix = rest.strip_prefix(b"-")?;
+            head.eq_ignore_ascii_case(key.as_bytes())
+                .then_some((suffix, value.as_slice()))
+        });
+        decode_indexed(parts, max_b64, true, PayloadError::BadHeaderBase64)?
     } else {
         Vec::new()
     };
 
     let cookie_payload = if placement == PLACEMENT_AUTO || placement == PLACEMENT_COOKIE {
-        extract_indexed_cookie_payload(req.headers, key, max_b64)?
+        // `<key>_<index>` cookies.
+        let parts = req
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            .flat_map(|(_, value)| cookie_pairs(value))
+            .filter_map(|(name, value)| {
+                let suffix = name.strip_prefix(key.as_bytes())?.strip_prefix(b"_")?;
+                Some((suffix, value))
+            });
+        decode_indexed(parts, max_b64, false, PayloadError::BadCookieBase64)?
     } else {
         Vec::new()
     };
@@ -549,11 +504,13 @@ pub(crate) const MAX_CORS_ECHO: usize = 512;
 
 pub(crate) fn base_response_headers(req: &RequestView<'_>, cfg: &XhttpServerOptions) -> Headers {
     let mut out = Vec::with_capacity(6);
-    let origin = req
-        .header("Origin")
-        .filter(|v| !v.is_empty() && v.len() <= MAX_CORS_ECHO)
-        .unwrap_or(b"*");
-    out.push(("Access-Control-Allow-Origin".to_string(), origin.to_vec()));
+    let echo = |name: &str| {
+        req.header(name)
+            .filter(|value| !value.is_empty() && value.len() <= MAX_CORS_ECHO)
+            .unwrap_or(b"*")
+            .to_vec()
+    };
+    out.push(("Access-Control-Allow-Origin".to_string(), echo("Origin")));
     if cfg.session_placement == PLACEMENT_COOKIE
         || cfg.seq_placement == PLACEMENT_COOKIE
         || cfg.x_padding_placement == PLACEMENT_COOKIE
@@ -565,21 +522,13 @@ pub(crate) fn base_response_headers(req: &RequestView<'_>, cfg: &XhttpServerOpti
         ));
     }
     if req.method == "OPTIONS" {
-        let allow_methods = req
-            .header("Access-Control-Request-Method")
-            .filter(|v| !v.is_empty() && v.len() <= MAX_CORS_ECHO)
-            .unwrap_or(b"*");
         out.push((
             "Access-Control-Allow-Methods".to_string(),
-            allow_methods.to_vec(),
+            echo("Access-Control-Request-Method"),
         ));
-        let allow_headers = req
-            .header("Access-Control-Request-Headers")
-            .filter(|v| !v.is_empty() && v.len() <= MAX_CORS_ECHO)
-            .unwrap_or(b"*");
         out.push((
             "Access-Control-Allow-Headers".to_string(),
-            allow_headers.to_vec(),
+            echo("Access-Control-Request-Headers"),
         ));
     }
     out

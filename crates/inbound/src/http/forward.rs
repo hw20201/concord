@@ -16,10 +16,10 @@ use tokio::io::{
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::body::{MessageFraming, copy_body, response_framing};
+use super::body::{CopyError, MessageFraming, copy_body, response_framing};
 use super::head::{
-    Headers, MAX_RESPONSE_HEAD, ResponseHead, fill, read_response_head, read_response_head_bounded,
-    strip_hop_by_hop, strip_proxy_headers,
+    Headers, MAX_RESPONSE_HEAD, ResponseHead, fill, read_response_head_bounded, strip_hop_by_hop,
+    strip_proxy_headers,
 };
 use super::target::{Authority, Target, parse_absolute, parse_authority};
 use super::{ConnHeader, Next, Request, Reuse, Session, status_text, write_bounded_until};
@@ -31,42 +31,21 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type PoolKey = (Address, bool);
 
-#[derive(Clone, Copy)]
-enum Scheme {
-    Plain,
-    Tls,
-}
-
-enum Transport {
-    Plain,
-    Tls(String),
-}
-
 struct DialTarget {
     dst: Address,
-    transport: Transport,
+    tls_name: Option<String>,
 }
 
 impl DialTarget {
-    fn from_authority(authority: &Authority, scheme: Scheme) -> Self {
-        let (port, transport) = match scheme {
-            Scheme::Plain => (authority.dial_port(false), Transport::Plain),
-            Scheme::Tls => (
-                authority.dial_port(true),
-                Transport::Tls(authority.host.clone()),
-            ),
-        };
+    fn from_authority(authority: &Authority, tls: bool) -> Self {
         Self {
-            dst: dst_address(&authority.host, port),
-            transport,
+            dst: dst_address(&authority.host, authority.dial_port(tls)),
+            tls_name: tls.then(|| authority.host.clone()),
         }
     }
 
     fn key(&self) -> PoolKey {
-        (
-            self.dst.clone(),
-            matches!(self.transport, Transport::Tls(_)),
-        )
+        (self.dst.clone(), self.tls_name.is_some())
     }
 }
 
@@ -119,7 +98,7 @@ impl Outbound {
         mode: ProxyMode,
     ) -> Result<Self, u16> {
         let url = parse_absolute(target);
-        let (url_authority, path, scheme) = match &url {
+        let (url_authority, path, tls) = match &url {
             Some(url) => {
                 if !matches!(
                     (mode, url.scheme.as_str()),
@@ -127,16 +106,11 @@ impl Outbound {
                 ) {
                     return Err(502);
                 }
-                let scheme = if url.is_tls() {
-                    Scheme::Tls
-                } else {
-                    Scheme::Plain
-                };
-                (Some(url.authority.clone()), url.path.as_str(), scheme)
+                (Some(url.authority.clone()), url.path.as_str(), url.is_tls())
             }
             None => match mode {
                 ProxyMode::Forward => return Err(400),
-                ProxyMode::Upgrade => (None, target, Scheme::Plain),
+                ProxyMode::Upgrade => (None, target, false),
             },
         };
         let authority = resolve_http_authority(url_authority, &headers).ok_or(400u16)?;
@@ -146,7 +120,7 @@ impl Outbound {
         }
         let wire = request_bytes(method, path, &authority.host_header(), &headers, framing);
         Ok(Self {
-            dial: DialTarget::from_authority(&authority, scheme),
+            dial: DialTarget::from_authority(&authority, tls),
             headers,
             wire,
         })
@@ -252,9 +226,9 @@ impl Upstreams {
     }
 
     async fn dial(&self, target: &DialTarget, client: &Client) -> io::Result<Upstream> {
-        let tls = match &target.transport {
-            Transport::Plain => None,
-            Transport::Tls(name) => {
+        let tls = match &target.tls_name {
+            None => None,
+            Some(name) => {
                 let dialer = self.ctx.tls().cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::Unsupported, "TLS dialer unavailable")
                 })?;
@@ -289,10 +263,9 @@ impl Upstreams {
 
 enum Failure {
     NothingWritten,
-    PartialWrite,
     NoResponse,
-    PartialResponse,
-    BadResponse,
+    /// Answered with 502.
+    BadGateway,
     Broken,
 }
 
@@ -319,13 +292,13 @@ async fn write_request_head<W: AsyncWrite + Unpin>(
                 return Err(if written == 0 {
                     Failure::NothingWritten
                 } else {
-                    Failure::PartialWrite
+                    Failure::BadGateway
                 });
             }
             Ok(n) => written += n,
         }
     }
-    writer.flush().await.map_err(|_| Failure::PartialWrite)?;
+    writer.flush().await.map_err(|_| Failure::BadGateway)?;
     Ok(())
 }
 
@@ -398,10 +371,10 @@ async fn read_final_response_head<R: AsyncRead + Unpin>(
     loop {
         let (head, used) = match read_response_head_bounded(upstream, ubuf, budget).await {
             Ok(Some(pair)) => pair,
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(Failure::BadResponse),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(Failure::BadGateway),
             Ok(None) | Err(_) => {
                 return Err(if saw_bytes || !ubuf.is_empty() {
-                    Failure::PartialResponse
+                    Failure::BadGateway
                 } else {
                     Failure::NoResponse
                 });
@@ -410,7 +383,7 @@ async fn read_final_response_head<R: AsyncRead + Unpin>(
         saw_bytes = true;
         budget = budget.saturating_sub(used);
         let framing = response_framing(head.minor, method, head.status, &head.headers)
-            .map_err(|_| Failure::BadResponse)?;
+            .map_err(|_| Failure::BadGateway)?;
         if (100..200).contains(&head.status) && head.status != 101 {
             continue;
         }
@@ -493,7 +466,7 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             let upload_res = {
                 let mut upload = pin!(async {
                     copy_body(req_framing, crd, cbuf, uwr).await?;
-                    uwr.flush().await
+                    uwr.flush().await.map_err(CopyError::Sink)
                 });
                 tokio::select! {
                     biased;
@@ -504,7 +477,10 @@ async fn exchange<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             match upload_res {
                 Err(early_head) => Some(early_head),
                 Ok(Ok(())) => None,
-                Ok(Err(_)) => Some(await_final_head(response.as_mut(), crd, cbuf).await?),
+                Ok(Err(CopyError::Sink(_))) => {
+                    Some(await_final_head(response.as_mut(), crd, cbuf).await?)
+                }
+                Ok(Err(CopyError::Source(_))) => return Err(Failure::BadGateway),
             }
         } else {
             None
@@ -626,9 +602,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         copy_body(framing, &mut rd, &mut rbuf, &mut upstream.wr).await?;
         upstream.wr.flush().await?;
 
-        let response = read_response_head(&mut upstream.rd, &mut upstream.buf)
-            .await?
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        let (response, _) =
+            read_response_head_bounded(&mut upstream.rd, &mut upstream.buf, MAX_RESPONSE_HEAD)
+                .await?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
         let resp_framing = response_framing(
             response.minor,
             &head.method,
@@ -684,18 +661,18 @@ mod tests {
         let mut ubuf = BytesMut::new();
         assert!(matches!(
             read_final_response_head(&mut reader, &mut ubuf, "GET", 200).await,
-            Err(Failure::BadResponse)
+            Err(Failure::BadGateway)
         ));
     }
 
     #[tokio::test]
-    async fn interim_1xx_is_consumed_and_eof_after_1xx_is_partial_response_not_no_response() {
+    async fn eof_after_an_interim_1xx_is_a_bad_gateway_not_a_silent_origin() {
         let wire = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
         let mut reader = &wire[..];
         let mut ubuf = BytesMut::new();
         assert!(matches!(
             read_final_response_head(&mut reader, &mut ubuf, "GET", MAX_RESPONSE_HEAD).await,
-            Err(Failure::PartialResponse)
+            Err(Failure::BadGateway)
         ));
     }
 
@@ -706,7 +683,7 @@ mod tests {
         let mut ubuf = BytesMut::new();
         assert!(matches!(
             read_final_response_head(&mut reader, &mut ubuf, "GET", MAX_RESPONSE_HEAD).await,
-            Err(Failure::BadResponse)
+            Err(Failure::BadGateway)
         ));
     }
 }

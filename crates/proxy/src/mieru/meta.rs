@@ -20,6 +20,37 @@ pub(crate) const ACK_S2C: u8 = 9;
 pub(crate) const DATA_C2S_LOW: u8 = 10;
 pub(crate) const DATA_S2C_LOW: u8 = 11;
 
+pub(crate) struct Kinds {
+    pub(crate) open_out: u8,
+    pub(crate) open_in: u8,
+    pub(crate) data_out: u8,
+    pub(crate) data_in: u8,
+    pub(crate) data_in_low: u8,
+    pub(crate) ack_out: u8,
+    pub(crate) ack_in: u8,
+}
+
+pub(crate) const CLIENT: Kinds = Kinds {
+    open_out: OPEN_REQUEST,
+    open_in: OPEN_RESPONSE,
+    data_out: DATA_C2S,
+    data_in: DATA_S2C,
+    data_in_low: DATA_S2C_LOW,
+    ack_out: ACK_C2S,
+    ack_in: ACK_S2C,
+};
+
+#[cfg(feature = "server")]
+pub(crate) const SERVER: Kinds = Kinds {
+    open_out: OPEN_RESPONSE,
+    open_in: OPEN_REQUEST,
+    data_out: DATA_S2C,
+    data_in: DATA_C2S,
+    data_in_low: DATA_C2S_LOW,
+    ack_out: ACK_S2C,
+    ack_in: ACK_C2S,
+};
+
 pub(crate) fn is_session(kind: u8) -> bool {
     (OPEN_REQUEST..=CLOSE_RESPONSE).contains(&kind)
 }

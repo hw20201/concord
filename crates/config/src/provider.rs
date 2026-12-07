@@ -326,7 +326,9 @@ impl ProxyProviderDef {
         }
         .unwrap_or(DEFAULT_RESOURCE_LIMIT);
         let mut name_bytes = ByteBudget::new(limit.min(max_slice_bytes()));
-        for part in self.filters.include.1.parts() {
+        let parts = self.filters.include.1.parts();
+        for (done, part) in parts.iter().enumerate() {
+            let last = done + 1 == parts.len();
             for mapping in &mut proxies {
                 if let Some(mut types) = excluded_types.clone()
                     && mapping
@@ -353,7 +355,11 @@ impl ProxyProviderDef {
                     );
                 }
                 self.apply_override(mapping, &mut name_bytes)?;
-                out.push(mapping.clone());
+                out.push(if last {
+                    std::mem::take(mapping)
+                } else {
+                    mapping.clone()
+                });
             }
         }
         if out.is_empty() {

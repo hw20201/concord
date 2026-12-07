@@ -95,8 +95,9 @@ fn aliasing_is_held_to_go_yaml_ratio() {
 
 #[test]
 fn duplicate_keys_are_rejected() {
-    let err = parse_document("a: 1\na: 2\n").unwrap_err();
+    let err = parse_document("hunter2: 1\nhunter2: 2\n").unwrap_err();
     assert!(err.message().contains("already defined"), "{err}");
+    assert!(!err.to_string().contains("hunter2"), "{err}");
     assert_eq!(err.line, Some(2));
 }
 

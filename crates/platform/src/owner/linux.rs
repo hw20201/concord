@@ -11,7 +11,7 @@ use concord_common::Network;
 use concord_common::ProcessInfo;
 use socket2::{Domain, Protocol, Socket, Type};
 
-use super::procnet::{self, Match};
+use super::procnet;
 
 const NETLINK_SOCK_DIAG: i32 = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
@@ -136,7 +136,7 @@ fn sock_diag(network: Network, src: SocketAddr) -> Option<Diag> {
 pub fn find_uid(network: Network, src: SocketAddr) -> Option<u32> {
     match sock_diag(network, src) {
         Some(diag) => Some(diag.uid),
-        None => procnet::lookup(network, src, Match::Exact).map(|entry| entry.uid),
+        None => procnet::lookup(network, src).map(|entry| entry.uid),
     }
 }
 
@@ -184,7 +184,7 @@ fn find_with(
     let (uid, inode) = match diag(network, src) {
         Some(diag) => (diag.uid, u64::from(diag.inode)),
         None => {
-            let entry = procnet::lookup(network, src, Match::Exact)?;
+            let entry = procnet::lookup(network, src)?;
             (entry.uid, entry.inode)
         }
     };

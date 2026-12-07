@@ -8,6 +8,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::AtomicUsize;
 
 use super::*;
 use crate::runtime::TunnelStatus;
@@ -332,8 +333,7 @@ async fn a_download_its_writer_adopted_does_not_allocate() {
     assert!(adopt(
         &inner,
         &session,
-        &(writer.clone() as Arc<dyn UdpReply>),
-        ReplyGate::Plain
+        &(writer.clone() as Arc<dyn UdpReply>)
     ));
     let source = lock(&writer.source).take().unwrap();
     let mut cx = Context::from_waker(Waker::noop());

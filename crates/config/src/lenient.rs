@@ -357,8 +357,8 @@ impl<'a> Fields<'a> {
             Value::String(text) => {
                 return base64::engine::general_purpose::STANDARD
                     .decode(text)
-                    .map_err(|err| {
-                        ConfigError::new(format!("try decode '{key}' by base64 error: {err}"))
+                    .map_err(|_| {
+                        ConfigError::new(format!("'{}': invalid base64", self.name(key)))
                     });
             }
             Value::Array(items) => items.iter().collect(),

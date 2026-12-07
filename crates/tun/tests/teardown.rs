@@ -74,15 +74,23 @@ fn interface_exists() -> bool {
 /// the interface.
 fn left_over() -> Vec<String> {
     let mut left = Vec::new();
+    // Naming a table nothing has created fails the command, so every table is listed.
+    let listed = |args: &[&str]| {
+        let (ok, out) = ip(args);
+        assert!(ok, "ip {args:?} failed");
+        out
+    };
     for family in ["-4", "-6"] {
-        for line in ip(&[family, "rule", "show"]).1.lines() {
+        for line in listed(&[family, "rule", "show"]).lines() {
             let priority = line.split(':').next().and_then(|p| p.trim().parse().ok());
             if priority.is_some_and(|p| RULES.contains(&p)) {
                 left.push(format!("rule {line}"));
             }
         }
-        for line in ip(&[family, "route", "show", "table", "2022"]).1.lines() {
-            left.push(format!("route {line}"));
+        for line in listed(&[family, "route", "show", "table", "all"]).lines() {
+            if line.contains("table 2022 ") {
+                left.push(format!("route {line}"));
+            }
         }
     }
     if interface_exists() {
@@ -121,6 +129,29 @@ async fn a_stop_dropped_at_once_still_undoes_everything() {
     drop(runner.stop());
     ended(finished).await;
     closed_clean(&exclusions, "stop dropped");
+}
+
+/// A persistent interface outlives the generation, so its routes go only by being deleted.
+#[tokio::test]
+#[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+async fn a_stop_deletes_the_routes_of_an_interface_that_stays() {
+    assert!(ip(&["tuntap", "add", "dev", NAME, "mode", "tun"]).0);
+    let (starting, exclusions) = start(&options());
+    let finished = starting.finished();
+    let runner = match starting.wait().await {
+        Ok(runner) => runner,
+        Err(StartError { detail, .. }) => panic!("{detail}"),
+    };
+    let held = left_over();
+    assert!(
+        held.iter().any(|line| line.starts_with("route ")),
+        "{held:?}"
+    );
+    runner.stop().await;
+    ended(finished).await;
+    assert_eq!(left_over(), [format!("interface {NAME}")]);
+    assert_eq!(*lock(&exclusions.0), ["exclude", "release"]);
+    assert!(ip(&["tuntap", "del", "dev", NAME, "mode", "tun"]).0);
 }
 
 #[tokio::test]

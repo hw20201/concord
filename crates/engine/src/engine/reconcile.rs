@@ -9,12 +9,12 @@ use concord_inbound::{ListenSpec, TlsDialer, TlsFuture};
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 
 use super::Engine;
+use crate::LifeTicket;
 use crate::apply::{Applied, listen_spec};
 use crate::dns_server::DnsServer;
 use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
 use crate::ntp::{self, NtpSettings};
-use crate::oom::LifeTicket;
 
 /// HTTP/1.1 client TLS dialer bound to one installed configuration's `TrustStore`.
 pub(super) struct InboundTls(Arc<TlsConnector>);
@@ -213,7 +213,7 @@ impl Engine {
 
     /// The caller holds `state`.
     pub(super) async fn stop_admitted(&self) {
-        self.watchdog.stop_for_listeners();
+        self.watchdog.stop();
         self.shared.mesh.halt();
         self.set_running(false);
         self.listeners.stop_all(&self.own).await;

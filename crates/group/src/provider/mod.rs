@@ -24,8 +24,8 @@ use crate::check::{Check, CheckParams, Source};
 use crate::deps::{Built, NodeFactory};
 use crate::error::{GroupError, ProviderError};
 use crate::fetch::{
-    CacheGate, CacheGuard, CacheSync, FetchBudget, FetchRequest, LocalMiss, PayloadRef,
-    PayloadSource, download_spilled, is_stale, with_cache_gate,
+    CacheGate, CacheGuard, FetchRequest, Payload, commit_cache, download_spilled, is_stale,
+    warn_unusable_cache, with_cache_gate,
 };
 use crate::health::StatusRanges;
 use crate::node::{Ghost, Item, Leaf, Node};
@@ -64,7 +64,7 @@ enum Vehicle {
         path: PathBuf,
         proxy: String,
         headers: Vec<(String, String)>,
-        budget: FetchBudget,
+        limit: u64,
     },
     Inline {
         payload: Vec<Map<String, Value>>,
@@ -93,8 +93,8 @@ pub struct ProxyProvider {
     vehicle: Vehicle,
     nodes: ArcSwap<ProviderNodes>,
     state: Mutex<State>,
-    gate: Arc<tokio::sync::Mutex<CacheGate>>,
-    updating: AtomicBool,
+    gate: Arc<CacheGate>,
+    updating: Arc<AtomicBool>,
     check: Arc<Check>,
     shared: Arc<Shared>,
 }
@@ -157,7 +157,7 @@ fn items_from_bytes(
 }
 
 fn parse_provider_source(
-    source: &PayloadRef,
+    source: &Payload,
     def: &ProxyProviderDef,
     factory: &dyn NodeFactory,
     name: &Arc<str>,
@@ -207,7 +207,7 @@ impl ProxyProvider {
                             values.iter().map(move |value| (key.clone(), value.clone()))
                         })
                         .collect(),
-                    budget: FetchBudget::for_provider(http.limit()),
+                    limit: http.limit().unwrap_or(DEFAULT_RESOURCE_LIMIT),
                 }
             }
             ProxySource::Inline { payload } => Vehicle::Inline {
@@ -243,8 +243,8 @@ impl ProxyProvider {
                         .then(SystemTime::now),
                     ..State::default()
                 }),
-                gate: Arc::new(tokio::sync::Mutex::new(CacheGate::default())),
-                updating: AtomicBool::new(false),
+                gate: Arc::default(),
+                updating: Arc::default(),
                 check: Check::new(params, Source::Provider(weak.clone())),
                 shared,
             }
@@ -335,12 +335,10 @@ impl ProxyProvider {
         }
     }
 
-    fn budget(&self) -> FetchBudget {
+    fn limit(&self) -> u64 {
         match &self.vehicle {
-            Vehicle::Http { budget, .. } => *budget,
-            Vehicle::File { .. } | Vehicle::Inline { .. } => {
-                FetchBudget::uniform(DEFAULT_RESOURCE_LIMIT)
-            }
+            Vehicle::Http { limit, .. } => *limit,
+            Vehicle::File { .. } | Vehicle::Inline { .. } => DEFAULT_RESOURCE_LIMIT,
         }
     }
 
@@ -394,12 +392,12 @@ impl ProxyProvider {
         }
     }
 
-    async fn parse_source(&self, source: PayloadRef) -> Result<Vec<Item>, ProviderError> {
+    async fn parse_source(&self, source: Arc<Payload>) -> Result<Vec<Item>, ProviderError> {
         let (def, factory, name, limit) = (
             self.def.clone(),
             self.shared.factory.clone(),
             self.name.clone(),
-            self.budget().decoded_bytes,
+            self.limit(),
         );
         blocking(move || parse_provider_source(&source, &def, factory.as_ref(), &name, limit))
             .await?
@@ -416,7 +414,7 @@ impl ProxyProvider {
         self.shared.request_refresh();
     }
 
-    async fn load_source(&self, source: PayloadSource) -> Result<Refresh, ProviderError> {
+    async fn load_source(&self, source: Payload) -> Result<Refresh, ProviderError> {
         let gate = self.gate.clone().lock_owned().await;
         self.load_source_locked(gate, source, None).await
     }
@@ -424,31 +422,32 @@ impl ProxyProvider {
     async fn load_source_locked(
         &self,
         gate: CacheGuard,
-        source: PayloadSource,
+        source: Payload,
         updated_at: Option<SystemTime>,
     ) -> Result<Refresh, ProviderError> {
-        let current = gate.committed();
-        source
-            .prepare(current, async |payload| self.parse_source(payload).await)
-            .await?
-            .sync_cache(
-                &self.name,
-                gate,
-                &self.shared.home,
-                |outcome| match outcome {
-                    CacheSync::Unchanged => {
-                        self.state().updated_at = Some(SystemTime::now());
-                        Refresh::Unchanged
-                    }
-                    CacheSync::Updated(items) => {
-                        self.apply(items);
-                        self.state().updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
-                        Refresh::Updated
-                    }
-                },
-                ProviderError::from_io,
-            )
+        let source = Arc::new(source);
+        let digest = source.sha256();
+        let items = if *gate == Some(digest) {
+            None
+        } else {
+            Some(self.parse_source(source.clone()).await?)
+        };
+        let mut gate = commit_cache(&self.name, gate, &self.shared.home, source)
             .await
+            .map_err(ProviderError::from_io)?;
+        let refresh = match items {
+            None => {
+                self.state().updated_at = Some(SystemTime::now());
+                Refresh::Unchanged
+            }
+            Some(items) => {
+                self.apply(items);
+                self.state().updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
+                Refresh::Updated
+            }
+        };
+        *gate = Some(digest);
+        Ok(refresh)
     }
 
     async fn pull(&self) -> Result<Refresh, ProviderError> {
@@ -457,26 +456,22 @@ impl ProxyProvider {
             return self.load_source(body).await;
         };
         let gate = self.gate.clone().lock_owned().await;
-        let (home, path, limit) = (
-            self.shared.home.clone(),
-            path.clone(),
-            self.budget().decoded_bytes,
-        );
+        let (home, path, limit) = (self.shared.home.clone(), path.clone(), self.limit());
         let (gate, res) = with_cache_gate(gate, move || home.read_bounded(&path, limit))
             .await
             .map_err(|err| ProviderError::Io(err.to_string()))?;
         let bytes = res.map_err(ProviderError::from_io)?;
-        self.load_source_locked(gate, PayloadSource::local(bytes), None)
+        self.load_source_locked(gate, Payload::Read(bytes), None)
             .await
     }
 
-    async fn download(&self) -> Result<PayloadSource, ProviderError> {
+    async fn download(&self) -> Result<Payload, ProviderError> {
         let Vehicle::Http {
             url,
             path,
             proxy,
             headers,
-            budget,
+            limit,
         } = &self.vehicle
         else {
             return Err(ProviderError::Io(
@@ -487,7 +482,7 @@ impl ProxyProvider {
             url: url.clone(),
             headers: headers.clone(),
             via_proxy: Some(proxy.clone()).filter(|proxy| !proxy.is_empty()),
-            budget: *budget,
+            limit: *limit,
             timeout: HTTP_TIMEOUT,
         };
         let (head, spilled) = download_spilled(
@@ -507,27 +502,24 @@ impl ProxyProvider {
         if !head.is_success() {
             return Err(ProviderError::status(head.status));
         }
-        Ok(PayloadSource::downloaded(spilled, path.clone()))
+        Ok(Payload::Downloaded(spilled, path.clone()))
     }
 
-    /// Reads and publishes the local cache under `gate`. Blocking-task `JoinError` is treated as
-    /// a local read failure (matching `RuleProviders`: `File` returns an error, `Http` falls back
-    /// to network).
+    /// Reads and publishes the local cache under `gate`. True means it is due for an update.
     async fn load_local_initial(
         &self,
         gate: CacheGuard,
         path: PathBuf,
-    ) -> Result<bool, LocalMiss<ProviderError>> {
-        let (home, limit) = (self.shared.home.clone(), self.budget().decoded_bytes);
+    ) -> Result<bool, ProviderError> {
+        let (home, limit) = (self.shared.home.clone(), self.limit());
         let (gate, local) =
             with_cache_gate(gate, move || home.read_bounded_with_mtime(&path, limit))
                 .await
-                .map_err(|err| LocalMiss::Unreadable(std::io::Error::other(err)))?;
-        let (bytes, modified) = local.map_err(LocalMiss::from_io)?;
+                .map_err(|err| ProviderError::Io(err.to_string()))?;
+        let (bytes, modified) = local.map_err(ProviderError::from_io)?;
         let refresh = self
-            .load_source_locked(gate, PayloadSource::local(bytes), modified)
-            .await
-            .map_err(LocalMiss::Failed)?;
+            .load_source_locked(gate, Payload::Read(bytes), modified)
+            .await?;
         Ok(matches!(refresh, Refresh::Updated) && is_stale(modified, self.interval()))
     }
 
@@ -540,10 +532,10 @@ impl ProxyProvider {
             self.restore_info();
             match self.load_local_initial(gate, path.clone()).await {
                 Ok(stale) => return Ok(stale),
-                Err(miss) => {
-                    miss.warn(&self.name, &path);
+                Err(err) => {
+                    warn_unusable_cache(&self.name, &path, &err);
                     if matches!(self.vehicle, Vehicle::File { .. }) {
-                        return Err(miss.into_error(ProviderError::from_io));
+                        return Err(err);
                     }
                 }
             }
@@ -595,11 +587,10 @@ impl ProxyProvider {
                 "an inline provider takes no side load".into(),
             ));
         };
-        let limit = self.budget().decoded_bytes;
+        let limit = self.limit();
         self.reported(async {
-            let source =
-                PayloadSource::side_load(data, limit, dest).map_err(ProviderError::Budget)?;
-            self.load_source(source).await
+            ByteBudget::ensure_len(data.as_ref().len(), limit)?;
+            self.load_source(Payload::SideLoad(data.into(), dest)).await
         })
         .await
         .map(|_| ())
@@ -634,11 +625,8 @@ impl ProxyProvider {
         outcome
     }
 
-    fn claim(&self) -> Result<Claim<'_>, ProviderError> {
-        if self.updating.swap(true, Ordering::AcqRel) {
-            return Err(ProviderError::Updating);
-        }
-        Ok(Claim(&self.updating))
+    fn claim(&self) -> Result<Claim, ProviderError> {
+        Claim::take(&self.updating).ok_or(ProviderError::Updating)
     }
 
     /// The mapping a node of this provider was built from, with the provider's
@@ -650,7 +638,7 @@ impl ProxyProvider {
     ) -> Result<Option<Map<String, Value>>, ProviderError> {
         let def = self.def.clone();
         let wanted = name.to_string();
-        let limit = self.budget().decoded_bytes;
+        let limit = self.limit();
         let source = match &self.vehicle {
             Vehicle::Inline { payload } => Err(payload.clone()),
             Vehicle::File { path } | Vehicle::Http { path, .. } => {
@@ -683,13 +671,29 @@ impl ProxyProvider {
         .await?
     }
 
-    pub(crate) async fn update_with_log(&self) {
+    /// A pull on the schedule, left out while another update holds the claim.
+    pub(crate) async fn scheduled_pull(&self) -> bool {
+        let Ok(_claim) = self.claim() else {
+            return false;
+        };
+        self.update_with_log().await
+    }
+
+    /// True when the content was loaded.
+    pub(crate) async fn update_with_log(&self) -> bool {
         match self.reported(self.pull()).await {
             Ok(Refresh::Unchanged) => {
                 tracing::debug!("[Provider] {}'s content doesn't change", self.name);
+                true
             }
-            Ok(Refresh::Updated) => tracing::info!("[Provider] {}'s content update", self.name),
-            Err(err) => tracing::warn!("[Provider] {} pull error: {err}", self.name),
+            Ok(Refresh::Updated) => {
+                tracing::info!("[Provider] {}'s content update", self.name);
+                true
+            }
+            Err(err) => {
+                tracing::warn!("[Provider] {} pull error: {err}", self.name);
+                false
+            }
         }
     }
 
@@ -715,9 +719,16 @@ impl ProxyProvider {
     }
 }
 
-struct Claim<'a>(&'a AtomicBool);
+/// Holds a source's update flag, so that a second update is refused while this one runs.
+pub struct Claim(Arc<AtomicBool>);
 
-impl Drop for Claim<'_> {
+impl Claim {
+    pub fn take(updating: &Arc<AtomicBool>) -> Option<Self> {
+        (!updating.swap(true, Ordering::AcqRel)).then(|| Claim(updating.clone()))
+    }
+}
+
+impl Drop for Claim {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }

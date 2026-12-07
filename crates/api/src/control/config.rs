@@ -86,7 +86,7 @@ impl Control {
                 Some(path) => {
                     let scope = self.read_scope();
                     let read = tokio::task::spawn_blocking(move || {
-                        concord_engine::HomeDir::read_scoped(&scope, &path)
+                        concord_engine::HomeDir::read_scoped(&scope, &path, MAX_MESSAGE)
                     });
                     let bytes = read
                         .await

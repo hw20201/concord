@@ -101,7 +101,7 @@ impl Outbound for Vless {
                 Ok(Arc::new(StreamSession::new(
                     stream,
                     XudpSender::new(cx.source()),
-                    XudpReceiver::new(),
+                    XudpReceiver,
                     hint.clone(),
                     self.link.tasks(),
                 )))

@@ -7,7 +7,7 @@ pub(crate) mod padding;
 pub(crate) mod pattern;
 pub(crate) mod session;
 pub(crate) mod sessions;
-mod stream;
+pub(crate) mod stream;
 pub(crate) mod udp;
 pub(crate) mod underlay;
 
@@ -30,7 +30,7 @@ use rand::RngExt;
 use self::packet::{Carrier, PacketUnderlay};
 use self::pattern::Pattern;
 use self::stream::MieruStream;
-use self::underlay::{Underlay, Wire};
+use self::underlay::{Queues, Underlay, Wire};
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::StreamSession;
@@ -184,14 +184,12 @@ impl Mieru {
         Ok(underlay)
     }
 
-    fn open_on(
-        underlay: &Arc<dyn Wire>,
-    ) -> io::Result<(u32, tokio::sync::mpsc::Receiver<underlay::Event>)> {
+    fn open_on(underlay: &Arc<dyn Wire>) -> io::Result<(u32, Queues)> {
         let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
         for _ in 0..8 {
             let id = rand::rng().random_range(1..=u32::MAX);
             match underlay.open_session(id) {
-                Ok(events) => return Ok((id, events)),
+                Ok(queues) => return Ok((id, queues)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = err,
                 Err(err) => return Err(err),
             }
@@ -210,15 +208,15 @@ impl Mieru {
         let pooled = cx.barred().is_none();
         let reused = pooled.then(|| self.pool.pick(self.factor)).flatten();
         let attached = match reused {
-            Some(underlay) => Self::open_on(&underlay).map(|(id, events)| (underlay, id, events)),
+            Some(underlay) => Self::open_on(&underlay).map(|(id, queues)| (underlay, id, queues)),
             None => Err(io::ErrorKind::NotFound.into()),
         };
-        let (underlay, id, events) = match attached {
+        let (underlay, id, queues) = match attached {
             Ok(found) => found,
             Err(_) => {
                 let fresh = self.dial(cx, pooled).await?;
                 match Self::open_on(&fresh) {
-                    Ok((id, events)) => (fresh, id, events),
+                    Ok((id, queues)) => (fresh, id, queues),
                     Err(err) => {
                         if !pooled {
                             fresh.close();
@@ -228,7 +226,7 @@ impl Mieru {
                 }
             }
         };
-        let mut stream = MieruStream::new(id, underlay, !pooled, events, fragment, head);
+        let mut stream = MieruStream::new(id, underlay, !pooled, queues, fragment, head);
         if matches!(self.handshake, Handshake::Standard) {
             stream.handshake().await?;
         }

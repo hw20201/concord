@@ -272,15 +272,6 @@ pub(crate) async fn read_response_head_bounded<R: AsyncRead + Unpin>(
     read_head_bounded::<_, ResponseHead>(reader, buf, max_bytes).await
 }
 
-pub(crate) async fn read_response_head<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    buf: &mut BytesMut,
-) -> io::Result<Option<ResponseHead>> {
-    read_response_head_bounded(reader, buf, MAX_RESPONSE_HEAD)
-        .await
-        .map(|opt| opt.map(|(head, _)| head))
-}
-
 /// `listener/http/utils.go`: the three `Proxy-*` headers go, and so does what
 /// RFC 2616 names hop-by-hop plus anything `Connection` lists.
 pub(crate) fn strip_proxy_headers(headers: &mut Headers) {

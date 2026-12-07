@@ -239,9 +239,7 @@ pub enum CoreEvent {
 }
 
 /// Check `enabled` before building an event: Android runs without a listener for
-/// as long as the Flutter engine is gone. A UDP association's close may wait for events still
-/// queued behind a call into the sink; see [`UdpAssoc`](crate::UdpAssoc) for what a call must not
-/// wait on.
+/// as long as the Flutter engine is gone.
 pub trait EventSink: Send + Sync {
     fn enabled(&self) -> bool;
     fn publish(&self, event: CoreEvent);

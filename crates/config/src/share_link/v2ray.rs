@@ -250,18 +250,12 @@ pub(super) fn decode_vmess(
     let mut vmess = Map::new();
     vmess.insert("name".into(), text(&unique_name(names, ps)));
     vmess.insert("type".into(), text(scheme));
-    vmess.insert(
-        "server".into(),
-        values.get("add").cloned().unwrap_or(Value::Null),
-    );
-    vmess.insert(
-        "port".into(),
-        values.get("port").cloned().unwrap_or(Value::Null),
-    );
-    vmess.insert(
-        "uuid".into(),
-        values.get("id").cloned().unwrap_or(Value::Null),
-    );
+    for (key, field) in [("server", "add"), ("port", "port"), ("uuid", "id")] {
+        vmess.insert(
+            key.into(),
+            values.get(field).cloned().unwrap_or(Value::Null),
+        );
+    }
     vmess.insert(
         "alterId".into(),
         values.get("aid").cloned().unwrap_or(json!(0)),

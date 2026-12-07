@@ -18,11 +18,11 @@ use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 use serde_json::Value;
 
-#[cfg(not(test))]
+#[cfg(not(all(test, unix)))]
 use self::store::StoreHandles;
-use self::store::{Applied, PersistedApply, Refetch, ResourceStore};
+use self::store::{Applied, Refetch, ResourceStore};
 pub(crate) use self::store::{PostCommitWork, PreparedApply};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use self::store::{ResourceStore as ModuleResources, StoreHandles};
 use super::NOT_INITIALIZED;
 use super::events::OrderedEvents;
@@ -69,7 +69,8 @@ pub struct MitmService {
     table: Arc<ConnTable>,
     fetcher: Arc<dyn Fetcher>,
     events: OrderedEvents,
-    apply_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Shared with each resource store: setups, refresh publishes and closes take it in turn.
+    gate: Arc<tokio::sync::Mutex<()>>,
     android: bool,
 }
 
@@ -90,7 +91,7 @@ impl MitmService {
             table,
             fetcher,
             events,
-            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+            gate: Arc::default(),
             android,
         }
     }
@@ -115,8 +116,8 @@ impl MitmService {
     }
 
     /// Two-step home switch: (1) prepares target home B (store open, Mitm construction) BEFORE
-    /// touching active home A so any failure preserves A intact; (2) once B is ready, drains and
-    /// marks A `Closed` inside A's `publish_gate` and atomically publishes B.
+    /// touching active home A so any failure preserves A intact; (2) once B is ready, closes A
+    /// under `gate` and atomically publishes B.
     pub(crate) async fn start(
         &self,
         home: &Arc<HomeDir>,
@@ -130,7 +131,7 @@ impl MitmService {
             events: self.events.clone(),
             table: self.table.clone(),
             io_tasks: tasks.clone(),
-            apply_gate: self.apply_gate.clone(),
+            gate: self.gate.clone(),
         };
         let new_store = tasks
             .spawn_blocking_independent(move || ResourceStore::open(handles))
@@ -263,12 +264,8 @@ impl MitmService {
         concord_mitm::default_limits(self.android)
     }
 
-    pub(crate) async fn lock_apply_owned(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.apply_gate.clone().lock_owned().await
-    }
-
-    /// Prepares the MITM section and stages resource files off-runtime before any profile state is
-    /// published. Cancelling this future leaves active MITM state, trust, status, and files intact.
+    /// Waits for `gate` and compiles the section before any profile state is published.
+    /// Cancelling this future leaves active MITM state, trust and status intact.
     pub(crate) async fn prepare_apply(
         &self,
         term: ActiveTerm,
@@ -292,27 +289,18 @@ impl MitmService {
             .await
     }
 
-    /// Persists any candidate index change under `publish_gate` BEFORE the engine retires the
-    /// previous profile, mutates options, or emits `Change::Applied`.
-    pub(crate) async fn persist_prepared(
-        &self,
-        prepared: PreparedApply,
-    ) -> Result<PersistedApply, Failure> {
-        prepared.persist().await
-    }
-
-    /// Commits a persisted MITM candidate in memory alongside the main profile, inside the
-    /// `publish_gate` its persist took.
+    /// Commits the candidate in memory alongside the main profile, still under its `gate`.
     ///
     /// `trusted_ca` is published in the same step as the section, and remembered.
     pub(crate) fn commit_apply_locked(
         &self,
-        persisted: PersistedApply,
+        prepared: PreparedApply,
         trusted_ca: Option<String>,
     ) -> PostCommitWork {
-        let persisted = persisted.trusting(trusted_ca.clone());
-        concord_common::sync::lock(&self.settings).trusted_ca = trusted_ca;
-        persisted.commit()
+        concord_common::sync::lock(&self.settings)
+            .trusted_ca
+            .clone_from(&trusted_ca);
+        prepared.commit(trusted_ca)
     }
 
     pub(crate) async fn finish_post_commit(&self, work: PostCommitWork) {
@@ -392,6 +380,11 @@ impl MitmService {
     }
 
     #[cfg(test)]
+    pub(crate) fn gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.gate.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn current_mitm(&self) -> Option<Arc<Mitm>> {
         self.active.load_full().map(|active| active.mitm.clone())
     }
@@ -414,8 +407,8 @@ impl MitmService {
         }
     }
 
-    /// Seals new external admission, waits for any in-flight `publish_gate` commit to finish,
-    /// closes `store` and `mitm`, and releases `MitmService`'s strong refs to both.
+    /// Closes `store` and `mitm` once the apply or publish in flight has finished, and releases
+    /// `MitmService`'s strong refs to both.
     pub(crate) async fn shutdown(&self) {
         let active = self.active.load_full();
         if let Some(active) = active.as_deref() {

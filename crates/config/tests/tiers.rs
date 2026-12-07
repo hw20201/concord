@@ -475,8 +475,8 @@ fn every_tier_is_listed_once() {
 }
 
 #[test]
-fn nowhere_cipher_is_applied_by_the_t0_profile_loader() {
-    use concord_config::proxy::{NowhereCipher, ProxyKind};
+fn nowhere_morph_options_are_applied_by_the_t0_profile_loader() {
+    use concord_config::proxy::{NowhereCipher, NowhereMorphGrade, ProxyKind};
     use serde_json::json;
 
     let schema = concord_config::config_schema();
@@ -501,7 +501,28 @@ fn nowhere_cipher_is_applied_by_the_t0_profile_loader() {
     let ProxyKind::Nowhere(base_opts) = &base.proxies[0].kind else {
         panic!("not Nowhere")
     };
-    assert_eq!(base_opts.cipher, NowhereCipher::ChaCha);
+    assert_eq!(base_opts.cipher, NowhereCipher::Aes128Ctr);
+    assert_eq!(base_opts.grade, NowhereMorphGrade::Core);
+    assert_eq!(
+        schema["proxy-values"]["nowhere.grade"],
+        json!(["full", "core"])
+    );
+    for grade in NowhereMorphGrade::ALL {
+        let changed = load_str(
+            &text(&format!(", grade: {}", grade.as_str())),
+            &LoadOptions::default(),
+        )
+        .unwrap();
+        let ProxyKind::Nowhere(opts) = &changed.proxies[0].kind else {
+            panic!("not Nowhere")
+        };
+        assert_eq!(opts.grade, grade);
+        assert!(changed.report.warnings.is_empty());
+        assert!(changed.quarantined.is_empty());
+        if grade == NowhereMorphGrade::Full {
+            assert_ne!(changed.proxies[0], base.proxies[0]);
+        }
+    }
     for cipher in NowhereCipher::ALL {
         let changed = load_str(
             &text(&format!(", cipher: {}", cipher.as_str())),
@@ -514,7 +535,7 @@ fn nowhere_cipher_is_applied_by_the_t0_profile_loader() {
         assert_eq!(opts.cipher, cipher);
         assert!(changed.report.warnings.is_empty());
         assert!(changed.quarantined.is_empty());
-        if cipher == NowhereCipher::Aes128Ctr {
+        if cipher == NowhereCipher::ChaCha {
             assert_ne!(changed.proxies[0], base.proxies[0]);
         }
     }

@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::host::EngineWatchdogHost;
-use super::watchdog::CommitSteps;
 use super::*;
 use crate::engine::{Engine, EngineConfig, SetupRequest, UpdateRequest};
 
@@ -62,16 +61,16 @@ async fn finish_tasks(tracker: TaskTracker) {
 }
 
 struct ControllableSource {
-    support: Mutex<AvailableSupport>,
+    supported: Mutex<bool>,
     current: Mutex<MemorySample>,
     samples: AtomicUsize,
     sampled: tokio::sync::Notify,
 }
 
 impl ControllableSource {
-    fn new(support: AvailableSupport, initial: MemorySample) -> Arc<Self> {
+    fn new(supported: bool, initial: MemorySample) -> Arc<Self> {
         Arc::new(Self {
-            support: Mutex::new(support),
+            supported: Mutex::new(supported),
             current: Mutex::new(initial),
             samples: AtomicUsize::new(0),
             sampled: tokio::sync::Notify::new(),
@@ -90,8 +89,8 @@ impl ControllableSource {
 }
 
 impl MemorySource for ControllableSource {
-    fn available_support(&self) -> AvailableSupport {
-        *lock(&self.support)
+    fn available_supported(&self) -> bool {
+        *lock(&self.supported)
     }
 
     fn sample(&self) -> MemorySample {
@@ -351,10 +350,8 @@ fn empty_setup() -> SetupRequest {
 
 mod arbiter;
 mod core;
-mod draining;
 mod handover;
 mod integration;
 mod matrix;
 mod reinit;
 mod shutdown;
-mod unknown_and_t2;

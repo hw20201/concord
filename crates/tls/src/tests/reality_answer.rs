@@ -50,7 +50,7 @@ where
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
     };
-    let authenticated = auth
+    let auth_key = auth
         .authenticate(&hello, unix_now)
         .ok_or_else(|| io::Error::other("not let in"))?;
     let mut reader = DestReader::default();
@@ -78,7 +78,7 @@ where
         }
     }
     let cert = reality_cert();
-    let answer = answer(&hello, &reader, &authenticated.auth_key, &cert)?;
+    let answer = answer(&hello, &reader, &auth_key, &cert)?;
     client.write_all(&answer.wire).await?;
     let sent = record_lengths(&answer.wire);
     let owed = reader.owed();

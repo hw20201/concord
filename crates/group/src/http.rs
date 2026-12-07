@@ -50,17 +50,12 @@ impl Target {
         let tls = match url.scheme() {
             "https" => true,
             "http" => false,
-            _ => {
-                return Err(HttpError::Url(format!(
-                    "{} scheme not Support",
-                    url.as_str()
-                )));
-            }
+            scheme => return Err(HttpError::Url(format!("{scheme} scheme not Support"))),
         };
         let host = url
             .host_str()
             .filter(|host| !host.is_empty())
-            .ok_or_else(|| HttpError::Url(format!("{} has no host", url.as_str())))?;
+            .ok_or_else(|| HttpError::Url("URL has no host".to_string()))?;
         let mut path = url.path().to_string();
         if let Some(query) = url.query() {
             path.push('?');
@@ -68,7 +63,7 @@ impl Target {
         }
         let port = url
             .port_or_known_default()
-            .ok_or_else(|| HttpError::Url(format!("{} scheme not Support", url.as_str())))?;
+            .ok_or_else(|| HttpError::Url("URL has no port".to_string()))?;
         Ok(Target {
             tls,
             host: host.trim_matches(['[', ']']).to_string(),
@@ -262,7 +257,12 @@ mod tests {
             "[::1]:8080"
         );
         assert_eq!(Target::parse("http://a.b").unwrap().path, "/");
-        assert!(Target::parse("ftp://a.b").is_err());
+        assert_eq!(
+            Target::parse("ftp://user:secret@a.b/c?token=t")
+                .unwrap_err()
+                .to_string(),
+            "ftp scheme not Support"
+        );
     }
 
     #[tokio::test]

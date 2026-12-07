@@ -24,7 +24,7 @@ use crate::config::Config;
 use crate::cron::LocalClock;
 use crate::leave::{Authorization, Section};
 use crate::limits::{PRESSURE_RELAY, Pressure, ScriptPool};
-use crate::script::{Script, ScriptDial, ScriptError, ScriptHost, ScriptInvocation, ScriptResult};
+use crate::script::{Script, ScriptError, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
 use crate::task::Tasks;
@@ -98,9 +98,6 @@ pub(crate) struct Core {
     sessions: AtomicUsize,
     quic: Mutex<QuicCache>,
     trust: Arc<TrustStore>,
-    /// Keeps resource files referenced by this engine pinned on disk for as long as the engine
-    /// or any in-flight request using it remains alive.
-    _pin: Arc<crate::facade::SnapshotPin>,
     client_h2: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     client_h1: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
     unverified_h2: OnceLock<Result<Arc<ClientConfig>, Arc<TlsError>>>,
@@ -255,11 +252,8 @@ impl Core {
         {
             return false;
         }
-        if flow.host.is_some() || flow.dst_ip.is_none() {
+        let (None, Some(ip)) = (&flow.host, flow.dst_ip) else {
             return self.config.hosts.matches(domain_of(flow), flow.port);
-        }
-        let Some(ip) = flow.dst_ip else {
-            return false;
         };
         let key = (ip, flow.port);
         let cached = lock(&self.quic).get(&key);
@@ -268,10 +262,7 @@ impl Core {
         }
         let host = host_of(flow);
         let drop = self.config.hosts.matches(&host, flow.port);
-        {
-            let mut cache = lock(&self.quic);
-            cache.set(key, drop);
-        }
+        lock(&self.quic).set(key, drop);
         if drop {
             tracing::debug!(
                 "[MITM] drop UDP to {host}:{}, its client falls back to TCP",
@@ -301,7 +292,6 @@ impl Core {
         &self,
         script: &Script,
         mut invocation: ScriptInvocation,
-        dial: Arc<dyn ScriptDial>,
     ) -> Result<ScriptResult, ScriptError> {
         let deadline = Instant::now() + script.timeout;
         let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
@@ -315,7 +305,6 @@ impl Core {
         invocation.full_header = script.full_header;
         invocation.max_body_size = self.config.limits.max_body_size;
         invocation.memory_limit = slot.memory_limit();
-        invocation.dial = dial;
         invocation.permit = Some(slot);
         invocation.input_pool = Some(self.shared.bodies.clone());
         invocation.trust = Some(self.trust.clone());
@@ -348,7 +337,6 @@ impl MitmEngine {
         config: Config,
         shared: Arc<Shared>,
         trust: Arc<TrustStore>,
-        pin: Arc<crate::facade::SnapshotPin>,
         tasks: concord_common::Tasks,
     ) -> MitmEngine {
         shared
@@ -372,7 +360,6 @@ impl MitmEngine {
             config,
             shared,
             trust,
-            _pin: pin,
             tasks,
             replaced: CancellationToken::new(),
             sessions: AtomicUsize::new(0),
@@ -498,7 +485,7 @@ impl MitmEngine {
             Ok(Ok(tls)) => {
                 session.decrypted();
                 let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
-                session.serve(tls, h2, Some(ca.retired().clone())).await;
+                session.serve_until_retired(tls, h2, ca.retired()).await;
             }
             Ok(Err(err)) if refused_certificate(&err) => {
                 session.refused();
@@ -600,7 +587,7 @@ impl ConnInterceptor for MitmEngine {
             return declined(peeker);
         };
         let session = Session::new(core.clone(), Scheme::Http, host_of(flow), flow.clone());
-        session.serve(peeker.into_replay(), false, None).await;
+        session.serve(peeker.into_replay(), false).await;
         Offer::Taken
     }
 

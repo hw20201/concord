@@ -1,19 +1,19 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::addr::unmap;
-use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet, send_packet};
+use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet};
 use concord_common::sync::{lock, read, write};
 use concord_common::task::until_cancelled;
 use concord_common::{
@@ -28,14 +28,13 @@ use tokio::time::timeout;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use self::assoc::TunnelAssoc;
 pub(crate) use self::assoc::open_assoc;
 pub(crate) use self::batch::BatchRound;
 use self::batch::{flush_batch, forget_round_flow, is_staged, stage, take_round_flow};
 pub(crate) use self::nat::{UdpNat, handle};
 #[cfg(test)]
-use self::recv::{ReplyGate, adopt, receive_loop};
-use self::session::{Overflow, enqueue, idle, is_gone, poll_inline, send_failed, session_for};
+use self::recv::{adopt, receive_loop};
+use self::session::{Overflow, hand_over, is_gone, poll_inline, send_failed, session_for};
 use self::sweep::start_scanner;
 use crate::flow::{FlowState, pre_handle};
 use crate::route::{Decision, route};
@@ -47,7 +46,6 @@ use crate::tcp::{failed_record, new_record, server_host};
 
 mod assoc;
 mod batch;
-mod gate;
 mod nat;
 mod recv;
 mod session;
@@ -110,7 +108,7 @@ enum Exit {
 /// A read buffer is 64 KiB whatever the datagram, so a waiting packet keeps only its bytes.
 enum Queued {
     Bytes(Box<[u8]>),
-    /// The session returned `Pending` on this one and expects it back as it left it.
+    /// Already polled once, so it is a packet buffer and needs no second copy.
     Polled(PacketBuf),
 }
 
@@ -187,7 +185,7 @@ struct FlowBinding {
 }
 
 enum ActiveState {
-    Bound(CancellationToken),
+    Bound,
     Ready(SocketAddr),
 }
 
@@ -229,7 +227,7 @@ impl Flow {
                 ControlFlow::Break(Some((b.session.clone(), *t)))
             }
             FlowPhase::Retired => ControlFlow::Break(None),
-            FlowPhase::Setting | FlowPhase::Active(_, ActiveState::Bound(_)) => {
+            FlowPhase::Setting | FlowPhase::Active(_, ActiveState::Bound) => {
                 ControlFlow::Continue(())
             }
         }
@@ -258,12 +256,7 @@ impl Flow {
 
     fn take_for_retire(&self) -> Option<FlowBinding> {
         match std::mem::replace(&mut *write(&self.phase), FlowPhase::Retired) {
-            FlowPhase::Active(binding, active) => {
-                if let ActiveState::Bound(cancel) = active {
-                    cancel.cancel();
-                }
-                Some(binding)
-            }
+            FlowPhase::Active(binding, _) => Some(binding),
             FlowPhase::Setting | FlowPhase::Retired => None,
         }
     }
@@ -309,11 +302,6 @@ impl SessionSlot {
         self.ready()
             .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), session))
     }
-}
-
-pub(super) enum SessionOwner {
-    Plain,
-    Assoc(Weak<TunnelAssoc>),
 }
 
 enum SessionReply {
@@ -404,7 +392,8 @@ impl Restores {
 }
 
 struct Session {
-    owner: SessionOwner,
+    /// The association the session was made for, whose close is why it ends.
+    scope: Option<CancellationToken>,
     key: SessionKey,
     /// Holds the allocation `key.outbound` is the address of, so no later outbound gets it.
     _leaf: Weak<dyn Outbound>,
@@ -449,6 +438,14 @@ impl Session {
         self.registration.tracked().record.close();
     }
 
+    /// Asked before each send or reply write starts. `ConnRecord::close` sets `closed` before it
+    /// cancels the token; only an association's close reaches the token alone, and reading
+    /// the token takes its lock.
+    fn cancelled(&self) -> bool {
+        let record = &self.registration.tracked().record;
+        record.is_closed() || (self.scope.is_some() && record.cancel.is_cancelled())
+    }
+
     fn claim_end(&self, remove_slot: impl FnOnce()) -> bool {
         let first = !self.ended.swap(true, Ordering::AcqRel);
         if first {
@@ -472,6 +469,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
     use std::task::Poll;
 
     use concord_common::{
@@ -491,6 +489,7 @@ mod tests {
     use crate::table::ConnTable;
 
     mod alloc;
+    mod assoc;
     mod lifecycle;
 
     #[tokio::test]
@@ -569,7 +568,6 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             std::task::ready!(self.poll_budget(cx));
             if self.stall_once.swap(false, Ordering::Relaxed) {
-                pkt.prepend(1).copy_from_slice(b"h");
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -802,7 +800,7 @@ mod tests {
             dst: None,
         };
         let session = Arc::new(Session {
-            owner: SessionOwner::Plain,
+            scope: None,
             key: key.clone(),
             _leaf: Arc::downgrade(leaf),
             inner: wire,
@@ -894,7 +892,7 @@ mod tests {
     }
 
     fn send(inner: &Arc<Inner>, session: &Arc<Session>, payload: UdpPayload<'_>, target: &Address) {
-        session::send_plain(inner, session, payload, socket_of(target));
+        session::send(inner, session, payload, socket_of(target));
     }
 
     #[tokio::test]
@@ -945,7 +943,7 @@ mod tests {
         assert_eq!(
             *lock(&wire.sent),
             [
-                (headroom - 1, b"ha".to_vec()),
+                (headroom, b"a".to_vec()),
                 (headroom, b"b".to_vec()),
                 (headroom, b"c".to_vec()),
             ]
@@ -1250,7 +1248,7 @@ mod tests {
 
             assert_eq!(per_packet(&wire), [b"a".to_vec()]);
             assert_eq!(payloads(&wire), [vec![b"b".to_vec(), b"c".to_vec()]]);
-            assert!(idle(&session));
+            assert!(session.overflow.idle());
         })
         .await
         .unwrap();
@@ -1362,6 +1360,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_session_starts_no_inline_or_staged_send() {
+        let (_tunnel, inner) = inner();
+        let plain = Arc::new(Wire::default());
+        let inline = session_with(&inner, plain.clone(), Arc::new(Client::default()));
+        inline.registration.tracked().record.close();
+
+        send(&inner, &inline, UdpPayload::Borrowed(b"x"), &target());
+
+        assert!(lock(&plain.sent).is_empty());
+
+        let wire = batching();
+        let staged = session(&inner, wire.clone(), Arc::default());
+        let round = BatchRound::begin(&inner);
+        send(&inner, &staged, UdpPayload::Borrowed(b"a"), &target());
+        staged.registration.tracked().record.close();
+        drop(round);
+
+        assert!(payloads(&wire).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_datagram_of_a_ready_flow_borrows_the_reply_it_already_holds() {
         let (_tunnel, inner) = inner();
         let client: Arc<dyn UdpReply> = Arc::new(Client::default());
@@ -1369,7 +1388,7 @@ mod tests {
         let session = session(&inner, wire.clone(), Arc::default());
         session.update_reply(&client);
         let owners = Arc::strong_count(&client);
-        let flow = nat::PlainFlow::from_test(ready_flow(&session));
+        let flow = ready_flow(&session);
 
         let round = BatchRound::begin(&inner);
         for payload in [b"a", b"b"] {
@@ -1464,8 +1483,7 @@ mod tests {
         assert!(adopt(
             &inner,
             &session,
-            &(reply.clone() as Arc<dyn UdpReply>),
-            ReplyGate::Plain
+            &(reply.clone() as Arc<dyn UdpReply>)
         ));
         let source = lock(&reply.source).take().unwrap();
         (tunnel, inner, session, source)
@@ -1529,8 +1547,7 @@ mod tests {
         assert!(adopt(
             &inner,
             &session,
-            &(reply.clone() as Arc<dyn UdpReply>),
-            ReplyGate::Plain
+            &(reply.clone() as Arc<dyn UdpReply>)
         ));
         let source = lock(&reply.source).take().unwrap();
 
@@ -1583,7 +1600,7 @@ mod tests {
         });
         let batched = session(&inner, batching, Arc::default());
         let refusing: Arc<dyn UdpReply> = Arc::new(Client::default());
-        assert!(!adopt(&inner, &batched, &refusing, ReplyGate::Plain));
+        assert!(!adopt(&inner, &batched, &refusing));
         assert!(!batched.registration.tracked().record.is_closed());
 
         let single = session(&inner, Arc::new(Wire::default()), Arc::default());
@@ -1591,8 +1608,7 @@ mod tests {
         assert!(!adopt(
             &inner,
             &single,
-            &(adopting.clone() as Arc<dyn UdpReply>),
-            ReplyGate::Plain
+            &(adopting.clone() as Arc<dyn UdpReply>)
         ));
         assert!(lock(&adopting.source).is_none());
     }
@@ -1611,8 +1627,7 @@ mod tests {
             assert!(adopt(
                 &inner,
                 &session,
-                &(reply.clone() as Arc<dyn UdpReply>),
-                ReplyGate::Plain
+                &(reply.clone() as Arc<dyn UdpReply>)
             ));
             let source = lock(&reply.source).take().unwrap();
 

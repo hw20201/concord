@@ -3,7 +3,7 @@ pub(crate) mod vendor_test;
 pub(crate) mod wire;
 
 use std::io;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use concord_common::sync::lock;
@@ -155,15 +155,14 @@ impl SsUdp {
         dst: &Address,
         session: &Session2022,
     ) -> io::Result<()> {
-        let header = Header2022::Client;
-        let packet = header.next_packet_id(&session.packet);
+        let packet = session.packet.fetch_add(1, Ordering::Relaxed);
         let padding = dns_padding(dst, pkt.len());
-        write_2022_header(pkt, dst, self.now(), header, padding)?;
+        write_2022_header(pkt, dst, self.now(), Header2022::Client, padding)?;
         let ids = PacketIds {
             session: session.id,
             packet,
         };
-        seal_2022_envelope(self.kind.tag_len(), ids, &session.seal, pkt)
+        seal_2022_envelope(ids, &session.seal, pkt)
     }
 
     fn open_2022(&self, pkt: &mut PacketBuf, session: &Session2022) -> io::Result<Address> {
@@ -180,8 +179,9 @@ impl SsUdp {
         let (opened, cipher, mut servers) = match &session.seal {
             Seal2022::Aes { header, .. } => {
                 let servers = lock(&session.server);
-                let (opened, cipher) = open_2022_aes(&params, header, &self.key, pkt, |ids| {
-                    Ok(servers.checked(ids)?.and_then(|s| s.cipher.clone()))
+                let (opened, cipher, _) = open_2022_aes(&params, header, pkt, |ids| {
+                    let cached = servers.checked(ids)?.and_then(|s| s.cipher.clone());
+                    Ok((&self.key, cached))
                 })?;
                 (opened, Some(cipher), servers)
             }

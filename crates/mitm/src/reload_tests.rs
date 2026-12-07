@@ -371,13 +371,14 @@ impl ScriptRuntime for CountingRuntime {
         &self,
         name: &str,
         source: &[u8],
+        memory_limit: usize,
     ) -> Result<Arc<dyn ScriptProgram>, crate::script::CompileError> {
         self.compiles
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(hook) = &self.on_compile {
             hook(name);
         }
-        self.inner.compile(name, source)
+        self.inner.compile(name, source, memory_limit)
     }
 }
 

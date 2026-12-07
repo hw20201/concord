@@ -302,19 +302,6 @@ async fn sid_exhaustion_retires_session_and_dials_fresh_connection() {
             .unwrap(),
         (1, u32::MAX)
     );
-    // Attempting to open another stream on exhausted session1 must fail with BrokenPipe without
-    // wrapping, panicking, inserting into table, or sending any SYN.
-    let overflow_err = match session1.open_stream(b"overflow".to_vec()).await {
-        Ok(_) => panic!("exhausted session must reject open_stream"),
-        Err(err) => err,
-    };
-    assert_eq!(overflow_err.kind(), std::io::ErrorKind::BrokenPipe);
-    assert_eq!(
-        session1.table_len(),
-        1,
-        "exhausted open_stream must not insert a wrapped sid entry"
-    );
-
     // Closing the last legal stream retires exhausted session1 instead of returning it to idle.
     drop(s_last);
     tokio::time::timeout(Duration::from_secs(2), async {

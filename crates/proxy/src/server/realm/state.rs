@@ -6,6 +6,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
+use concord_config::listener::Hysteria2RealmServer;
 use futures_util::Stream;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -46,66 +47,43 @@ impl Drop for Session {
     }
 }
 
-/// A session is open exactly while it is in `realms`, keyed by realm name.
-#[derive(Default)]
-struct Inner {
-    realms: HashMap<String, Session>,
-    ip_counts: HashMap<String, usize>,
+/// A session is open exactly while it is in this table, keyed by realm name.
+type Realms = HashMap<String, Session>;
+
+fn session<'a>(
+    realms: &'a mut Realms,
+    realm_id: &str,
+    session_id: &str,
+) -> Option<&'a mut Session> {
+    realms
+        .get_mut(realm_id)
+        .filter(|sess| verify_slices_are_equal(session_id.as_bytes(), sess.id.as_bytes()).is_ok())
 }
 
-impl Inner {
-    fn session(&mut self, realm_id: &str, session_id: &str) -> Option<&mut Session> {
-        self.realms.get_mut(realm_id).filter(|sess| {
-            verify_slices_are_equal(session_id.as_bytes(), sess.id.as_bytes()).is_ok()
-        })
-    }
-
-    fn unexpired_session(
-        &mut self,
-        realm_id: &str,
-        session_id: &str,
-        now: Instant,
-    ) -> Result<&mut Session, RealmError> {
-        self.session(realm_id, session_id)
-            .filter(|sess| now <= sess.expires)
-            .ok_or(RealmError::InvalidSessionToken)
-    }
-
-    fn remove(&mut self, realm_id: &str) {
-        let Some(sess) = self.realms.remove(realm_id) else {
-            return;
-        };
-        if let Some(count) = self.ip_counts.get_mut(&sess.client_ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.ip_counts.remove(&sess.client_ip);
-            }
-        }
-    }
-}
-
-/// The configuration a [`RealmState`] is built from; a reload keeps the state only while
-/// this is unchanged.
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct RealmSettings {
-    pub(super) token: String,
-    pub(super) max_realms: usize,
-    pub(super) max_realms_per_ip: usize,
-    pub(super) trusted_proxy_header: String,
-    pub(super) realm_name_pattern: String,
+fn unexpired_session<'a>(
+    realms: &'a mut Realms,
+    realm_id: &str,
+    session_id: &str,
+    now: Instant,
+) -> Result<&'a mut Session, RealmError> {
+    session(realms, realm_id, session_id)
+        .filter(|sess| now <= sess.expires)
+        .ok_or(RealmError::InvalidSessionToken)
 }
 
 pub(super) struct RealmState {
-    inner: Mutex<Inner>,
-    pub(super) settings: RealmSettings,
+    realms: Mutex<Realms>,
+    /// The listener's configuration less its TLS; a reload keeps the state only while this
+    /// is unchanged.
+    pub(super) settings: Hysteria2RealmServer,
     pattern: Regex,
 }
 
 impl RealmState {
-    pub(super) fn new(settings: RealmSettings) -> Result<Self, regex::Error> {
+    pub(super) fn new(settings: Hysteria2RealmServer) -> Result<Self, regex::Error> {
         let pattern = Regex::new(&settings.realm_name_pattern)?;
         Ok(RealmState {
-            inner: Mutex::default(),
+            realms: Mutex::default(),
             settings,
             pattern,
         })
@@ -127,23 +105,22 @@ impl RealmState {
         client_ip: String,
         now: Instant,
     ) -> Result<String, RealmError> {
-        let mut inner = lock(&self.inner);
-        if inner.realms.contains_key(&realm_id) {
+        let mut realms = lock(&self.realms);
+        if realms.contains_key(&realm_id) {
             return Err(RealmError::RealmTaken);
         }
         let limit = self.settings.max_realms;
-        if limit > 0 && inner.realms.len() >= limit {
+        if limit > 0 && realms.len() >= limit {
             return Err(RealmError::RealmLimit);
         }
-        let ip_count = inner.ip_counts.get(&client_ip).copied().unwrap_or(0);
         let ip_limit = self.settings.max_realms_per_ip;
-        if ip_limit > 0 && ip_count >= ip_limit {
+        let of_ip = realms.values().filter(|sess| sess.client_ip == client_ip);
+        if ip_limit > 0 && of_ip.take(ip_limit).count() == ip_limit {
             return Err(RealmError::IpLimit);
         }
         let id = rand_token();
         let (events_tx, events_rx) = mpsc::channel(EVENTS_BUFFER);
-        *inner.ip_counts.entry(client_ip.clone()).or_insert(0) += 1;
-        inner.realms.insert(
+        realms.insert(
             realm_id,
             Session {
                 id: id.clone(),
@@ -165,9 +142,7 @@ impl RealmState {
         session_id: &str,
         now: Instant,
     ) -> Result<(), RealmError> {
-        lock(&self.inner)
-            .unexpired_session(realm_id, session_id, now)
-            .map(|_| ())
+        unexpired_session(&mut lock(&self.realms), realm_id, session_id, now).map(|_| ())
     }
 
     pub(super) fn deregister(
@@ -176,9 +151,9 @@ impl RealmState {
         session_id: &str,
         now: Instant,
     ) -> Result<(), RealmError> {
-        let mut inner = lock(&self.inner);
-        inner.unexpired_session(realm_id, session_id, now)?;
-        inner.remove(realm_id);
+        let mut realms = lock(&self.realms);
+        unexpired_session(&mut realms, realm_id, session_id, now)?;
+        realms.remove(realm_id);
         Ok(())
     }
 
@@ -191,10 +166,9 @@ impl RealmState {
         addresses: Option<Vec<String>>,
         now: Instant,
     ) -> Result<(), RealmError> {
-        let mut inner = lock(&self.inner);
-        let sess = inner
-            .session(realm_id, session_id)
-            .ok_or(RealmError::InvalidSessionToken)?;
+        let mut realms = lock(&self.realms);
+        let sess =
+            session(&mut realms, realm_id, session_id).ok_or(RealmError::InvalidSessionToken)?;
         sess.expires = now + SESSION_TTL;
         if let Some(addrs) = addresses {
             sess.addresses = addrs;
@@ -217,8 +191,8 @@ impl RealmState {
         now: Instant,
     ) -> Result<Subscription, RealmError> {
         let (rx, done) = {
-            let mut inner = lock(&self.inner);
-            let sess = inner.unexpired_session(realm_id, session_id, now)?;
+            let mut realms = lock(&self.realms);
+            let sess = unexpired_session(&mut realms, realm_id, session_id, now)?;
             let rx = sess.events_rx.take().unwrap_or_else(|| {
                 let (tx, rx) = mpsc::channel(EVENTS_BUFFER);
                 sess.events_tx = tx;
@@ -236,7 +210,7 @@ impl RealmState {
     }
 
     pub(super) fn start_connect(
-        self: &Arc<Self>,
+        &self,
         realm_id: &str,
         client_addresses: Vec<String>,
         nonce: &str,
@@ -252,13 +226,14 @@ impl RealmState {
             }),
         };
         let (tx, reply) = oneshot::channel();
-        let (session_id, addresses) = {
-            let mut inner = lock(&self.inner);
-            let sess = inner
-                .realms
+        let addresses = {
+            let mut realms = lock(&self.realms);
+            let sess = realms
                 .get_mut(realm_id)
                 .filter(|sess| now <= sess.expires)
                 .ok_or(RealmError::RealmNotFound)?;
+            // An attempt nobody awaits any more gives up its nonce and its place here.
+            sess.pending.retain(|_, tx| !tx.is_closed());
             if sess.pending.len() >= MAX_PENDING || sess.pending.contains_key(nonce) {
                 return Err(RealmError::RateLimited(
                     "too many in-flight connect attempts",
@@ -268,16 +243,9 @@ impl RealmState {
                 .try_send(punch)
                 .map_err(|_| RealmError::RateLimited("server event buffer full"))?;
             sess.pending.insert(nonce.to_owned(), tx);
-            (sess.id.clone(), sess.addresses.clone())
+            sess.addresses.clone()
         };
-        Ok(PendingConnect {
-            state: self.clone(),
-            realm_id: realm_id.to_owned(),
-            session_id,
-            nonce: nonce.to_owned(),
-            addresses,
-            reply,
-        })
+        Ok(PendingConnect { addresses, reply })
     }
 
     pub(super) fn deliver_pending(
@@ -287,30 +255,19 @@ impl RealmState {
         nonce: &str,
         addresses: Vec<String>,
     ) -> Result<(), RealmError> {
-        let mut inner = lock(&self.inner);
-        let tx = inner
-            .session(realm_id, session_id)
+        let mut realms = lock(&self.realms);
+        session(&mut realms, realm_id, session_id)
             .and_then(|sess| sess.pending.remove(nonce))
-            .ok_or(RealmError::AttemptNotFound)?;
-        let _ = tx.send(addresses);
-        Ok(())
+            .and_then(|tx| tx.send(addresses).ok())
+            .ok_or(RealmError::AttemptNotFound)
     }
 
     pub(super) fn reap_expired(&self, now: Instant) {
-        let mut inner = lock(&self.inner);
-        let expired: Vec<String> = inner
-            .realms
-            .iter()
-            .filter(|(_, sess)| now > sess.expires)
-            .map(|(realm_id, _)| realm_id.clone())
-            .collect();
-        for realm_id in expired {
-            inner.remove(&realm_id);
-        }
+        lock(&self.realms).retain(|_, sess| now <= sess.expires);
     }
 
     pub(super) fn close_all(&self) {
-        *lock(&self.inner) = Inner::default();
+        lock(&self.realms).clear();
     }
 }
 
@@ -344,9 +301,9 @@ impl Drop for Subscription {
         let Some(rx) = self.rx.take() else {
             return;
         };
-        let mut inner = lock(&self.state.inner);
+        let mut realms = lock(&self.state.realms);
         // The session owns the only sender, so replacement closes the old channel.
-        if let Some(sess) = inner.session(&self.realm_id, &self.session_id)
+        if let Some(sess) = session(&mut realms, &self.realm_id, &self.session_id)
             && !rx.is_closed()
         {
             sess.events_rx = Some(rx);
@@ -355,23 +312,11 @@ impl Drop for Subscription {
 }
 
 /// A connect attempt waiting for the realm's server to answer on `reply`, which fails if
-/// the session is removed first. Dropping it frees the nonce.
+/// the session is removed first.
 pub(super) struct PendingConnect {
-    state: Arc<RealmState>,
-    realm_id: String,
-    session_id: String,
-    nonce: String,
     /// The server addresses registered when the attempt started.
     pub(super) addresses: Vec<String>,
     pub(super) reply: oneshot::Receiver<Vec<String>>,
-}
-
-impl Drop for PendingConnect {
-    fn drop(&mut self) {
-        if let Some(sess) = lock(&self.state.inner).session(&self.realm_id, &self.session_id) {
-            sess.pending.remove(&self.nonce);
-        }
-    }
 }
 
 fn rand_token() -> String {

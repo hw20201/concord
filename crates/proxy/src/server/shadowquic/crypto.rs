@@ -31,19 +31,7 @@ const ALERT_INTERNAL_ERROR: u8 = 80;
 const IV_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const TP_ORIG_DCID: u64 = 0x00;
-const TP_INITIAL_MAX_DATA: u64 = 0x04;
-const TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL: u64 = 0x05;
-const TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE: u64 = 0x06;
-const TP_INITIAL_MAX_STREAM_DATA_UNI: u64 = 0x07;
-const TP_INITIAL_MAX_STREAMS_BIDI: u64 = 0x08;
-const TP_INITIAL_MAX_STREAMS_UNI: u64 = 0x09;
-const TP_ACTIVE_CID_LIMIT: u64 = 0x0e;
 const TP_INITIAL_SCID: u64 = 0x0f;
-const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
-/// `"quic-go1"` (8 B) + `sessionTicketRevision` varint (1 B) + `transportParameterMarshalingVersion` varint (1 B)
-/// (`jls-quic-go` `internal/handshake/session_ticket.go:12,41`, `internal/wire/transport_parameters.go:493`).
-const QUIC_TICKET_EXTRA_HEADER_LEN: usize = 10;
-
 /// Authenticated peer identity exposed via `quinn::Connection::handshake_data`.
 #[derive(Clone, Debug)]
 pub(super) struct JlsQuicHandshakeData {
@@ -153,14 +141,10 @@ impl ServerConfig for JlsQuicServerConfig {
             }
             _ => RouteState::Closed,
         };
-        let ticket_extra = quic_session_ticket_extra_len(&server_tp);
         Box::new(JlsQuicSession {
             version,
             initial: self.initial.clone(),
-            handshake: self
-                .jls
-                .start_handshake(server_tp)
-                .with_ticket_extra(ticket_extra),
+            handshake: self.jls.start_handshake(server_tp),
             fwd: self.fwd.clone(),
             route,
             peer_params: None,
@@ -228,7 +212,7 @@ impl JlsQuicSession {
 
     fn fail_rejected(&mut self, alert: u8, reason: &'static str) -> TransportError {
         if let Some(claim) = self.take_claim() {
-            self.fwd.permit_rejected_close(claim);
+            self.fwd.discard_claimed(claim);
         }
         crypto_error(alert, reason)
     }
@@ -575,52 +559,6 @@ fn extract_server_cids(mut tp: &[u8]) -> (Option<ConnectionId>, Option<[u8; LOCA
         tp = rest;
     }
     (orig_dcid, initial_scid)
-}
-
-/// Computes the byte length of `addSessionStateExtraPrefix(sessionTicket.Marshal())` matching
-/// `jls-quic-go` (`session_ticket.go:12-45`, `transport_parameters.go:492-519`).
-fn quic_session_ticket_extra_len(mut tp: &[u8]) -> usize {
-    let mut total = QUIC_TICKET_EXTRA_HEADER_LEN;
-    let mut seen_mandatory = 0usize;
-    while let Some(id) = read_quic_varint(&mut tp) {
-        let Some(len) = read_quic_varint(&mut tp).and_then(|v| usize::try_from(v).ok()) else {
-            break;
-        };
-        let Some((_val, rest)) = tp.split_at_checked(len) else {
-            break;
-        };
-        match id {
-            TP_INITIAL_MAX_DATA
-            | TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL
-            | TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE
-            | TP_INITIAL_MAX_STREAM_DATA_UNI
-            | TP_INITIAL_MAX_STREAMS_BIDI
-            | TP_INITIAL_MAX_STREAMS_UNI
-            | TP_ACTIVE_CID_LIMIT => {
-                total += quic_varint_len(id) + quic_varint_len(len as u64) + len;
-                seen_mandatory += 1;
-            }
-            TP_MAX_DATAGRAM_FRAME_SIZE => {
-                total += quic_varint_len(id) + quic_varint_len(len as u64) + len;
-            }
-            _ => {}
-        }
-        tp = rest;
-    }
-    // Any of the 7 mandatory ticket params omitted at default adds 3 bytes (id + len=1 + val=0).
-    total + 7usize.saturating_sub(seen_mandatory) * 3
-}
-
-fn quic_varint_len(v: u64) -> usize {
-    if v < (1 << 6) {
-        1
-    } else if v < (1 << 14) {
-        2
-    } else if v < (1 << 30) {
-        4
-    } else {
-        8
-    }
 }
 
 fn read_quic_varint(buf: &mut &[u8]) -> Option<u64> {

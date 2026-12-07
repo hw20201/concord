@@ -602,6 +602,11 @@ impl Endpoint {
             });
         }
 
+        // Concord: decryption shortens the payload, so measure the datagram first (RFC 9000 §8.1).
+        let datagram_len = incoming.packet.header_data.len()
+            + incoming.packet.payload.len()
+            + incoming.rest.as_ref().map_or(0, |x| x.len());
+
         if incoming
             .crypto
             .packet
@@ -668,7 +673,7 @@ impl Endpoint {
 
         match conn.handle_first_packet(
             incoming.received_at,
-            incoming.addresses.remote,
+            datagram_len,
             incoming.ecn,
             packet_number,
             incoming.packet,

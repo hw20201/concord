@@ -141,24 +141,32 @@ impl Cond {
         }
     }
 
-    pub fn rule_sets<'a>(&'a self, out: &mut Vec<&'a str>) {
+    /// Calls `visit` on this condition and then on everything nested in it, in source order.
+    pub fn walk<'a>(&'a self, visit: &mut impl FnMut(&'a Cond)) {
+        visit(self);
         match self {
-            Cond::RuleSet(name) => out.push(name),
-            Cond::And(items) | Cond::Or(items) => items.iter().for_each(|c| c.rule_sets(out)),
-            Cond::Not(inner) | Cond::SubRule(inner) => inner.rule_sets(out),
-            Cond::Flagged { cond, .. } => cond.rule_sets(out),
+            Cond::And(items) | Cond::Or(items) => items.iter().for_each(|c| c.walk(visit)),
+            Cond::Not(inner) | Cond::SubRule(inner) | Cond::Flagged { cond: inner, .. } => {
+                inner.walk(visit);
+            }
             _ => {}
         }
     }
 
+    pub fn rule_sets<'a>(&'a self, out: &mut Vec<&'a str>) {
+        self.walk(&mut |cond| {
+            if let Cond::RuleSet(name) = cond {
+                out.push(name);
+            }
+        });
+    }
+
     pub fn scripts<'a>(&'a self, out: &mut Vec<&'a str>) {
-        match self {
-            Cond::Script { name, .. } => out.push(name),
-            Cond::And(items) | Cond::Or(items) => items.iter().for_each(|c| c.scripts(out)),
-            Cond::Not(inner) | Cond::SubRule(inner) => inner.scripts(out),
-            Cond::Flagged { cond, .. } => cond.scripts(out),
-            _ => {}
-        }
+        self.walk(&mut |cond| {
+            if let Cond::Script { name, .. } = cond {
+                out.push(name);
+            }
+        });
     }
 
     pub fn validate_nesting(&self) -> Result<()> {
@@ -201,7 +209,7 @@ impl fmt::Display for RuleDef {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleLines {
     text: String,
-    ends: Vec<u32>,
+    ends: Vec<usize>,
 }
 
 impl RuleLines {
@@ -214,7 +222,7 @@ impl RuleLines {
 
     pub fn push(&mut self, line: &str) {
         self.text.push_str(line);
-        self.ends.push(self.text.len() as u32);
+        self.ends.push(self.text.len());
     }
 
     pub fn len(&self) -> usize {
@@ -226,9 +234,9 @@ impl RuleLines {
     }
 
     pub fn get(&self, index: usize) -> Option<&str> {
-        let end = *self.ends.get(index)? as usize;
+        let end = *self.ends.get(index)?;
         let start = match index.checked_sub(1) {
-            Some(before) => *self.ends.get(before)? as usize,
+            Some(before) => *self.ends.get(before)?,
             None => 0,
         };
         self.text.get(start..end)
@@ -350,22 +358,6 @@ fn split_quoted(line: &str) -> Option<(String, Vec<&str>)> {
     Some((payload, items))
 }
 
-/// A classical rule-set entry of a type whose payload may be quoted, with `target` after its
-/// payload.
-pub fn with_quoted_target(entry: &str, target: &str) -> Option<String> {
-    let kind = entry.split(',').next()?.trim_matches(' ').to_uppercase();
-    if !QUOTED_PAYLOAD.contains(&kind.as_str()) {
-        return None;
-    }
-    let (payload, params) = split_quoted(entry)?;
-    let mut line = format!("{kind},\"{payload}\",{target}");
-    for param in params {
-        line.push(',');
-        line.push_str(param);
-    }
-    Some(line)
-}
-
 fn split_rule(line: &str, need_target: bool) -> Parts {
     let items: Vec<&str> = line.split(',').map(|part| part.trim_matches(' ')).collect();
     let kind = items.first().copied().unwrap_or_default().to_uppercase();
@@ -412,6 +404,27 @@ pub fn parse_rule(line: &str) -> Result<RuleDef> {
     if parts.target.is_empty() {
         return Err(ConfigError::new("format invalid"));
     }
+    rule_of(parts, line)
+}
+
+/// A classical rule-set entry, which carries no target and cannot be a rule that
+/// needs one or reaches outside the set.
+pub fn parse_entry(entry: &str) -> Result<RuleDef> {
+    let mut parts = split_rule(entry, false);
+    if matches!(
+        parts.kind.as_str(),
+        "MATCH" | "RULE-SET" | "SUB-RULE" | "SCRIPT"
+    ) {
+        return Err(ConfigError::new(format!(
+            "unsupported rule type on classical rule-set: {}",
+            parts.kind
+        )));
+    }
+    parts.target = "DIRECT".to_string();
+    rule_of(parts, entry)
+}
+
+fn rule_of(parts: Parts, line: &str) -> Result<RuleDef> {
     let cond = build_cond(&parts, MAX_RULE_NESTING)?;
     let (src, no_resolve) = match parts.kind.as_str() {
         "MATCH" => (false, false),
@@ -767,10 +780,11 @@ mod tests {
         );
         assert!(parse_rule("URL-REGEX,^a(b,DIRECT").is_err());
         assert_eq!(
-            with_quoted_target(r#"URL-REGEX,"a,b",extended-matching"#, "DIRECT").as_deref(),
-            Some(r#"URL-REGEX,"a,b",DIRECT,extended-matching"#)
+            parse_entry(r#"URL-REGEX,"a,b",extended-matching"#)
+                .unwrap()
+                .cond,
+            Cond::UrlRegex("a,b".into())
         );
-        assert_eq!(with_quoted_target("DOMAIN,a.com", "DIRECT"), None);
     }
 
     #[test]
@@ -983,11 +997,21 @@ mod tests {
     }
 
     #[test]
+    fn line_ends_span_any_text_length() {
+        let lines = RuleLines::default();
+        let _: &Vec<usize> = &lines.ends;
+    }
+
+    #[test]
     fn rule_set_names_are_collected_from_nested_logic() {
         let rule = ok("AND,((RULE-SET,a),(NOT,((RULE-SET,b)))),DIRECT");
         let mut names = Vec::new();
         rule.cond.rule_sets(&mut names);
         assert_eq!(names, ["a", "b"]);
+        let flagged = ok("OR,((RULE-SET,c,no-resolve),(RULE-SET,d)),DIRECT");
+        let mut names = Vec::new();
+        flagged.cond.rule_sets(&mut names);
+        assert_eq!(names, ["c", "d"]);
     }
 
     #[test]

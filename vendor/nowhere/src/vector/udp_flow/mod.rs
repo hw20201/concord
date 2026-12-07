@@ -9,24 +9,22 @@ mod io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
 use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::BudgetedDatagram;
-use crate::protocol::{FlowKind, Target};
+use crate::protocol::FlowRequest;
 use crate::transport::{QuicConnection, Stats, UdpRoute};
 
 use self::framing::UotReadState;
 use super::PortalClient;
 use super::flow::{BoxReader, BoxWriter, FlowGuard, OpenFlowError, TcpTunnelGuard};
 
-// Concord: public so Concord's proxy crate can hold received UDP packets.
+// Concord: public handles expose the embedding client surface.
 pub use self::io::ReceivedUdpPacket;
 
-// Concord: public so Concord's proxy crate can hold an open UDP tunnel and its halves.
 pub struct UdpTunnel {
     sender: UdpTunnelSender,
     receiver: UdpTunnelReceiver,
@@ -161,34 +159,20 @@ impl UdpTunnel {
         }
     }
 
-    // Concord: public so Concord's proxy crate can activate a tunnel's QUIC route.
     pub fn activate(&self) {
         if let Some(route) = &self._route {
             route.activate();
         }
     }
 
-    // Concord: public so Concord's proxy crate can watch a tunnel's shutdown.
     pub fn cancellation(&self) -> CancellationToken {
         self.cancel.clone()
     }
 
-    // Concord: public so Concord's proxy crate can send over a UDP tunnel.
-    pub async fn send(&mut self, payload: &[u8]) -> Result<bool> {
-        self.sender.send(payload).await
-    }
-
-    // Concord: public so Concord's proxy crate can receive over a UDP tunnel.
-    pub async fn recv_into(&mut self, payload: &mut Vec<u8>) -> Result<Option<ReceivedUdpPacket>> {
-        self.receiver.recv_into(payload).await
-    }
-
-    // Concord: public so Concord's proxy crate can split a tunnel into its halves.
     pub fn split_mut(&mut self) -> (&mut UdpTunnelSender, &mut UdpTunnelReceiver) {
         (&mut self.sender, &mut self.receiver)
     }
 
-    // Concord: public so Concord's proxy crate can shut a UDP tunnel down.
     pub async fn close(&mut self) {
         self.cancel.cancel();
         match &mut self.sender.transport {
@@ -216,14 +200,9 @@ impl Drop for UdpTunnel {
     }
 }
 
-// Concord: public so Concord's proxy crate can open UDP tunnels; see also
-// `PortalClient::open_udp`, which is the method form of this function.
-pub async fn open_udp(
-    client: Arc<PortalClient>,
-    target: &Target,
-) -> std::result::Result<UdpTunnel, OpenFlowError> {
+pub async fn open_udp(client: Arc<PortalClient>) -> std::result::Result<UdpTunnel, OpenFlowError> {
     if client.config.net == super::config::CarrierMode::Tcp {
-        let (reader, writer, guard) = client.open_tls_flow(FlowKind::Udp, target).await?;
+        let (reader, writer, guard) = client.open_tls_flow(FlowRequest::Udp).await?;
         Ok(UdpTunnel::stream(
             reader,
             writer,
@@ -233,7 +212,7 @@ pub async fn open_udp(
             client.config.handshake_timeout,
         ))
     } else {
-        let flow = client.open_quic_flow(FlowKind::Udp, target).await?;
+        let flow = client.open_quic_flow(FlowRequest::Udp).await?;
         let (route, datagrams) = flow.udp.expect("UDP Flow route");
         let tunnel = UdpTunnel::quic(
             route,

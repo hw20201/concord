@@ -285,11 +285,15 @@ pub fn escape(text: &str, mode: EscapeMode) -> String {
     out
 }
 
-pub fn encode_query(pairs: &std::collections::BTreeMap<String, String>) -> String {
-    write_pairs(pairs)
+pub(super) fn bracketed(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
 }
 
-fn write_pairs<'p>(pairs: impl IntoIterator<Item = (&'p String, &'p String)>) -> String {
+pub(super) fn write_pairs<'p>(pairs: impl IntoIterator<Item = (&'p String, &'p String)>) -> String {
     pairs
         .into_iter()
         .map(|(k, v)| {

@@ -36,6 +36,10 @@ async fn drain(body: Body) -> Vec<u8> {
     body.collect().await.unwrap().to_bytes().to_vec()
 }
 
+fn replay(data: Bytes, trailers: Option<HeaderMap>) -> Body {
+    ResumedBody::from_buffered(data, test_lease(1024), trailers, None).boxed_unsync()
+}
+
 fn test_lease(cap: usize) -> BodyLease {
     BodyLease::empty(BodyPool::new(cap.max(1)))
 }
@@ -67,7 +71,7 @@ async fn read_whole(
             length: rest.length,
             body: rest.into_body(),
         },
-        BodyState::Sealed { .. } => panic!("reading seals nothing"),
+        BodyState::Sealed(_) => panic!("reading seals nothing"),
     })
 }
 
@@ -138,7 +142,7 @@ async fn the_trailers_after_a_body_read_whole_are_kept_and_sent_on() {
     let got = read_whole(
         &mut map,
         ResumedBody::stream(
-            raw_frames(Bytes::from_static(b"hello"), Some(trailers.clone()), None),
+            replay(Bytes::from_static(b"hello"), Some(trailers.clone())),
             None,
             test_lease(1024),
         ),
@@ -150,7 +154,7 @@ async fn the_trailers_after_a_body_read_whole_are_kept_and_sent_on() {
         panic!("no trailers");
     };
     assert_eq!((data.as_ref(), &kept), (&b"hello"[..], &trailers));
-    let sent = raw_frames(data, Some(kept), None).collect().await.unwrap();
+    let sent = replay(data, Some(kept)).collect().await.unwrap();
     assert_eq!(sent.trailers(), Some(&trailers));
     assert_eq!(sent.to_bytes(), "hello");
 }
@@ -255,25 +259,16 @@ async fn a_corrupt_gzip_body_is_an_error() {
     );
 }
 
-/// Buffers a deflate body that ends in trailers past `cap`; returns whether the
-/// trailers were read before `collect_body` returned, the raw wire bytes it then yields,
-/// its headers, and its trailers, which must come last.
-async fn fallback_with_trailers(text: &[u8], cap: i64) -> (bool, Vec<u8>, HeaderMap, HeaderMap) {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
+/// Buffers a deflate body that ends in trailers and decodes past `cap`; returns the raw wire
+/// bytes it then yields, its headers, and its trailers, which must come last.
+async fn fallback_with_trailers(text: &[u8], cap: i64) -> (Vec<u8>, HeaderMap, HeaderMap) {
     let mut trailers = HeaderMap::new();
     trailers.insert("x-trailer", http::HeaderValue::from_static("kept"));
     let frames = [
         Frame::data(Bytes::from(deflate(text))),
         Frame::trailers(trailers),
     ];
-    let read = Arc::new(AtomicBool::new(false));
-    let flag = read.clone();
-    let stream = futures_util::stream::iter(frames).map(move |frame| {
-        flag.fetch_or(frame.is_trailers(), Ordering::SeqCst);
-        Ok::<_, io::Error>(frame)
-    });
+    let stream = futures_util::stream::iter(frames).map(Ok::<_, io::Error>);
     let body = http_body_util::StreamBody::new(stream).boxed_unsync();
     let mut headers = header("deflate");
     let Buffered::Rest { mut body, .. } = read_whole(
@@ -285,7 +280,6 @@ async fn fallback_with_trailers(text: &[u8], cap: i64) -> (bool, Vec<u8>, Header
     .unwrap() else {
         panic!("expected a fallback");
     };
-    let read_early = read.load(Ordering::SeqCst);
     let mut raw = Vec::new();
     let mut trailers = None;
     while let Some(frame) = body.frame().await {
@@ -297,24 +291,13 @@ async fn fallback_with_trailers(text: &[u8], cap: i64) -> (bool, Vec<u8>, Header
             Err(frame) => trailers = frame.into_trailers().ok(),
         }
     }
-    (read_early, raw, headers, trailers.expect("no trailers"))
+    (raw, headers, trailers.expect("no trailers"))
 }
 
 #[tokio::test]
-async fn streaming_fallback_sends_trailers_after_the_raw_data() {
+async fn a_decode_overflow_sends_trailers_after_the_raw_data() {
     let text = b"0123456789".repeat(6000);
-    let (read_early, raw, headers, trailers) = fallback_with_trailers(&text, 100).await;
-    assert!(!read_early);
-    assert_eq!(headers[http::header::CONTENT_ENCODING], "deflate");
-    assert_eq!(raw, deflate(&text));
-    assert_eq!(trailers["x-trailer"], "kept");
-}
-
-#[tokio::test]
-async fn eof_fallback_keeps_the_collected_trailers() {
-    let text = b"abcdefghij".repeat(2000);
-    let (read_early, raw, headers, trailers) = fallback_with_trailers(&text, 8192).await;
-    assert!(read_early);
+    let (raw, headers, trailers) = fallback_with_trailers(&text, 100).await;
     assert_eq!(headers[http::header::CONTENT_ENCODING], "deflate");
     assert_eq!(raw, deflate(&text));
     assert_eq!(trailers["x-trailer"], "kept");
@@ -439,10 +422,9 @@ async fn elevated_file_body_refuses_post_compile_symlink_parent_swap_and_hard_li
         tokio_util::sync::CancellationToken::new(),
     );
 
-    let (body, len) = file_body(home.clone(), file_path.clone(), &tasks)
+    let body = file_body(home.clone(), file_path.clone(), &tasks)
         .await
         .unwrap();
-    assert_eq!(len as usize, payload.len());
     assert_eq!(drain(body).await, payload);
 
     // Replace target with a hard link after compile.
@@ -555,27 +537,6 @@ fn stream_chunks(chunks: Vec<Bytes>) -> Body {
     http_body_util::StreamBody::new(stream::iter(frames)).boxed_unsync()
 }
 
-#[test]
-fn the_wire_buffer_borrows_a_lone_frame_and_charges_what_growth_holds() {
-    let pool = BodyPool::new(64);
-    let mut lease = BodyLease::empty(pool.clone());
-    let first = Bytes::from(vec![1u8; 8]);
-    let mut wire = Wire::Lone(Bytes::new());
-    assert!(wire.push(first.clone(), 0, 1024, &mut lease).is_ok());
-    assert!(matches!(&wire, Wire::Lone(kept) if kept.as_ptr() == first.as_ptr()));
-    assert_eq!(pool.used(), 8);
-    // The frame kept so far lives until it has been copied.
-    assert!(wire.push(first.clone(), 0, 1024, &mut lease).is_ok());
-    assert_eq!((wire.held(), pool.used()), (16, 24));
-    assert!(wire.push(first.clone(), 0, 1024, &mut lease).is_ok());
-    assert_eq!(wire.held(), 32);
-    assert!(
-        wire.push(vec![2u8; 48].into(), 0, 1024, &mut lease)
-            .is_err()
-    );
-    assert_eq!(wire.finish().len(), 24);
-}
-
 #[tokio::test]
 async fn a_prefix_handed_out_leaves_nothing_charged_while_the_tail_is_slow() {
     let pool = BodyPool::new(64);
@@ -601,51 +562,6 @@ async fn a_first_frame_past_the_limit_leaves_nothing_charged() {
     assert_eq!(pool.used(), 0);
 }
 
-#[tokio::test]
-async fn a_decoder_holds_no_frame_while_the_next_one_is_awaited() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    struct Watched(Vec<u8>, Arc<AtomicBool>);
-    impl AsRef<[u8]> for Watched {
-        fn as_ref(&self) -> &[u8] {
-            &self.0
-        }
-    }
-    impl Drop for Watched {
-        fn drop(&mut self) {
-            self.1.store(true, Ordering::SeqCst);
-        }
-    }
-    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    zlib.write_all(b"member").unwrap();
-    let ended = zlib.finish().unwrap();
-    let gz = gzip(b"member");
-    // A stream still open, and input after a zlib member that has ended.
-    for (coding, first, second) in [
-        ("gzip", gz[..12].to_vec(), gz[12..16].to_vec()),
-        ("deflate", ended, b"after".to_vec()),
-    ] {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let frames = [
-            Bytes::from(first),
-            Bytes::from_owner(Watched(second, dropped.clone())),
-        ];
-        let tail = futures_util::StreamExt::chain(
-            futures_util::stream::iter(frames.map(|data| Ok::<_, io::Error>(Frame::data(data)))),
-            futures_util::stream::pending(),
-        );
-        let body = http_body_util::StreamBody::new(tail).boxed_unsync();
-        let lease = BodyLease::empty(BodyPool::new(1 << 16));
-        let mut headers = header(coding);
-        let mut collecting = std::pin::pin!(read_whole(
-            &mut headers,
-            ResumedBody::stream(body, None, lease),
-            1024
-        ));
-        assert!(futures_util::FutureExt::now_or_never(&mut collecting).is_none());
-        assert!(dropped.load(Ordering::SeqCst), "{coding}");
-    }
-}
-
 #[test]
 fn an_append_past_the_cap_changes_nothing() {
     let pool = BodyPool::new(64);
@@ -656,37 +572,7 @@ fn an_append_past_the_cap_changes_nothing() {
 }
 
 #[tokio::test]
-async fn the_copy_lent_to_a_decoder_is_charged_beside_the_wire_and_the_output() {
-    let wire = gzip(&[b'A'; 400]);
-    // The wire and the output alone, then one byte short of the lent copy beside them.
-    for (limit, whole) in [
-        (wire.len() + 400, false),
-        (2 * wire.len() + 399, false),
-        (2 * wire.len() + 400, true),
-    ] {
-        let lease = BodyLease::empty(BodyPool::new(limit));
-        let source = ResumedBody::stream(stream_chunks(vec![wire.clone().into()]), None, lease);
-        let read = read_whole(&mut header("gzip"), source, 1024).await.unwrap();
-        assert_eq!(matches!(read, Buffered::Whole(..)), whole, "{limit}");
-        if let Buffered::Rest { body, .. } = read {
-            assert_eq!(body.collect().await.unwrap().to_bytes(), wire, "{limit}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn the_copy_lent_to_a_decoder_is_charged_beside_a_prefix_already_read() {
-    let wire = gzip(&[b'A'; 400]);
-    for (limit, whole) in [(2 * wire.len() + 399, false), (2 * wire.len() + 400, true)] {
-        let lease = BodyLease::empty(BodyPool::new(limit));
-        let source = ResumedBody::from_buffered(wire.clone().into(), lease, None, None);
-        let read = collect_body(source, 1024, Coding::Gzip).await.unwrap();
-        assert_eq!(matches!(read, BodyState::Whole { .. }), whole, "{limit}");
-    }
-}
-
-#[tokio::test]
-async fn output_a_decoder_holds_back_to_the_end_is_charged_beside_the_wire() {
+async fn decoded_output_is_charged_beside_the_wire() {
     const LIMIT: usize = 16 * 1024;
     let wire = deflate(&[b'A'; LIMIT]);
     for (pooled, whole) in [(LIMIT, false), (LIMIT + wire.len(), true)] {
@@ -701,79 +587,9 @@ async fn output_a_decoder_holds_back_to_the_end_is_charged_beside_the_wire() {
                 assert!(!whole, "{pooled}");
                 assert_eq!(drain(rest.into_body()).await, wire);
             }
-            BodyState::Sealed { .. } => panic!("reading seals nothing"),
+            BodyState::Sealed(_) => panic!("reading seals nothing"),
         }
     }
-}
-
-#[test]
-fn a_copy_that_decodes_to_nothing_yet_is_charged_before_it_is_made() {
-    let header_only = &gzip(b"text")[..5];
-    let mut decoder = Coding::Gzip.decoder().unwrap();
-    let mut lease = test_lease(header_only.len());
-    assert!(lease.ensure(header_only.len()));
-    let overflowed = decoder.decode(header_only, &mut Vec::new(), 1024, 5, &mut lease);
-    assert!(overflowed.unwrap(), "no room for the wire and its copy");
-}
-
-#[test]
-fn a_decoder_keeps_no_copy_once_its_call_returns() {
-    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
-    zlib.write_all(b"member").unwrap();
-    let mut input = zlib.finish().unwrap();
-    input.extend_from_slice(b"after");
-    let mut decoder = Coding::Deflate.decoder().unwrap();
-    let mut out = Vec::new();
-    decoder
-        .decode(&input, &mut out, 1024, 0, &mut test_lease(1024))
-        .unwrap();
-    let Decoder::Zlib(inner) = &decoder else {
-        panic!("expected zlib");
-    };
-    assert!(inner.get_ref().chunk.is_empty());
-}
-
-#[test]
-fn a_joined_frame_is_released_by_the_push_that_copies_it() {
-    struct Watched {
-        _alive: std::sync::Arc<()>,
-    }
-    impl AsRef<[u8]> for Watched {
-        fn as_ref(&self) -> &[u8] {
-            b"cd"
-        }
-    }
-    let alive = std::sync::Arc::new(());
-    let mut lease = test_lease(64);
-    let mut wire = Wire::Lone(Bytes::from_static(b"ab"));
-    let frame = Bytes::from_owner(Watched {
-        _alive: alive.clone(),
-    });
-    assert!(wire.push(frame, 0, 64, &mut lease).is_ok());
-    assert_eq!(std::sync::Arc::strong_count(&alive), 1);
-    assert_eq!(wire.bytes(), b"abcd");
-}
-
-#[tokio::test]
-async fn a_later_frame_is_charged_beside_what_the_earlier_ones_decoded_to() {
-    let wire = gzip(&[b'A'; 400]);
-    let (first, last) = wire.split_at(wire.len() - 8);
-    // Room for both frames, and for the first beside what it decodes to, not for all.
-    let pool = BodyPool::new(first.len() + wire.len() + 399);
-    let chunks = vec![Bytes::copy_from_slice(first), Bytes::copy_from_slice(last)];
-    let lease = BodyLease::empty(pool.clone());
-    let source = ResumedBody::stream(stream_chunks(chunks), None, lease);
-    let Buffered::Rest { mut body, .. } =
-        read_whole(&mut header("gzip"), source, 1024).await.unwrap()
-    else {
-        panic!("expected Rest");
-    };
-    let prefix = body.frame().await.unwrap().unwrap().into_data().unwrap();
-    assert_eq!(
-        prefix, first,
-        "the later frame found no room beside the output"
-    );
-    assert_eq!(drain(body).await, last);
 }
 
 #[tokio::test]
@@ -871,12 +687,12 @@ async fn rest_fallback_retains_prefix_permit_until_drained_or_cancelled() {
     let mut body = resumed.into_body();
     assert_eq!(
         pool.used(),
-        85,
+        60,
         "a fallback must keep the buffered prefix's permit"
     );
     let got1 = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(got1, [&f1[..], &f2[..]].concat());
-    assert_eq!(pool.used(), 85, "permit stays held while prefix remains");
+    assert_eq!(pool.used(), 60, "permit stays held while prefix remains");
     let got3 = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(got3, f3);
     assert_eq!(
@@ -903,9 +719,9 @@ async fn rest_fallback_retains_prefix_permit_until_drained_or_cancelled() {
         panic!("expected Rest");
     };
     let mut body = resumed.into_body();
-    assert_eq!(pool.used(), 85);
+    assert_eq!(pool.used(), 60);
     let _ = body.frame().await.unwrap().unwrap();
-    assert_eq!(pool.used(), 85);
+    assert_eq!(pool.used(), 60);
     drop(body);
     assert_eq!(pool.used(), 0);
 
@@ -990,8 +806,7 @@ fn file_body_tracks_blocking_open_in_tasks_tracker() {
 
         drop(release_tx);
         blocker.await.unwrap();
-        let (body, len) = fut.await.unwrap().unwrap();
-        assert_eq!(len, 15);
+        let body = fut.await.unwrap().unwrap();
         assert_eq!(drain(body).await, b"hello-file-body");
         tracker.close();
         tracker.wait().await;
@@ -1000,10 +815,9 @@ fn file_body_tracks_blocking_open_in_tasks_tracker() {
 }
 
 #[tokio::test]
-async fn gzip_second_pass_decode_overflow_releases_the_prefix_before_the_overflow_frame() {
-    // The cached prefix alone decodes past the 128 B cap; the gzip trailer is still to come.
+async fn a_second_read_replays_the_prefix_then_the_frame_it_has_no_room_for() {
+    // The cached prefix fits the cap, the frame held after it does not.
     let encoded = gzip(&b"A".repeat(400));
-    assert!(encoded.len() < 128, "raw gzip must fit under script cap");
     let split = encoded.len() - 8;
     let f1 = Bytes::copy_from_slice(&encoded[..split]);
     let f2 = Bytes::copy_from_slice(&encoded[split..]);
@@ -1012,13 +826,13 @@ async fn gzip_second_pass_decode_overflow_releases_the_prefix_before_the_overflo
     let mut lease = BodyLease::empty(pool.clone());
     assert!(lease.ensure(256));
     let mut resumed = ResumedBody::from_buffered(f1.clone(), lease, None, None);
-    resumed.length = Some(encoded.len() as u64);
     resumed.overflow = Some(f2.clone());
 
     let mut headers = header("gzip");
-    let Buffered::Rest { mut body, .. } = read_whole(&mut headers, resumed, 128).await.unwrap()
+    let cap = encoded.len() as i64 - 1;
+    let Buffered::Rest { mut body, .. } = read_whole(&mut headers, resumed, cap).await.unwrap()
     else {
-        panic!("second-pass gzip decode exceeding 128 B cap must fall back to Rest");
+        panic!("a second read past the cap must fall back to Rest");
     };
     assert_eq!(headers[http::header::CONTENT_ENCODING], "gzip");
 

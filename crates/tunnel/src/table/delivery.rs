@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
-use std::thread::ThreadId;
+use std::sync::Mutex;
 
 use concord_common::sync::lock;
 
@@ -12,56 +11,34 @@ use super::Note;
 #[derive(Default)]
 pub(super) struct Delivery {
     pub(super) queue: Mutex<Queue>,
-    progress: Condvar,
 }
 
 #[derive(Default)]
 pub(super) struct Queue {
     pub(super) notes: VecDeque<Note>,
-    pub(super) enqueued: u64,
-    handled: u64,
-    pub(super) drainer: Option<ThreadId>,
+    pub(super) draining: bool,
 }
 
 impl Delivery {
-    pub(super) fn push(&self, note: Note) -> u64 {
-        let mut queue = lock(&self.queue);
-        queue.enqueued += 1;
-        if let Note::Request(_, Some(owner)) | Note::Failed(_, Some(owner)) = &note {
-            owner.queued(queue.enqueued);
-        }
-        queue.notes.push_back(note);
-        queue.enqueued
+    pub(super) fn push(&self, note: Note) {
+        lock(&self.queue).notes.push_back(note);
     }
 
-    /// Returns once everything queued up to `seq` was handled, or at once on the thread handing
-    /// it over, which handles the rest after its current call returns. A call that unwinds counts
-    /// as handled and releases the queue for another drainer.
-    pub(super) fn flush_to(&self, seq: u64, mut dispatch: impl FnMut(Note)) {
-        let me = std::thread::current().id();
+    /// Hands over everything queued, or returns at once when a thread already is: it takes
+    /// what was queued here too. A call that unwinds releases the queue for another drainer.
+    pub(super) fn drain(&self, mut dispatch: impl FnMut(Note)) {
         let mut queue = lock(&self.queue);
-        loop {
-            if queue.handled >= seq || queue.drainer == Some(me) {
-                return;
-            }
-            if queue.drainer.is_none() {
-                break;
-            }
-            queue = self.progress.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut queue.draining, true) {
+            return;
         }
-        queue.drainer = Some(me);
         while let Some(note) = queue.notes.pop_front() {
             drop(queue);
             let dispatching = Dispatching(self);
             dispatch(note);
-            // On success the existing queue lock acquisition accounts for this note.
             std::mem::forget(dispatching);
             queue = lock(&self.queue);
-            queue.handled += 1;
-            self.progress.notify_all();
         }
-        queue.drainer = None;
-        self.progress.notify_all();
+        queue.draining = false;
     }
 }
 
@@ -69,9 +46,6 @@ struct Dispatching<'a>(&'a Delivery);
 
 impl Drop for Dispatching<'_> {
     fn drop(&mut self) {
-        let mut queue = lock(&self.0.queue);
-        queue.handled += 1;
-        queue.drainer = None;
-        self.0.progress.notify_all();
+        lock(&self.0.queue).draining = false;
     }
 }

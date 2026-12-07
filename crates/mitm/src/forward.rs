@@ -2,11 +2,10 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-#[cfg(test)]
 use bytes::Bytes;
-
 use http::header::{
-    ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE,
+    ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HOST, TRAILER,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 use hyper::body::Incoming;
@@ -15,14 +14,16 @@ use hyper::upgrade::OnUpgrade;
 use crate::body::{Body, Coding, ExchangeBody, Tap, failing, file_body, full};
 use crate::body_pool::BodyLease;
 use crate::capture::{Cap, PHASE_REQUEST, PHASE_RESPONSE};
-use crate::exchange::{OutRequest, ReplyError, Sent, Target, Unsent, has_response_body};
+use crate::exchange::{
+    OutRequest, ReplyError, Sent, Target, Unsent, has_response_body, set_length,
+};
 use crate::headers::{
     head_text, is_grpc, parse_head, remove_hop_by_hop, response_head, text, version_text, with_host,
 };
 use crate::heads::Heads;
 use crate::limits::{BODY_WAIT, PRESSURE_NO_BODIES, REQUEST_REWRITE_LIMIT};
 use crate::pattern::Pattern;
-use crate::rewrite::{RewriteInput, rewrite_body};
+use crate::rewrite::{RewriteInput, finalize_outbound_headers, rewrite_body};
 #[cfg(test)]
 use crate::rewrite::{RewriteOutcome, apply_rules, run_work_off_runtime};
 use crate::rules::{BodyRewrite, HeaderRewrite, LocalBody, RequestScan, ResponsePlan};
@@ -42,27 +43,15 @@ impl Session {
     ) -> ResponsePlan {
         let plan = self.apply_request_rules(out, target, scan).await;
         let cap = &target.cap;
-        if !cap.is_some() {
-            return plan;
+        if cap.is_some() {
+            cap.set_request_length(
+                out.body
+                    .length()
+                    .and_then(|length| i64::try_from(length).ok())
+                    .unwrap_or(-1),
+            );
+            cap.retargeted(&out.url.raw);
         }
-        cap.set_request_length(
-            out.body
-                .length()
-                .and_then(|length| i64::try_from(length).ok())
-                .unwrap_or(-1),
-        );
-        if out.has_body {
-            let kept = cap.clone();
-            out.body.wrap(|body| {
-                Tap::new(
-                    body,
-                    Some(Box::new(move |data| kept.keep_request(data))),
-                    None,
-                )
-                .boxed_unsync()
-            });
-        }
-        cap.sent(&out.url.raw, || with_host(&out.headers, &out.host_header()));
         plan
     }
 
@@ -101,7 +90,7 @@ impl Session {
                 None => rule.apply(&mut out.headers),
             });
         if rewritten {
-            tracing::info!("[MITM] rewrite request headers of {}", out.url.raw);
+            tracing::info!("[MITM] rewrite request headers to {}", out.url.host);
         }
         url_changed
     }
@@ -135,13 +124,16 @@ impl Session {
                 "",
                 mock.module.as_deref(),
             );
-            tracing::info!("[MITM] mock the request body of {address}");
+            tracing::info!("[MITM] mock a request body to {}", out.url.host);
         }
         let grpc = is_grpc(&out.headers);
         let streamed = out.streamed;
         let rewrites = !body_rules.is_empty() && !grpc && !streamed;
         if !body_rules.is_empty() && streamed {
-            tracing::warn!("[MITM] the request body of {address} is streamed and not rewritten");
+            tracing::warn!(
+                "[MITM] a request body to {} is streamed and not rewritten",
+                out.url.host
+            );
         }
         if rewrites {
             if out
@@ -149,7 +141,10 @@ impl Session {
                 .length()
                 .is_some_and(|length| length > REQUEST_REWRITE_LIMIT as u64)
             {
-                tracing::warn!("[MITM] the request body of {address} is past the rewrite limit");
+                tracing::warn!(
+                    "[MITM] a request body to {} is past the rewrite limit",
+                    out.url.host
+                );
                 target.abort = true;
                 return rules.prepare_response(&out.url.raw);
             }
@@ -169,7 +164,7 @@ impl Session {
             && self.core.shared.pressure.level() < PRESSURE_NO_BODIES
             && let Some(coding) = Coding::of(&out.headers)
             && let Some(lease) = self
-                .reserve_body_lease(&address, coding, length, max_body)
+                .reserve_body_lease(&out.url.host, coding, length, max_body)
                 .await
         {
             *out.body.lease_mut() = lease;
@@ -191,9 +186,8 @@ impl Session {
             {
                 Ok(rewritten) => {
                     if rewritten {
-                        out.has_body = true;
                         note_body(&target.cap, PHASE_REQUEST, notes);
-                        tracing::info!("[MITM] rewrite request body of {address}");
+                        tracing::info!("[MITM] rewrite a request body to {}", out.url.host);
                     }
                 }
                 Err(err) => {
@@ -216,13 +210,13 @@ impl Session {
     /// A [`BodyLease`] that covers a body of `length` about to be read whole.
     pub(crate) async fn reserve_body_lease(
         &self,
-        address: &str,
+        host: &str,
         coding: Coding,
         length: Option<u64>,
         limit: i64,
     ) -> Option<BodyLease> {
         let mut lease = BodyLease::empty(self.core.shared.bodies.clone());
-        let granted = self.top_up_body_lease(&mut lease, address, coding, length, limit);
+        let granted = self.top_up_body_lease(&mut lease, host, coding, length, limit);
         granted.await.then_some(lease)
     }
 
@@ -231,7 +225,7 @@ impl Session {
     pub(crate) async fn top_up_body_lease(
         &self,
         lease: &mut BodyLease,
-        address: &str,
+        host: &str,
         coding: Coding,
         length: Option<u64>,
         limit: i64,
@@ -259,7 +253,7 @@ impl Session {
         };
         if !granted {
             tracing::info!(
-                "[MITM] the body of {address} passes on as it came: the bodies being worked on fill the buffer"
+                "[MITM] a body of {host} passes on as it came: the bodies being worked on fill the buffer"
             );
         }
         granted
@@ -278,13 +272,13 @@ impl Session {
         }
         let rules = &self.core.config.rules;
         let max_body = self.core.config.limits.max_body_size;
-        let address = sent.url.raw.clone();
+        let host = &sent.url.host;
         let (header_rules, body_rules, script) = {
             let request = || {
                 request_head_text(
                     &sent.method,
                     &sent.url,
-                    target.version,
+                    sent.version,
                     &sent.host,
                     &sent.headers,
                 )
@@ -301,7 +295,7 @@ impl Session {
                 None => rule.apply(&mut head.headers),
             });
         if rewritten {
-            tracing::info!("[MITM] rewrite response headers of {address}");
+            tracing::info!("[MITM] rewrite response headers from {host}");
         }
         if head.status == StatusCode::SWITCHING_PROTOCOLS {
             return Ok(());
@@ -314,7 +308,7 @@ impl Session {
             && let Some(coding) =
                 Coding::for_body(&head.headers, length, u64::try_from(max_body).unwrap_or(0))
             && let Some(lease) = self
-                .reserve_body_lease(&address, coding, length, max_body)
+                .reserve_body_lease(host, coding, length, max_body)
                 .await
         {
             *body.lease_mut() = lease;
@@ -336,7 +330,7 @@ impl Session {
             .await?
             {
                 note_body(&target.cap, PHASE_RESPONSE, notes);
-                tracing::info!("[MITM] rewrite response body of {address}");
+                tracing::info!("[MITM] rewrite a response body from {host}");
             }
         }
         if let Some(script) = script {
@@ -351,9 +345,10 @@ impl Session {
         &self,
         out: OutRequest,
         target: &Target,
+        sent: Option<&mut Sent>,
     ) -> Result<(Response<Incoming>, Option<OnUpgrade>), Unsent> {
         let routed = self.route_request(&out, target).await?;
-        self.send_upstream(out, target, routed)
+        self.send_upstream(out, target, routed, sent)
             .await
             .map_err(|err| Unsent::Failed(err.to_string()))
     }
@@ -365,6 +360,7 @@ impl Session {
         out: OutRequest,
         target: &Target,
         mut routed: Option<Routed>,
+        mut sent: Option<&mut Sent>,
     ) -> io::Result<(Response<Incoming>, Option<OnUpgrade>)> {
         let key = PoolKey {
             https: out.url.https,
@@ -379,29 +375,37 @@ impl Session {
         let authority = out.host_header();
         let path = out.url.path_and_query.clone();
         let https = out.url.https;
-        let has_body = out.has_body;
         let mut request = build_request(out, target.http1)?;
+        if cap.is_some() && !hyper::body::Body::is_end_stream(request.body()) {
+            let kept = cap.clone();
+            let keep = Box::new(move |data: &Bytes| kept.keep_request(data));
+            request = request.map(|body| Tap::new(body, Some(keep), None).boxed_unsync());
+        }
         let mut attempt = 0;
         loop {
             let (mut conn, reused) = self
                 .connection_for(&key, target.http1, cap, routed.as_mut())
                 .await?;
-            adapt(
-                &mut request,
-                conn.is_h2(),
-                https,
-                &authority,
-                &path,
-                has_body,
-            )?;
-            let sent = match &mut conn.sender {
+            adapt(&mut request, conn.is_h2(), https, &authority, &path)?;
+            // Each attempt records anew: the one that succeeds may speak another protocol.
+            if cap.is_some() || sent.is_some() {
+                let mut headers = request.headers().clone();
+                headers.remove(HOST);
+                cap.sent(|| with_host(&headers, &authority));
+                if let Some(sent) = sent.as_deref_mut() {
+                    sent.headers = headers;
+                    sent.host.clone_from(&authority);
+                    sent.version = version_text(request.version());
+                }
+            }
+            let answered = match &mut conn.sender {
                 Sender::H1(sender) => sender.try_send_request(request).await,
                 Sender::H2(sender) => {
                     sender.ready().await.map_err(io::Error::other)?;
                     sender.try_send_request(request).await
                 }
             };
-            match sent {
+            match answered {
                 Ok(mut response) => {
                     let upgrade = (response.status() == StatusCode::SWITCHING_PROTOCOLS)
                         .then(|| hyper::upgrade::on(&mut response));
@@ -429,8 +433,8 @@ async fn mock_body(
     body: &LocalBody,
     tasks: &concord_common::Tasks,
 ) {
-    let (body, len) = match body {
-        LocalBody::Bytes(bytes) => (full(bytes.clone()), bytes.len() as u64),
+    let body = match body {
+        LocalBody::Bytes(bytes) => full(bytes.clone()),
         LocalBody::File { home, path } => {
             match file_body(home.clone(), path.clone(), tasks).await {
                 Ok(opened) => opened,
@@ -452,9 +456,10 @@ async fn mock_body(
     }
     out.headers.remove(CONTENT_ENCODING);
     out.headers.remove(TRANSFER_ENCODING);
-    out.body.framing.set_known_body(len, None);
-    out.body.set_stream(body, Some(len));
-    out.has_body = true;
+    out.headers.remove(TRAILER);
+    let length = hyper::body::Body::size_hint(&body).exact();
+    set_length(&mut out.headers, length);
+    out.body.set_stream(body, length);
 }
 
 /// The head of a request as Quantumult X's `url-and-header` reads it: the request line, the
@@ -501,16 +506,13 @@ fn replace_request_head(
         .filter(|path| path.starts_with('/'))
         .and_then(|path| TargetUrl::from_request(out.url.https, &out.url.authority, path));
     let (Some(method), Some(url)) = (method, url) else {
-        tracing::debug!("[MITM] the rewritten request line {line:?} is not one; the head is kept");
+        tracing::debug!("[MITM] the rewritten request line is not one; the head is kept");
         return false;
     };
-    let host = out.host_header();
     if let Some(named) = headers.remove(HOST)
-        && named.as_bytes() != host.as_bytes()
+        && named.as_bytes() != out.host_header().as_bytes()
     {
-        tracing::debug!(
-            "[MITM] a head rewrite named the host {named:?}; the request keeps going to {host}"
-        );
+        tracing::debug!("[MITM] a head rewrite named another host; the request keeps its own");
     }
     keep_framing(&out.headers, &mut headers);
     out.method = method;
@@ -529,7 +531,7 @@ fn replace_response_head(head: &mut http::response::Parts, pattern: &Pattern, wi
         .nth(1)
         .and_then(|code| StatusCode::from_bytes(code.as_bytes()).ok())
     else {
-        tracing::debug!("[MITM] the rewritten status line {line:?} is not one; the head is kept");
+        tracing::debug!("[MITM] the rewritten status line is not one; the head is kept");
         return false;
     };
     keep_framing(&head.headers, &mut headers);
@@ -545,7 +547,7 @@ fn rewritten_head(text: &str, pattern: &Pattern, with: &str) -> Option<(String, 
         .filter(|replaced| replaced != text)?;
     let parsed = parse_head(&replaced);
     if parsed.is_none() {
-        tracing::debug!("[MITM] a head rewrite gave {replaced:?}, which is not a head; it is kept");
+        tracing::debug!("[MITM] a head rewrite gave what is not a head; it is kept");
     }
     parsed
 }
@@ -560,20 +562,20 @@ fn keep_framing(from: &HeaderMap, to: &mut HeaderMap) {
     }
 }
 
-/// A request with an absolute URI and a `Host` header, which `adapt` fits to the
-/// connection it goes out on.
+/// The request `out` describes; `adapt` fits it, URI and `Host` included, to the connection it
+/// goes out on.
 fn build_request(out: OutRequest, upgrading: bool) -> io::Result<Request<Body>> {
     let mut headers = out.headers;
     let upgrade_type = text(&headers, UPGRADE).to_string();
-    remove_hop_by_hop(&mut headers, false);
-    crate::rewrite::finalize_outbound_headers(&mut headers, &out.body.framing);
+    remove_hop_by_hop(&mut headers);
+    finalize_outbound_headers(&mut headers, &out.body);
     if upgrading && !upgrade_type.is_empty() {
         headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         if let Ok(value) = HeaderValue::from_str(&upgrade_type) {
             headers.insert(UPGRADE, value);
         }
     }
-    let mut request = Request::new(out.body.into_body());
+    let mut request = Request::new(out.body.into_body(&headers));
     *request.method_mut() = out.method;
     *request.headers_mut() = headers;
     Ok(request)
@@ -585,13 +587,19 @@ fn adapt(
     https: bool,
     authority: &str,
     path: &str,
-    has_body: bool,
 ) -> io::Result<()> {
-    let exact_zero = hyper::body::Body::size_hint(request.body()).exact() == Some(0);
+    let exact = hyper::body::Body::size_hint(request.body()).exact();
+    let ended = hyper::body::Body::is_end_stream(request.body());
+    let states_empty =
+        ![Method::GET, Method::HEAD, Method::DELETE, Method::CONNECT].contains(request.method());
     let headers = request.headers_mut();
     let uri = if h2 {
         headers.remove(HOST);
         headers.remove(TRANSFER_ENCODING);
+        // hyper's HTTP/2 client states a known length itself, after the request is recorded.
+        if let Some(length) = exact.filter(|length| *length != 0 || states_empty) {
+            headers.entry(CONTENT_LENGTH).or_insert(length.into());
+        }
         Uri::builder()
             .scheme(if https { "https" } else { "http" })
             .authority(authority)
@@ -600,8 +608,7 @@ fn adapt(
     } else {
         let host = HeaderValue::from_str(authority).map_err(io::Error::other)?;
         headers.insert(HOST, host);
-        let needs_chunked = headers.contains_key(http::header::TRAILER)
-            || (has_body && !exact_zero && !headers.contains_key(CONTENT_LENGTH));
+        let needs_chunked = !ended && !headers.contains_key(CONTENT_LENGTH);
         if needs_chunked && !headers.contains_key(TRANSFER_ENCODING) {
             headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
         }

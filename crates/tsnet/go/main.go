@@ -49,9 +49,6 @@ type nodeConfig struct {
 	// Via sends the node's own traffic through Concord, which dials it through the node's
 	// dialer-proxy.
 	Via bool `json:"via"`
-	// Netmap asks for the tailnet's digest (CTS_EVENT_NETMAP); a host that does not read it
-	// does not pay for it.
-	Netmap bool `json:"netmap"`
 }
 
 type node struct {
@@ -74,7 +71,6 @@ type node struct {
 	pendingLinkChange bool
 	stopping          bool
 	links             sync.WaitGroup
-	trafficBusy       atomic.Bool
 	// digestDue holds at most one request to read the tailnet again; see netmap.go.
 	digestDue chan struct{}
 	// effectiveDNS is the last DNS configuration installed on dns.Manager.
@@ -214,7 +210,7 @@ func (n *node) exitNodeByIP() bool {
 // localBackend is what a node asks of the tailscale server behind it.
 type localBackend interface {
 	status(context.Context) (*ipnstate.Status, error)
-	statusAndPrefs(context.Context) (*ipnstate.Status, *ipn.Prefs, error)
+	prefs(context.Context) (*ipn.Prefs, error)
 	setExitNode(context.Context, string) error
 	setExitNodeIP(context.Context, string) error
 	logout(context.Context) error
@@ -414,7 +410,7 @@ func (n *node) run() {
 		return
 	}
 	err := n.server.Start()
-	if err == nil && n.cfg.Netmap {
+	if err == nil {
 		if manager, ok := n.server.Sys().DNSManager.GetOK(); ok {
 			n.attachDNSConfigHook(manager)
 		}
@@ -441,22 +437,14 @@ func (n *node) run() {
 		n.emit(C.CTS_EVENT_FAILED, "local client: "+err.Error())
 		return
 	}
-	notify := ipn.NotifyInitialState
-	if n.cfg.Netmap {
-		notify |= ipn.NotifyPeerChanges
-	}
-	watcher, err := lc.WatchIPNBus(n.ctx, notify)
+	watcher, err := lc.WatchIPNBus(n.ctx, ipn.NotifyInitialState|ipn.NotifyPeerChanges)
 	if err != nil {
 		n.emit(C.CTS_EVENT_FAILED, "watch: "+err.Error())
 		return
 	}
 	defer watcher.Close()
-	startExit := n.startExit()
-	if n.cfg.Netmap {
-		n.wg.Add(1)
-		go n.digestLoop(startExit)
-		startExit = func() bool { return false }
-	}
+	n.wg.Add(1)
+	go n.digestLoop(n.startExit())
 	var tracker addrsTracker
 	for {
 		msg, err := watcher.Next()
@@ -481,7 +469,6 @@ func (n *node) run() {
 			n.startLoginInteractive(lc.StartLoginInteractive)
 		}
 		if act.checkAddrs {
-			startExit()
 			v4, v6 := n.server.TailscaleIPs()
 			if addrs, emit := tracker.onAddrs(v4, v6); emit {
 				text, _ := json.Marshal(addrs)
@@ -660,9 +647,6 @@ func (n *node) queryDNS(raw []byte) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, dnsTimeout)
 	defer cancel()
-	if !n.cfg.Netmap {
-		return askResolver(ctx, manager.Query, raw)
-	}
 	return askResolver(ctx, manager.QueryTailnet, raw)
 }
 

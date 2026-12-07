@@ -1,10 +1,10 @@
-use std::io::{self, BufRead, Read};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use concord_platform::HomeDir;
 use http::HeaderMap;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -12,19 +12,18 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 
 use crate::body_pool::{BodyLease, reserve_charged};
-use crate::rewrite::Framing;
 pub(crate) use crate::rewrite::{BoundedText, Charge};
 use crate::rules::LOCAL_PIECE;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 /// The file at `path` opened through `home` (handle-relative when elevated) and streamed in
-/// [LOCAL_PIECE] pieces, together with its length.
+/// [LOCAL_PIECE] pieces. It states no length, as the file may change while it is read.
 pub(crate) async fn file_body(
     home: Arc<HomeDir>,
     path: PathBuf,
     tasks: &concord_common::Tasks,
-) -> io::Result<(Body, u64)> {
+) -> io::Result<Body> {
     use futures_util::TryStreamExt;
 
     let std_file = tasks
@@ -39,9 +38,8 @@ pub(crate) async fn file_body(
             "not a regular file",
         ));
     }
-    let len = meta.len();
     let pieces = tokio_util::io::ReaderStream::with_capacity(file, LOCAL_PIECE).map_ok(Frame::data);
-    Ok((http_body_util::StreamBody::new(pieces).boxed_unsync(), len))
+    Ok(http_body_util::StreamBody::new(pieces).boxed_unsync())
 }
 
 pub(crate) fn empty() -> Body {
@@ -54,101 +52,8 @@ pub(crate) fn full(data: impl Into<Bytes>) -> Body {
         .boxed_unsync()
 }
 
-/// Streams the already-collected wire bytes followed by any trailers
-/// (chunked when `trailers.is_some()` or `length.is_none()`, fixed-length otherwise).
-fn raw_frames(data: Bytes, trailers: Option<HeaderMap>, length: Option<u64>) -> Body {
-    RawFrames {
-        data,
-        trailers,
-        length,
-    }
-    .boxed_unsync()
-}
-
-struct RawFrames {
-    data: Bytes,
-    trailers: Option<HeaderMap>,
-    length: Option<u64>,
-}
-
-impl HttpBody for RawFrames {
-    type Data = Bytes;
-    type Error = io::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        let data = std::mem::take(&mut self.data);
-        if !data.is_empty() {
-            if let Some(left) = &mut self.length {
-                *left = left.saturating_sub(data.len() as u64);
-            }
-            return Poll::Ready(Some(Ok(Frame::data(data))));
-        }
-        Poll::Ready(
-            self.trailers
-                .take()
-                .map(|trailers| Ok(Frame::trailers(trailers))),
-        )
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.data.is_empty() && self.trailers.is_none()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        match self.length {
-            Some(len) if self.trailers.is_none() => SizeHint::with_exact(len),
-            _ => SizeHint::default(),
-        }
-    }
-}
-
 pub(crate) fn from_incoming(body: Incoming) -> Body {
     body.map_err(io::Error::other).boxed_unsync()
-}
-
-#[derive(Default)]
-struct FedInput {
-    /// The input being decoded, held for the length of one [`Decoder::decode`].
-    chunk: Bytes,
-    eof: bool,
-}
-
-impl FedInput {
-    fn push(&mut self, chunk: Bytes) {
-        self.chunk = chunk;
-    }
-}
-
-impl Read for FedInput {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let src = self.fill_buf()?;
-        if src.is_empty() {
-            return Ok(0);
-        }
-        let n = src.len().min(out.len());
-        if let (Some(dst), Some(slice)) = (out.get_mut(..n), src.get(..n)) {
-            dst.copy_from_slice(slice);
-        }
-        self.consume(n);
-        Ok(n)
-    }
-}
-
-impl BufRead for FedInput {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        if !self.chunk.is_empty() || self.eof {
-            Ok(&self.chunk)
-        } else {
-            Err(io::Error::from(io::ErrorKind::WouldBlock))
-        }
-    }
-
-    fn consume(&mut self, amt: usize) {
-        self.chunk.advance(amt.min(self.chunk.len()));
-    }
 }
 
 /// How a body that is to be read whole is encoded.
@@ -183,99 +88,28 @@ impl Coding {
             _ => None,
         }
     }
-
-    fn decoder(self) -> Option<Decoder> {
-        match self {
-            Coding::Identity => None,
-            Coding::Gzip => Some(Decoder::Gzip(flate2::bufread::MultiGzDecoder::new(
-                FedInput::default(),
-            ))),
-            Coding::Deflate => Some(Decoder::Zlib(flate2::bufread::ZlibDecoder::new(
-                FedInput::default(),
-            ))),
-        }
-    }
 }
 
-enum Decoder {
-    Gzip(flate2::bufread::MultiGzDecoder<FedInput>),
-    Zlib(flate2::bufread::ZlibDecoder<FedInput>),
-}
-
-impl Decoder {
-    fn feed(&mut self, chunk: Bytes) {
-        match self {
-            Decoder::Gzip(decoder) => decoder.get_mut().push(chunk),
-            Decoder::Zlib(decoder) => decoder.get_mut().push(chunk),
+/// What `decoder` yields, charged for as it grows beside the `held` bytes of the buffer it
+/// reads from; `None` once it passes `cap` or what `lease` can cover.
+async fn read_decoded(
+    mut decoder: impl Read + Send,
+    held: usize,
+    cap: usize,
+    lease: &mut BodyLease,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut piece = vec![0u8; 8192];
+    loop {
+        let read = decoder.read(&mut piece)?;
+        if read == 0 {
+            return Ok(Some(out));
         }
-    }
-
-    fn mark_eof(&mut self) {
-        match self {
-            Decoder::Gzip(decoder) => decoder.get_mut().eof = true,
-            Decoder::Zlib(decoder) => decoder.get_mut().eof = true,
+        let data = piece.get(..read).unwrap_or_default();
+        if !append(&mut out, data, cap, held, lease) {
+            return Ok(None);
         }
-    }
-
-    /// Decodes what `added` adds, keeping none of it: the bytes kept for replay are the
-    /// collector's own.
-    fn decode(
-        &mut self,
-        added: &[u8],
-        out: &mut Vec<u8>,
-        cap: usize,
-        held: usize,
-        lease: &mut BodyLease,
-    ) -> io::Result<bool> {
-        let mut overflowed = Ok(false);
-        // A decoder owns its input, so it is lent short copies in turn, each charged.
-        for piece in added.chunks(8192) {
-            self.feed(Bytes::new());
-            let held = held.saturating_add(piece.len());
-            if !lease.ensure(held.saturating_add(out.capacity())) {
-                overflowed = Ok(true);
-                break;
-            }
-            self.feed(Bytes::copy_from_slice(piece));
-            overflowed = self.pull_bounded(out, cap, held, lease);
-            if !matches!(overflowed, Ok(false)) {
-                break;
-            }
-        }
-        self.feed(Bytes::new());
-        overflowed
-    }
-
-    /// Pulls decoded bytes into `out`, charging `lease` for `out` beside the `held` other bytes before growing `out`'s capacity and
-    /// stopping immediately if decoded length exceeds `cap` or `lease` cannot cover the growth.
-    /// Returns `Ok(true)` if decoding overflowed `cap` or permit budget.
-    fn pull_bounded(
-        &mut self,
-        out: &mut Vec<u8>,
-        cap: usize,
-        held: usize,
-        lease: &mut BodyLease,
-    ) -> io::Result<bool> {
-        let mut scratch = [0u8; 8192];
-        loop {
-            let room = cap.saturating_sub(out.len());
-            // Read up to `room + 1` so we detect decoded overflow past `cap` without copying more.
-            let want = room.saturating_add(1).min(scratch.len());
-            let res = match self {
-                Decoder::Gzip(decoder) => decoder.read(&mut scratch[..want]),
-                Decoder::Zlib(decoder) => decoder.read(&mut scratch[..want]),
-            };
-            match res {
-                Ok(0) => return Ok(false),
-                Ok(n) => {
-                    if !append(out, &scratch[..n], cap, held, lease) {
-                        return Ok(true);
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(err) => return Err(err),
-            }
-        }
+        tokio::task::consume_budget().await;
     }
 }
 
@@ -353,6 +187,16 @@ impl ResumedBody {
         }
     }
 
+    /// For one read to its end: `content` is all of it.
+    fn into_whole(self, content: Content) -> BodyState {
+        BodyState::Whole {
+            content,
+            trailers: self.trailers,
+            length: self.length,
+            lease: self.lease,
+        }
+    }
+
     /// The next data in replay order, gathering any trailers into `self.trailers`.
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
         if !self.head.is_empty() {
@@ -407,8 +251,21 @@ impl HttpBody for ResumedBody {
         })
     }
 
+    fn is_end_stream(&self) -> bool {
+        self.head.is_empty()
+            && self.overflow.is_none()
+            && self.tail.is_none()
+            && self.trailers.is_none()
+    }
+
+    /// Exact only for what is all in hand and arrived with a length; otherwise it is sent
+    /// chunked.
     fn size_hint(&self) -> SizeHint {
-        SizeHint::default()
+        if self.length.is_none() || self.tail.is_some() || self.trailers.is_some() {
+            return SizeHint::default();
+        }
+        let left = self.head.len() + self.overflow.as_ref().map_or(0, Bytes::len);
+        SizeHint::with_exact(left as u64)
     }
 }
 
@@ -459,42 +316,58 @@ pub(crate) enum BodyState {
         length: Option<u64>,
         lease: BodyLease,
     },
-    /// A rewrite of it failed: it is sent as it came and is not buffered again.
-    Sealed {
-        wire: Bytes,
-        trailers: Option<HeaderMap>,
-        length: Option<u64>,
-        lease: BodyLease,
-    },
+    /// A rewrite of it failed once it was read to its end: it is sent as it came and is not
+    /// buffered again.
+    Sealed(ResumedBody),
 }
 
 /// The body of one direction of an exchange, holding the quota for its buffers; only a
 /// rewrite at work shares it.
 pub(crate) struct ExchangeBody {
     pub(crate) state: BodyState,
-    pub(crate) framing: Framing,
 }
 
 impl ExchangeBody {
     pub(crate) fn open(stream: Body, length: Option<u64>, lease: BodyLease) -> Self {
         Self {
             state: BodyState::Open(ResumedBody::stream(stream, length, lease)),
-            framing: Framing::default(),
         }
     }
 
     /// The length it arrived with, or that of what has since taken its place.
     pub(crate) fn length(&self) -> Option<u64> {
         match &self.state {
-            BodyState::Open(rest) => rest.length,
-            BodyState::Whole { length, .. } | BodyState::Sealed { length, .. } => *length,
+            BodyState::Open(rest) | BodyState::Sealed(rest) => rest.length,
+            BodyState::Whole { length, .. } => *length,
         }
+    }
+
+    /// `None` while the wire may still bring trailers; once it has been read to its end,
+    /// those it brought, if any.
+    pub(crate) fn trailers(&self) -> Option<Option<&HeaderMap>> {
+        let trailers = match &self.state {
+            BodyState::Open(rest) if rest.tail.is_some() => return None,
+            BodyState::Open(rest) | BodyState::Sealed(rest) => &rest.trailers,
+            BodyState::Whole { trailers, .. } => trailers,
+        };
+        Some(trailers.as_ref().filter(|trailers| !trailers.is_empty()))
+    }
+
+    /// Known to hold nothing, trailers included.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.length() == Some(0) && (self.is_spent() || self.trailers() == Some(None))
+    }
+
+    /// Whether the wire of a body not read to its end has already ended, with no trailers.
+    pub(crate) fn is_spent(&self) -> bool {
+        matches!(&self.state, BodyState::Open(rest) if rest.trailers.is_none()
+            && rest.tail.as_ref().is_some_and(HttpBody::is_end_stream))
     }
 
     pub(crate) fn lease_mut(&mut self) -> &mut BodyLease {
         match &mut self.state {
-            BodyState::Open(rest) => &mut rest.lease,
-            BodyState::Whole { lease, .. } | BodyState::Sealed { lease, .. } => lease,
+            BodyState::Open(rest) | BodyState::Sealed(rest) => &mut rest.lease,
+            BodyState::Whole { lease, .. } => lease,
         }
     }
 
@@ -522,15 +395,17 @@ impl ExchangeBody {
     /// Puts `data` in place of the body, under the quota already held.
     pub(crate) fn replace(&mut self, data: impl Into<Bytes>, trailers: Option<HeaderMap>) {
         let data = data.into();
-        self.framing
-            .set_known_body(data.len() as u64, trailers.as_ref());
+        let length = trailers
+            .as_ref()
+            .is_none_or(HeaderMap::is_empty)
+            .then_some(data.len() as u64);
         let held = self.lease_mut();
         let sibling = held.sibling();
         let lease = std::mem::replace(held, sibling);
         self.state = BodyState::Whole {
             content: Content::Plain(data),
             trailers,
-            length: self.framing.exact_length(),
+            length,
             lease,
         };
     }
@@ -545,130 +420,51 @@ impl ExchangeBody {
         Ok(())
     }
 
-    /// Makes a body whose encoding was undone once readable from its wire bytes again.
-    pub(crate) fn reopen_encoded(&mut self) {
-        self.state = match self.take_state() {
-            BodyState::Whole {
-                content: Content::Encoded { wire, .. },
-                trailers,
-                length,
-                lease,
-            } => BodyState::Open(ResumedBody::from_buffered(wire, lease, trailers, length)),
-            state => state,
-        };
-    }
-
-    pub(crate) fn into_body(self) -> Body {
-        self.state.into_body()
+    /// The body to send under `headers`. Beside a declared trailer it leaves its size unsaid:
+    /// hyper states a length of its own from an exact one.
+    pub(crate) fn into_body(self, headers: &HeaderMap) -> Body {
+        match self.state {
+            BodyState::Open(mut rest) if headers.contains_key(http::header::TRAILER) => {
+                rest.length = None;
+                rest.boxed_unsync()
+            }
+            state => state.into_body(),
+        }
     }
 }
 
 impl BodyState {
     /// The body as it is sent: what is held for it is given back once it has been.
     fn into_body(self) -> Body {
-        let (data, trailers, length, lease) = match self {
-            BodyState::Open(rest) => return rest.into_body(),
+        match self {
+            BodyState::Open(rest) => rest.into_body(),
+            BodyState::Sealed(rest) => rest.boxed_unsync(),
             BodyState::Whole {
                 content,
                 trailers,
                 length,
                 lease,
-            } => (content.wire().clone(), trailers, length, lease),
-            BodyState::Sealed {
-                wire,
-                trailers,
-                length,
-                lease,
-            } => (wire, trailers, length, lease),
-        };
-        let frames = raw_frames(data, trailers, length);
-        if lease.accounted() == 0 {
-            return frames;
+            } => {
+                let wire = content.wire().clone();
+                ResumedBody::from_buffered(wire, lease, trailers, length).boxed_unsync()
+            }
         }
-        Tap::new(frames, None, Some(Box::new(move || drop(lease)))).boxed_unsync()
     }
 }
 
-/// Passes a body through once collecting stops: `wire` replays first, then `untaken`,
-/// which was not collected, then whatever `source` still holds.
-fn fall_back(mut source: ResumedBody, wire: Wire, untaken: Option<Bytes>) -> BodyState {
-    source.head = wire.finish();
+/// Passes a body through once collecting stops: `wire` replays first, then whatever `source`
+/// still holds.
+fn fall_back(mut source: ResumedBody, wire: Vec<u8>) -> BodyState {
+    source.head = freeze(wire);
     if source.head.is_empty() {
         source.lease.release();
     }
-    source.overflow = untaken.or(source.overflow);
     BodyState::Open(source)
 }
 
-/// The wire bytes collected so far, always one buffer so that no list of frames grows
-/// with them.
-enum Wire {
-    /// The only frame so far, not copied.
-    Lone(Bytes),
-    Joined(Vec<u8>),
-}
-
-impl Wire {
-    fn held(&self) -> usize {
-        match self {
-            Wire::Lone(data) => data.len(),
-            Wire::Joined(buf) => buf.capacity(),
-        }
-    }
-
-    /// Takes `data` once `lease` covers what holds it beside `beside` other bytes, and lends
-    /// what it added with the size of what now holds it. `data` comes back when that or `cap`
-    /// leaves no room, with nothing changed.
-    fn push(
-        &mut self,
-        data: Bytes,
-        beside: usize,
-        cap: usize,
-        lease: &mut BodyLease,
-    ) -> Result<(&[u8], usize), Bytes> {
-        let start = self.bytes().len();
-        match self {
-            Wire::Joined(buf) => {
-                if !append(buf, &data, cap, beside, lease) {
-                    return Err(data);
-                }
-            }
-            Wire::Lone(lone) => {
-                let need = start.saturating_add(data.len());
-                let alive = start.saturating_add(need);
-                if need > cap || !lease.ensure(beside.saturating_add(alive)) {
-                    return Err(data);
-                }
-                if lone.is_empty() {
-                    *lone = data;
-                } else {
-                    let mut buf = Vec::with_capacity(need);
-                    buf.extend_from_slice(lone);
-                    buf.extend_from_slice(&data);
-                    *self = Wire::Joined(buf);
-                }
-            }
-        }
-        let held = self.held();
-        Ok((self.bytes().get(start..).unwrap_or_default(), held))
-    }
-
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Wire::Lone(data) => data,
-            Wire::Joined(buf) => buf,
-        }
-    }
-
-    fn finish(self) -> Bytes {
-        match self {
-            Wire::Lone(data) => data,
-            Wire::Joined(mut buf) => {
-                buf.shrink_to_fit();
-                buf.into()
-            }
-        }
-    }
+fn freeze(mut buf: Vec<u8>) -> Bytes {
+    buf.shrink_to_fit();
+    buf.into()
 }
 
 /// Reads `source` whole, which its caller found to be encoded as `coding` and, by its
@@ -682,49 +478,28 @@ pub(crate) async fn collect_body(
     if source.head.len() > cap {
         return Ok(BodyState::Open(source));
     }
-    let mut wire = Wire::Lone(std::mem::take(&mut source.head));
-    let mut decoder = coding.decoder();
-    let mut decoded: Vec<u8> = Vec::new();
-    if let Some(active) = decoder.as_mut() {
-        let (prefix, kept) = (wire.bytes(), wire.held());
-        if active.decode(prefix, &mut decoded, cap, kept, &mut source.lease)? {
-            return Ok(fall_back(source, wire, None));
-        }
-    }
+    // The wire bytes stay in one buffer, so that no list of frames grows with them. A prefix
+    // is already charged and its allocation is taken over.
+    let mut wire = Vec::from(std::mem::take(&mut source.head));
     while let Some(data) = std::future::poll_fn(|cx| source.poll_data(cx)).await? {
-        if data.is_empty() {
-            continue;
-        }
-        let beside = decoded.capacity();
-        let (added, kept) = match wire.push(data, beside, cap, &mut source.lease) {
-            Ok(taken) => taken,
-            Err(data) => return Ok(fall_back(source, wire, Some(data))),
-        };
-        if let Some(active) = decoder.as_mut()
-            && active.decode(added, &mut decoded, cap, kept, &mut source.lease)?
-        {
-            return Ok(fall_back(source, wire, None));
+        if !append(&mut wire, &data, cap, 0, &mut source.lease) {
+            source.overflow = Some(data);
+            return Ok(fall_back(source, wire));
         }
     }
-    let content = if let Some(mut active) = decoder {
-        active.mark_eof();
-        let overflowed = active.pull_bounded(&mut decoded, cap, wire.held(), &mut source.lease)?;
-        if overflowed {
-            return Ok(fall_back(source, wire, None));
-        }
-        Content::Encoded {
-            wire: wire.finish(),
-            decoded,
-        }
-    } else {
-        Content::Plain(wire.finish())
+    let held = wire.capacity();
+    let decoder: Box<dyn Read + Send + '_> = match coding {
+        Coding::Identity => return Ok(source.into_whole(Content::Plain(freeze(wire)))),
+        Coding::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(&wire[..])),
+        Coding::Deflate => Box::new(flate2::bufread::ZlibDecoder::new(&wire[..])),
     };
-    Ok(BodyState::Whole {
-        content,
-        trailers: source.trailers,
-        length: source.length,
-        lease: source.lease,
-    })
+    let Some(decoded) = read_decoded(decoder, held, cap, &mut source.lease).await? else {
+        return Ok(fall_back(source, wire));
+    };
+    Ok(source.into_whole(Content::Encoded {
+        wire: freeze(wire),
+        decoded,
+    }))
 }
 
 pub(crate) type DataHook = Box<dyn FnMut(&Bytes) + Send>;

@@ -357,6 +357,14 @@ impl Reassembly {
         true
     }
 
+    /// What the first stored range to overlap `[seq, end)` holds of it.
+    pub fn overlap(&self, seq: Seq, end: Seq) -> Option<(Seq, Seq)> {
+        self.ranges.iter().find_map(|(s, d)| {
+            let held = *s + d.len() as u32;
+            (s.lt(end) && seq.lt(held)).then(|| (seq.max(*s), end.min(held)))
+        })
+    }
+
     /// Whether one stored range holds all of `[seq, end)`.
     pub fn covers(&self, seq: Seq, end: Seq) -> bool {
         self.ranges

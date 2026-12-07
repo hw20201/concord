@@ -34,14 +34,6 @@ impl<S> Outbox<S> {
             self.senders.push(waker.clone());
         }
     }
-
-    fn take_senders(&mut self) -> Vec<Waker> {
-        if self.senders.is_empty() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut self.senders)
-        }
-    }
 }
 
 fn wake_all(wakers: Vec<Waker>) {
@@ -59,7 +51,7 @@ fn signal_close<S>(inner: &Mutex<Outbox<S>>) {
     let (writer, senders) = {
         let mut outbox = lock(inner);
         outbox.closed = true;
-        (outbox.writer.take(), outbox.take_senders())
+        (outbox.writer.take(), std::mem::take(&mut outbox.senders))
     };
     if let Some(writer) = writer {
         writer.wake();
@@ -192,7 +184,10 @@ async fn write_out<S: Send + 'static>(guard: WriterDropGuard<S>, mut io: BoxWrit
                 let mut outbox = lock(outbox);
                 if !outbox.frames.is_empty() {
                     let batch = std::mem::take(&mut outbox.frames);
-                    (Poll::Ready(Some(batch)), outbox.take_senders())
+                    (
+                        Poll::Ready(Some(batch)),
+                        std::mem::take(&mut outbox.senders),
+                    )
                 } else if outbox.closed {
                     (Poll::Ready(None), Vec::new())
                 } else {
@@ -215,7 +210,7 @@ async fn write_out<S: Send + 'static>(guard: WriterDropGuard<S>, mut io: BoxWrit
             let senders = {
                 let mut outbox = lock(outbox);
                 outbox.error = Some((err.kind(), err.to_string()));
-                outbox.take_senders()
+                std::mem::take(&mut outbox.senders)
             };
             wake_all(senders);
             return;

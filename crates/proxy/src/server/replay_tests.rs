@@ -119,8 +119,8 @@ async fn snell_and_trojan_salts_are_recorded_apart() {
         .unwrap();
     serve(&built(&snell, &carried), &wire).await;
     let salt = wire.get(..16).unwrap();
-    assert!(kept.snell_salts.seen(salt));
-    assert!(!kept.trojan_salts.seen(salt));
+    assert!(!kept.snell_salts.record(salt));
+    assert!(kept.trojan_salts.record(salt));
 
     let layer = build_ss_layer("AES-128-GCM", "ss-pw", crate::ss::crypto::new_context()).unwrap();
     let (near, mut far) = tokio::io::duplex(4096);
@@ -133,6 +133,6 @@ async fn snell_and_trojan_salts_are_recorded_apart() {
     far.read_to_end(&mut wire).await.unwrap();
     assert_eq!(serve(&built(&trojan, &carried), &wire).await, 1);
     let salt = wire.get(..16).unwrap();
-    assert!(kept.trojan_salts.seen(salt));
-    assert!(!kept.snell_salts.seen(salt));
+    assert!(!kept.trojan_salts.record(salt));
+    assert!(kept.snell_salts.record(salt));
 }

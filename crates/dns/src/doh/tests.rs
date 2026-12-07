@@ -190,6 +190,60 @@ async fn reset_drops_the_pooled_h2_connection() {
     assert!(lock(&client.pool).h2.is_none());
 }
 
+/// A pooled HTTP/1 sender whose server gives every request `wire`.
+async fn answering_h1(wire: Vec<u8>) -> http1::SendRequest<Body> {
+    let (socket, peer) = tokio::io::duplex(1024);
+    let (sender, connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
+    tokio::spawn(connection);
+    tokio::spawn(async move {
+        let mut peer = BufReader::new(peer);
+        while answer_request(&mut peer, &wire).await.is_ok() {}
+    });
+    sender
+}
+
+fn refusal(status: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+}
+
+#[tokio::test]
+async fn a_failing_pooled_connection_is_sent_again_only_once() {
+    let client = client_with_pool(
+        vec![
+            answering_h1(refusal("502 Bad Gateway")).await,
+            answering_h1(refusal("500 Internal Server Error")).await,
+        ],
+        None,
+    );
+    let query = build_query("refused.test", RecordType::A).unwrap();
+    let err = client
+        .exchange(&query, Cx::new(Initiator::App))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("got 502"), "{err}");
+    assert!(lock(&client.pool).h1.is_empty());
+}
+
+#[tokio::test]
+async fn a_connection_that_answers_another_query_is_not_pooled() {
+    let query = build_query("asked.test", RecordType::A).unwrap();
+    let other = build_query("other.test", RecordType::A).unwrap();
+    let ip = Ipv4Addr::new(10, 0, 55, 3);
+    let client = client_with_pool(
+        vec![
+            answering_h1(response(&query, ip)).await,
+            answering_h1(response(&other, ip)).await,
+        ],
+        None,
+    );
+    let reply = client
+        .exchange(&query, Cx::new(Initiator::App))
+        .await
+        .unwrap();
+    assert_eq!(answer_ips(&reply), [IpAddr::V4(ip)]);
+    assert_eq!(lock(&client.pool).h1.len(), 1);
+}
+
 #[tokio::test]
 async fn doh_h1_failure_and_late_h2_failure_do_not_evict_unrelated_or_new_senders() {
     let (bad_h1_sock, mut bad_h1_peer) = tokio::io::duplex(1024);

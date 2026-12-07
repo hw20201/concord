@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::PollSender;
 
 use super::conn::{Counted, Live};
-use super::wire::{self, Fragment, V4_OVERHEAD, V5_OVERHEAD, Version};
+use super::wire::{self, Fragment, Version};
 use crate::quic::InboxSlot;
 
 const WRITER_QUEUE: usize = 64;
@@ -214,16 +214,14 @@ async fn send_native(
             Err(_) => return Err(()),
         }
     }
-    let overhead = if relay.version == Version::V5 {
-        V5_OVERHEAD
-    } else {
-        V4_OVERHEAD
-    };
+    let overhead = wire::v5_first_overhead(dst);
     let room = conn
         .max_datagram_size()
         .map_or(relay.max_packet, |size| size.saturating_sub(overhead))
-        .min(relay.max_packet)
-        .max(1);
+        .min(relay.max_packet);
+    if room == 0 {
+        return Ok(0);
+    }
     let pieces: Vec<&[u8]> = data.chunks(room).collect();
     let Ok(total) = u8::try_from(pieces.len()) else {
         return Ok(0);
@@ -606,6 +604,61 @@ mod tests {
                 .kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[tokio::test]
+    async fn a_fragmented_native_packet_leaves_room_for_its_domain() {
+        let (client_conn, server_conn, _client_ep, _server_ep) = test_quic_pair_tuned(
+            |_| {},
+            |s| {
+                s.datagram_receive_buffer_size(Some(1 << 20));
+                s.max_datagram_frame_size(VarInt::from_u32(160));
+            },
+        )
+        .await;
+        let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
+        let relay = Relay {
+            version: Version::V5,
+            mode: UdpMode::Datagram,
+            max_packet: 1200,
+        };
+        let sender = Sender::new(1, relay, &client_conn, &tasks);
+        let host = "a".repeat(80);
+        let data: Vec<u8> = (0..200u8).collect();
+        sender
+            .send(&data, &Address::new(host.as_str(), 53))
+            .await
+            .unwrap();
+
+        let mut pieces = Vec::new();
+        loop {
+            let dgram = tokio::time::timeout(Duration::from_secs(5), server_conn.read_datagram())
+                .await
+                .expect("a piece of the packet was not sent")
+                .unwrap();
+            let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+                panic!("unexpected command");
+            };
+            pieces.push((relayed.part.index, relayed.part.data.to_vec()));
+            if pieces.len() == usize::from(relayed.part.total) {
+                break;
+            }
+        }
+        pieces.sort_by_key(|(index, _)| *index);
+        let whole: Vec<u8> = pieces.into_iter().flat_map(|(_, piece)| piece).collect();
+        assert_eq!(whole, data);
+
+        let no_room = Address::new("a".repeat(200).as_str(), 53);
+        sender.send(&data, &no_room).await.unwrap();
+        sender.send(b"next", &Address::new("b", 53)).await.unwrap();
+        let dgram = tokio::time::timeout(Duration::from_secs(5), server_conn.read_datagram())
+            .await
+            .expect("the packet after a refused one was not sent")
+            .unwrap();
+        let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+            panic!("unexpected command");
+        };
+        assert_eq!(&relayed.part.data[..], b"next");
     }
 
     #[tokio::test]

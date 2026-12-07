@@ -2,14 +2,11 @@
 //! `jls_forwarder.go` and `transport.go`).
 //!
 //! Each bound UDP socket owns its own [`JlsForwarder`], custom [`JlsCidGenerator`], and
-//! [`JlsUdpSocket`] wrapper. Authenticated sessions are tracked per connection by CID
-//! (supporting multi-connection 4-tuples, leak-free teardown, and NAT rebinding), pre-auth
-//! output is blocked per connection in `try_send`, Linux GRO batches are split per `stride`
-//! without disabling GSO, and unauthenticated flows use two-tier tentative + formal forwarding
-//! with source-verified replies and drop-on-exceed rate limiting.
+//! [`JlsUdpSocket`] wrapper. Authenticated sessions are tracked per connection by CID, nothing
+//! leaves quinn for a connection before it authenticates, and unauthenticated peers are relayed
+//! to `jls-upstream` with source-verified replies and drop-on-exceed rate limiting.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -24,54 +21,24 @@ use tokio_util::sync::CancellationToken;
 use super::super::inner::{self, response_from_upstream};
 use super::classify::{classify_datagram, parse_raw_long_header, sign_cid};
 use super::socket::{UdpRateLimiter, send_raw};
-use super::state::{
-    CaptureClaim, ForwardPhase, ForwardState, IncomingAction, ReplyOutcome, SpawnJob,
-};
+use super::state::{CaptureClaim, FlowPath, ForwardState, IncomingAction, SpawnJob};
 use crate::util::lock;
 
 /// `metacubex/jls-quic-go 732f2fc9a34d` `jls_forwarder.go:23` (`jlsForwardIdleTimeout`).
 pub(super) const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-/// `jls_forwarder.go:26` (`jlsMaxTentativeForwards = 64`).
-pub(super) const MAX_TENTATIVE_FORWARDS: usize = 64;
-/// `jls_forwarder.go:29` (`jlsMaxTentativePathsPerClient = 64 / 4`).
-pub(super) const MAX_TENTATIVE_PATHS_PER_CLIENT: usize = 16;
-/// `jls_forwarder.go:30` (`jlsMaxTentativeClients = 1024`).
-pub(super) const MAX_TENTATIVE_CLIENTS: usize = 1024;
-/// `jls_forwarder.go:32-33` (`jlsTentativeForwardsPerSecond` / `Burst`).
-pub(super) const TENTATIVE_RATE_PER_SEC: f64 = 64.0;
-/// `jls_forwarder.go:34-35` (`jlsTentativePathsPerClientPerSecond` / `Burst`).
-pub(super) const TENTATIVE_PER_CLIENT_RATE_PER_SEC: f64 = 16.0;
-/// `jls_forwarder.go:39` (`jlsMaxForwardConns = 4 * 64`).
-pub(super) const MAX_FORWARD_CONNS: usize = 256;
-/// `jls_forwarder.go:40` (`jlsMaxForwardConnsPerClient = 64 / 4`).
-pub(super) const MAX_FORWARD_CONNS_PER_CLIENT: usize = 16;
-/// `jls_forwarder.go:41-42` (`jlsForwardConnsPerSecond` / `Burst`).
-pub(super) const FORWARD_RATE_PER_SEC: f64 = 64.0;
-/// `jls_forwarder.go:43-44` (`jlsForwardConnsPerClientPerSecond` / `Burst`).
-pub(super) const FORWARD_PER_CLIENT_RATE_PER_SEC: f64 = 16.0;
-/// `jls_forwarder.go:47` (`jlsMaxAuthenticatingConns = 256`).
-pub(super) const MAX_AUTHENTICATING_CONNS: usize = 256;
-/// `jls_forwarder.go:48` (`jlsMaxAuthenticatingConnsPerClient = 16`).
-pub(super) const MAX_AUTHENTICATING_CONNS_PER_CLIENT: usize = 16;
-/// `jls_forwarder.go:49-50` (`jlsAuthenticatingConnsPerSecond` / `Burst`).
-pub(super) const AUTH_RATE_PER_SEC: f64 = 256.0;
-/// `jls_forwarder.go:51-52` (`jlsAuthenticatingConnsPerClientPerSecond` / `Burst`).
-pub(super) const AUTH_PER_CLIENT_RATE_PER_SEC: f64 = 16.0;
-/// `jls_forwarder.go:54` (`jlsMaxAuthenticationCaptureBytes = 10 << 20`).
-pub(super) const MAX_CAPTURE_BYTES_PER_CONN: usize = 10 << 20;
-/// `jls_forwarder.go:57` (`jlsMaxAuthenticationCaptureBytesPerClient = 20 << 20`).
-pub(super) const MAX_CAPTURE_BYTES_PER_CLIENT: usize = 20 << 20;
-/// `jls_forwarder.go:58` (`jlsMaxAuthenticationCaptureBytesPerServer = 100 << 20`).
-pub(super) const MAX_CAPTURE_BYTES_PER_SERVER: usize = 100 << 20;
+/// How many captures, and how many camouflage flows, one socket holds, and one client
+/// address among them (`jls_forwarder.go:39-40,47-48`).
+pub(super) const MAX_TABLE_ENTRIES: usize = 256;
+pub(super) const MAX_TABLE_ENTRIES_PER_CLIENT: usize = 16;
+/// How much of an unauthenticated connection is kept to replay to `jls-upstream`; a whole
+/// datagram always fits.
+pub(super) const MAX_CAPTURE_BYTES: usize = 64 << 10;
 /// `jls-quic-go` `config.go:67` (`DefaultHandshakeIdleTimeout = 5 s`): how long an
 /// authenticating capture waits before sweeping to `jls-upstream` fallback.
 pub(super) const AUTH_CAPTURE_TTL: Duration = Duration::from_secs(5);
-/// `jls-quic-go` `connection.go:2369` & `config.go:67`: retention window for closed
-/// authenticated CIDs so trailing `CONNECTION_CLOSE` packets never leak to `jls-upstream`.
-pub(super) const AUTH_DRAIN_TTL: Duration = Duration::from_secs(5);
-/// Periodic background sweep cadence for expired captures and close permits.
+/// Periodic background sweep cadence for expired captures.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
-/// Per-flow upload queue depth for tentative and formal camouflage forwarders.
+/// Per-flow upload queue depth of a camouflage flow.
 pub(super) const FALLBACK_QUEUE: usize = 64;
 
 pub(super) const QUIC_V1_BYTES: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
@@ -95,9 +62,8 @@ pub(super) struct UpstreamTarget {
     pub(super) rate_limit: u64,
 }
 
-/// Connection-scoped authentication lease owned by `JlsQuicSession`.
-/// Dropping it (handshake failure, timeout, `accept_with` error, or normal close) immediately
-/// revokes local CID output permission while the stateless HMAC drain window absorbs trailing packets.
+/// Connection-scoped authentication lease owned by `JlsQuicSession`: while it lives, long
+/// headers under its server CID may leave and its original DCID stays quinn's.
 pub(super) struct AuthHandle {
     fwd: Arc<JlsForwarder>,
     orig_dcid: ConnectionId,
@@ -106,11 +72,7 @@ pub(super) struct AuthHandle {
 
 impl Drop for AuthHandle {
     fn drop(&mut self) {
-        lock(&self.fwd.state).release_authenticated(
-            self.orig_dcid,
-            self.initial_scid,
-            Instant::now(),
-        );
+        lock(&self.fwd.state).release_authenticated(self.orig_dcid, self.initial_scid);
     }
 }
 
@@ -120,8 +82,7 @@ pub(in crate::server) struct JlsForwarder {
     local_v6: bool,
     cx: Arc<InboundCx>,
     stop: CancellationToken,
-    authenticated_count: Arc<AtomicUsize>,
-    state: Arc<Mutex<ForwardState>>,
+    state: Mutex<ForwardState>,
 }
 
 impl JlsForwarder {
@@ -135,23 +96,12 @@ impl JlsForwarder {
         let mut key_bytes = [0u8; 32];
         rand::fill(&mut key_bytes[..]);
         let cid_mac_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
-        let authenticated_count = Arc::new(AtomicUsize::new(0));
-        let state = Arc::new_cyclic(|weak| {
-            Mutex::new(ForwardState::new(
-                weak.clone(),
-                upstream,
-                cid_mac_key,
-                authenticated_count.clone(),
-                Instant::now(),
-            ))
-        });
         let fwd = Arc::new(Self {
             raw: Arc::downgrade(raw),
             local_v6,
             cx: cx.clone(),
             stop: stop.clone(),
-            authenticated_count,
-            state,
+            state: Mutex::new(ForwardState::new(upstream, cid_mac_key)),
         });
         let sweeper = fwd.clone();
         cx.tasks.spawn(async move {
@@ -200,21 +150,17 @@ impl JlsForwarder {
             })
     }
 
-    /// Discards the claimed capture and installs a one-shot `(canonical_peer, client_scid)` close
-    /// permit for `Endpoint::initial_close` (fresh SCID after draining the endpoint's route).
-    pub(super) fn permit_rejected_close(&self, claim: CaptureClaim) {
-        lock(&self.state).permit_rejected_close(claim, Instant::now());
+    pub(super) fn discard_claimed(&self, claim: CaptureClaim) {
+        lock(&self.state).discard_claimed(claim);
     }
 
-    /// Activates formal camouflage forwarding for the claimed unauthenticated capture.
     pub(super) fn fallback_claimed(self: &Arc<Self>, claim: CaptureClaim) {
-        let job = lock(&self.state).fallback_claimed(claim, Instant::now());
+        let job = lock(&self.state).fallback_claimed(claim);
         if let Some(job) = job {
             self.spawn_forwarder(job);
         }
     }
 
-    /// Sweeps expired authenticating captures (sending them to fallback) and expired close permits.
     pub(super) fn sweep_expired(self: &Arc<Self>, now: Instant) {
         let jobs = lock(&self.state).sweep_expired(now);
         for job in jobs {
@@ -222,70 +168,45 @@ impl JlsForwarder {
         }
     }
 
-    /// Gates outgoing `quinn` packets before JLS authentication.
-    pub(super) fn allow_outgoing(&self, destination: SocketAddr, contents: &[u8]) -> bool {
+    /// Gates what quinn sends. A long header leaves only under an authenticated server CID.
+    /// A short header always leaves: quinn has 1-RTT keys only after authentication, and
+    /// [`JlsCidGenerator::validate`] keeps it from sending stateless resets.
+    pub(super) fn allow_outgoing(&self, contents: &[u8]) -> bool {
         let Some(&first) = contents.first() else {
             return false;
         };
-        if first & 0x80 != 0 {
-            let Some(hdr) = parse_raw_long_header(contents).filter(|h| {
-                h.version == u32::from_be_bytes(QUIC_V1_BYTES) && h.dcid.len() <= MAX_DCID_LEN
-            }) else {
-                return false;
-            };
-            let Ok(scid) = <[u8; LOCAL_CID_LEN]>::try_from(hdr.scid) else {
-                return false;
-            };
-            let mut guard = lock(&self.state);
-            guard.is_authenticated_cid(&scid)
-                || (first & 0xf0 == 0xc0
-                    && guard.take_close_permit(
-                        destination,
-                        ConnectionId::new(hdr.dcid),
-                        Instant::now(),
-                    ))
-        } else {
-            self.authenticated_count.load(Ordering::Acquire) > 0
+        if first & 0x80 == 0 {
+            return true;
         }
+        parse_raw_long_header(contents)
+            .filter(|h| {
+                h.version == u32::from_be_bytes(QUIC_V1_BYTES) && h.dcid.len() <= MAX_DCID_LEN
+            })
+            .and_then(|h| <[u8; LOCAL_CID_LEN]>::try_from(h.scid).ok())
+            .is_some_and(|scid| lock(&self.state).is_authenticated_cid(&scid))
     }
 
     /// Classifies one incoming UDP datagram (after GRO segment splitting).
-    pub(super) fn on_incoming(self: &Arc<Self>, peer: SocketAddr, data: &[u8]) -> IncomingAction {
-        let (action, job, evicted) =
-            classify_datagram(&mut lock(&self.state), peer, data, Instant::now());
-        if let Some(cancel) = evicted {
-            cancel.cancel();
-        }
+    pub(super) fn receive(self: &Arc<Self>, from: FlowPath, data: &[u8]) -> IncomingAction {
+        let (action, job) = classify_datagram(&mut lock(&self.state), from, data, Instant::now());
         if let Some(job) = job {
             self.spawn_forwarder(job);
         }
         action
     }
 
-    fn release_forward(&self, peer: SocketAddr, phase: &ForwardPhase) {
-        let _dropped_tx = {
-            let mut guard = lock(&self.state);
-            match phase {
-                ForwardPhase::Formal => guard.remove_fallback(peer),
-                ForwardPhase::Tentative { key, seq, .. } => guard.finish_tentative(key, *seq),
-            }
-        };
-    }
-
     fn spawn_forwarder(self: &Arc<Self>, mut job: SpawnJob) {
         let fwd = self.clone();
         self.cx.tasks.spawn(async move {
             if let Some(dst) = Address::parse(&job.upstream.addr) {
-                let mut udp =
-                    inner::dial_udp(&fwd.cx, dst.clone(), job.upstream.proxy, Some(job.peer));
+                let mut udp = inner::dial_udp(
+                    &fwd.cx,
+                    dst.clone(),
+                    job.upstream.proxy,
+                    Some(job.path.peer),
+                );
                 let mut up_limiter = UdpRateLimiter::new(job.upstream.rate_limit);
                 let mut down_limiter = UdpRateLimiter::new(job.upstream.rate_limit);
-
-                // Initial captured packets are replayed verbatim (`jls_forwarder.go:1116-1118`, `:1288-1290`).
-                for pkt in job.initial {
-                    udp.send(&pkt);
-                }
-                drop(job.initial_budget);
 
                 let idle = tokio::time::sleep(FORWARD_IDLE_TIMEOUT);
                 tokio::pin!(idle);
@@ -293,14 +214,21 @@ impl JlsForwarder {
                 loop {
                     tokio::select! {
                         _ = fwd.stop.cancelled() => break,
-                        _ = job.phase.cancelled() => break,
                         _ = &mut idle => break,
-                        maybe_up = job.rx.recv() => {
-                            let Some(pkt) = maybe_up else { break; };
+                        upload = job.rx.recv() => {
+                            let Some(upload) = upload else { break; };
                             idle.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
-                            if up_limiter.allow(pkt.0.len()) {
-                                udp.send(&pkt.0);
-                                job.phase.on_upload_submitted(&fwd.state, &pkt.1);
+                            match upload {
+                                Upload::Replay(prefix) => {
+                                    for pkt in prefix {
+                                        udp.send(&pkt);
+                                    }
+                                }
+                                Upload::Packet(pkt) => {
+                                    if up_limiter.allow(pkt.len()) {
+                                        udp.send(&pkt);
+                                    }
+                                }
                             }
                         }
                         maybe_down = udp.recv() => {
@@ -309,35 +237,24 @@ impl JlsForwarder {
                                 continue;
                             }
                             idle.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
-                            let allowed = down_limiter.allow(pkt.len());
-                            let sent = allowed && send_raw(&fwd.raw, fwd.local_v6, job.peer, &pkt).await.is_ok();
-                            match &job.phase {
-                                ForwardPhase::Formal => {
-                                    if allowed && !sent {
-                                        break;
-                                    }
-                                }
-                                ForwardPhase::Tentative { key, seq, .. } => {
-                                    match lock(&fwd.state).on_tentative_reply(
-                                        key,
-                                        *seq,
-                                        &pkt,
-                                        sent,
-                                        Instant::now(),
-                                    ) {
-                                        ReplyOutcome::Stay => {}
-                                        ReplyOutcome::Promoted => job.phase = ForwardPhase::Formal,
-                                        ReplyOutcome::Stop => break,
-                                    }
-                                }
+                            if down_limiter.allow(pkt.len())
+                                && send_raw(&fwd.raw, fwd.local_v6, job.path, &pkt).await.is_err()
+                            {
+                                break;
                             }
                         }
                     }
                 }
             }
-            fwd.release_forward(job.peer, &job.phase);
+            lock(&fwd.state).close_flow(job.path);
         });
     }
+}
+
+pub(super) enum Upload {
+    /// Retained packets, sent whole and unlimited (`jls_forwarder.go:1277-1292`).
+    Replay(Vec<Vec<u8>>),
+    Packet(Vec<u8>),
 }
 
 /// Custom stateless 16-byte `ConnectionIdGenerator` (8 B nonce + 8 B per-socket HMAC-SHA256)
@@ -371,50 +288,30 @@ impl ConnectionIdGenerator for JlsCidGenerator {
 #[cfg(test)]
 impl JlsForwarder {
     pub(super) fn authenticating_count(&self) -> usize {
-        lock(&self.state).authenticating.len()
+        lock(&self.state).capture_count()
     }
 
     pub(super) fn authenticating_bytes(&self) -> usize {
-        lock(&self.state).captured_bytes_total
-    }
-
-    pub(super) fn authenticating_overflow(&self, orig_dcid: ConnectionId) -> Option<bool> {
-        lock(&self.state)
-            .authenticating
-            .get(&orig_dcid)
-            .map(|f| f.packets.is_none())
+        lock(&self.state).capture_bytes()
     }
 
     pub(super) fn authenticated_count(&self) -> usize {
-        self.authenticated_count.load(Ordering::Acquire)
+        lock(&self.state).authenticated_count()
     }
 
-    pub(super) fn tentative_count(&self) -> usize {
-        lock(&self.state).tentatives.len()
+    pub(super) fn probe_count(&self) -> usize {
+        lock(&self.state).flow_count(false)
     }
 
     pub(super) fn fallback_count(&self) -> usize {
-        lock(&self.state).fallbacks.len()
+        lock(&self.state).flow_count(true)
     }
 
-    pub(super) fn client_count(&self) -> usize {
-        lock(&self.state).client_count()
-    }
-
-    pub(super) fn has_tentative(&self, peer: SocketAddr) -> bool {
-        let peer = super::classify::canonical_peer(peer);
-        lock(&self.state).tentatives.keys().any(|k| k.0 == peer)
+    pub(super) fn has_probe(&self, peer: SocketAddr) -> bool {
+        lock(&self.state).has_flow(peer, false)
     }
 
     pub(super) fn has_fallback(&self, peer: SocketAddr) -> bool {
-        lock(&self.state)
-            .fallbacks
-            .contains_key(&super::classify::canonical_peer(peer))
-    }
-
-    pub(super) fn has_close_permit(&self, peer: SocketAddr, client_scid: ConnectionId) -> bool {
-        lock(&self.state)
-            .close_permits
-            .contains_key(&(super::classify::canonical_peer(peer), client_scid))
+        lock(&self.state).has_flow(peer, true)
     }
 }

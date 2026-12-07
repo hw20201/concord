@@ -11,7 +11,7 @@ mod quic_runtime;
 mod rate;
 mod stats;
 
-pub(crate) use buffers::{BufferLease, Buffers, get_udp_buffer, reserve_bounded};
+pub(crate) use buffers::{Buffers, get_udp_buffer, reserve_bounded};
 // Concord: client policy validation stays in carrier-aware MorphKeys construction.
 pub(crate) use morph::{
     AuthenticatedPrelude, ClientPrelude, MorphKeys, MorphTcpStream, UdpRole, configure_morph_mtu,

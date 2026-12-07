@@ -118,7 +118,7 @@ async fn run(
 ) -> Result<ScriptResult, ScriptError> {
     let program = rig
         .runtime
-        .compile("test.js", source.as_bytes())
+        .compile("test.js", source.as_bytes(), 0)
         .map_err(|err| ScriptError(err.to_string()))?;
     tokio::time::timeout(Duration::from_secs(10), program.run(invocation))
         .await
@@ -126,19 +126,36 @@ async fn run(
 }
 
 #[tokio::test]
-async fn a_script_input_is_charged_to_the_pool_its_run_brings() {
+async fn a_text_body_that_is_not_utf_8_is_repaired_within_the_pool_its_run_brings() {
     let rig = rig();
-    let body = Some(Bytes::from(vec![b'a'; 3000]));
-    let mut invocation = response_invocation();
-    invocation.response.as_mut().unwrap().body.clone_from(&body);
-    invocation.input_pool = Some(crate::body_pool::BodyPool::new(2000));
-    assert!(run(&rig, "$done({})", invocation).await.is_err());
+    let with = |byte: u8, pool: &Arc<crate::body_pool::BodyPool>| {
+        let mut invocation = response_invocation();
+        invocation.response.as_mut().unwrap().body = Some(vec![byte; 1000].into());
+        invocation.input_pool = Some(pool.clone());
+        invocation
+    };
+    let small = crate::body_pool::BodyPool::new(2000);
+    let err = run(&rig, "$done({})", with(0xff, &small)).await;
+    assert_eq!(err.unwrap_err().0, "the MITM memory budget is full");
+    run(&rig, "$done({})", with(b'a', &small)).await.unwrap();
     let pool = crate::body_pool::BodyPool::new(1 << 16);
-    let mut invocation = response_invocation();
-    invocation.response.as_mut().unwrap().body = body;
-    invocation.input_pool = Some(pool.clone());
-    run(&rig, "$done({})", invocation).await.unwrap();
-    assert_eq!(pool.used(), 0);
+    run(&rig, "$done({})", with(0xff, &pool)).await.unwrap();
+    assert_eq!((small.used(), pool.used()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_body_over_the_runs_memory_limit_fails_the_script() {
+    let rig = rig();
+    for binary in [false, true] {
+        for (size, fits) in [(1000, true), (8 << 20, false)] {
+            let mut invocation = response_invocation();
+            invocation.binary_body = binary;
+            invocation.memory_limit = 4 << 20;
+            invocation.response.as_mut().unwrap().body = Some(vec![b'a'; size].into());
+            let outcome = run(&rig, "$done({})", invocation).await;
+            assert_eq!(outcome.is_ok(), fits, "{binary} {size}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -160,9 +177,91 @@ async fn a_response_script_sees_and_replaces_the_trailers_after_the_body() {
 }
 
 #[tokio::test]
+async fn full_header_mode_shows_trailers_as_entries_and_takes_them_back() {
+    let rig = rig();
+    let mut invocation = response_invocation();
+    invocation.full_header = true;
+    invocation.response.as_mut().unwrap().trailers = Some(headers(&[("grpc-status", &["0"])]));
+    let result = run(
+        &rig,
+        r"$done({trailers: [...$response.trailers, {field: 'grpc-message', value: $response.trailers[0].field}]})",
+        invocation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.trailers,
+        Some(headers(&[
+            ("Grpc-Status", &["0"]),
+            ("Grpc-Message", &["grpc-status"])
+        ]))
+    );
+}
+
+#[tokio::test]
+async fn an_unpaired_surrogate_reaches_the_host_replaced() {
+    let rig = rig();
+    let result = run(
+        &rig,
+        r"$done({headers: {'X-A': 'a\ud800'}, body: 'b\udc00'})",
+        request_invocation(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.header, Some(headers(&[("X-A", &["a\u{fffd}"])])));
+    assert_eq!(result.body.as_deref(), Some("b\u{fffd}".as_bytes()));
+    let bare = run(&rig, r"$done('\ud800')", response_invocation())
+        .await
+        .unwrap();
+    assert_eq!(bare.body.as_deref(), Some("\u{fffd}".as_bytes()));
+}
+
+#[tokio::test]
+async fn holes_and_a_status_out_of_range_leave_the_result_readable() {
+    let rig = rig();
+    let result = run(
+        &rig,
+        r"
+        const values = ['1', '2', '3'];
+        delete values[1];
+        $done({url: $request.url, headers: {'X-A': values}, response: {status: 1e300, headers: {'X-B': values}}});
+        ",
+        request_invocation(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.header, Some(headers(&[("X-A", &["1", "3"])])));
+    let answer = result.response.unwrap();
+    assert_eq!(answer.status, 0);
+    assert_eq!(answer.header, headers(&[("X-B", &["1", "3"])]));
+    let top = run(
+        &rig,
+        "$done({status: -1e300, body: 'b'})",
+        response_invocation(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((top.status, top.body.as_deref()), (0, Some(&b"b"[..])));
+}
+
+#[tokio::test]
+async fn an_unreadable_result_is_not_quoted_back() {
+    let rig = rig();
+    let failed = run(
+        &rig,
+        r#"JSON.stringify = () => '{"status":"k6mark"}'; $done({});"#,
+        request_invocation(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failed.0, "the script's result is unreadable");
+}
+
+#[tokio::test]
 async fn a_notification_carries_the_url_each_app_names_it_by() {
     let rig = rig();
     let posted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let said = crate::testing::Diagnostics::installed();
     let mut invocation = request_invocation();
     invocation.name = "notes".into();
     invocation.notify = Some({
@@ -177,12 +276,16 @@ async fn a_notification_carries_the_url_each_app_names_it_by() {
         $notification.post('a', '', '', {openUrl: 'https://a.test/3'});
         $notification.post('a', '', '', 'https://a.test/4');
         $notification.post(1, null);
+        $notification.post('k7mark', 'k7mark', 'k7mark');
         $done({});
         "#,
         invocation,
     )
     .await
     .unwrap();
+    let said = said.text();
+    assert!(said.contains("notes posted a notification"), "{said}");
+    assert!(!said.contains("k7mark"), "{said}");
     let posted = lock(&posted);
     let urls: Vec<&str> = posted.iter().map(|notice| notice.url.as_str()).collect();
     assert_eq!(
@@ -192,6 +295,7 @@ async fn a_notification_carries_the_url_each_app_names_it_by() {
             "https://a.test/2",
             "https://a.test/3",
             "https://a.test/4",
+            "",
             ""
         ]
     );
@@ -402,6 +506,28 @@ async fn a_task_returns_its_value_and_logs_to_the_console() {
 }
 
 #[tokio::test]
+async fn a_long_console_line_is_cut_where_the_script_cannot_reach() {
+    let rig = rig();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let mut invocation = ScriptInvocation::base(Arc::new(Loopback(None)));
+    invocation.console = Some(Arc::new(move |line| lock(&sink).push(line.to_string())));
+    let source = "String.prototype.slice = function () { return String(this); }; \
+        console.log('é'.repeat(5000)); console.log('😀'.repeat(5000)); \
+        console.log('a\\uD800b'); console.log('\\uDC00'.repeat(5000)); $done({})";
+    run(&rig, source, invocation).await.unwrap();
+    assert_eq!(
+        *lock(&lines),
+        [
+            format!("{}…", "é".repeat(4096)),
+            format!("{}…", "😀".repeat(4096)),
+            "a\u{FFFD}b".to_string(),
+            format!("{}…", "\u{FFFD}".repeat(4096)),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn timers_and_promises_run_before_done() {
     let rig = rig();
     let result = run(
@@ -443,7 +569,11 @@ async fn failures_name_what_went_wrong() {
             .expect_err(source);
         assert!(err.0.contains(want), "{source}: {}", err.0);
     }
-    let err = rig.runtime.compile("bad.js", b"function (").err().unwrap();
+    let err = rig
+        .runtime
+        .compile("bad.js", b"function (", 0)
+        .err()
+        .unwrap();
     assert!(err.to_string().contains("SyntaxError"), "{err}");
     assert!(
         run(&rig, "throw 1; $done({})", request_invocation())
@@ -464,7 +594,10 @@ async fn failures_name_what_went_wrong() {
 #[tokio::test]
 async fn a_runaway_script_is_stopped_when_its_future_is_dropped() {
     let rig = rig();
-    let program = rig.runtime.compile("loop.js", b"while (true) {}").unwrap();
+    let program = rig
+        .runtime
+        .compile("loop.js", b"while (true) {}", 0)
+        .unwrap();
     let outcome = tokio::time::timeout(
         Duration::from_millis(300),
         program.run(request_invocation()),
@@ -476,6 +609,7 @@ async fn a_runaway_script_is_stopped_when_its_future_is_dropped() {
         .compile(
             "memory.js",
             b"const a = []; while (true) a.push(new Array(100000).fill(1));",
+            0,
         )
         .unwrap();
     let mut invocation = request_invocation();
@@ -495,6 +629,8 @@ async fn text_encoding_and_base64_helpers() {
         r#"
         const bytes = new TextEncoder().encode('héllo \u{1F600}');
         const back = new TextDecoder().decode(bytes);
+        if (new TextEncoder().encode('\uD800').join() !== '239,191,189') throw new Error('surrogate');
+        if (new TextDecoder().decode(new Uint8Array([0xE0, 0x80])) !== '\uFFFD\uFFFD') throw new Error('replacement');
         const u = new URL('https://a.test:8443/p?x=1&y=2');
         let strict = 'ok';
         try { new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([255])); } catch (e) { strict = e.name; }
@@ -575,7 +711,7 @@ async fn http_client_requests_go_through_the_dial() {
         $httpClient.post({url: 'http://remote.test/p?q=1', headers: {'X-Mine': 'yes'}, body: {a: 1}}, function received(error, response, body) {
           'use strict';
           if (error) return $done({error});
-          const receiver = this?.callback === received && this.binary === false;
+          const receiver = this?.callback === received;
           $httpClient.get({url: 'http://remote.test/b', 'binary-mode': true}, (e2, r2, b2) => {
             $done({status: response.status, body, seen: response.headers['x-seen'], binary: b2 instanceof Uint8Array, length: b2.length, receiver});
           });
@@ -599,8 +735,21 @@ async fn http_client_requests_go_through_the_dial() {
 }
 
 #[tokio::test]
-async fn http_client_refuses_a_response_the_shared_pool_cannot_collect_or_encode() {
-    let server = start_server(false, &[], Arc::new(|_| Reply::ok(&"a".repeat(3000)))).await;
+async fn http_client_refuses_a_response_the_shared_pool_cannot_collect_or_repair() {
+    let server = start_server(
+        false,
+        &[],
+        Arc::new(|_| {
+            let mut body = vec![b'a'; 2999];
+            body.push(0xff);
+            Reply {
+                status: 200,
+                headers: Vec::new(),
+                body,
+            }
+        }),
+    )
+    .await;
     let rig = rig();
     let script = r#"
         $httpClient.get('http://remote.test/', (error, response, body) => {
@@ -701,6 +850,181 @@ async fn http_client_only_decodes_implicit_gzip_within_the_pool_budget() {
 }
 
 #[tokio::test]
+async fn a_request_refused_as_it_is_sent_takes_no_slot() {
+    let rig = rig();
+    let result = run(
+        &rig,
+        r#"
+        let refused = 0;
+        for (let i = 0; i < 20; i++) {
+          try { $httpClient.post({url: 'http://nowhere.test/', body: '\uD800'}); } catch (e) { refused++; }
+        }
+        $httpClient.get('http://nowhere.test/', () => $done([refused]));
+        "#,
+        ScriptInvocation::base(Arc::new(Loopback(None))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(String::from_utf8(result.value).unwrap(), "[20]");
+}
+
+#[tokio::test]
+async fn requests_sent_from_an_options_getter_count_toward_the_limit() {
+    let rig = rig();
+    let result = run(
+        &rig,
+        r#"
+        let refused = [];
+        const send = (options) => {
+          try { $httpClient.get(options, () => {}); } catch (e) { refused.push(e.message); }
+        };
+        const url = 'http://nowhere.test/';
+        send({ get url() { for (let i = 0; i < 20; i++) send(url); return url; } });
+        $done(refused);
+        "#,
+        ScriptInvocation::base(Arc::new(Loopback(None))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(result.value).unwrap(),
+        r#"["more than 20 requests are running"]"#
+    );
+}
+
+#[tokio::test]
+async fn timers_set_while_a_delay_is_converted_count_toward_the_limit() {
+    let rig = rig();
+    let result = run(
+        &rig,
+        r#"
+        let refused = [];
+        const arm = (delay) => {
+          try { setTimeout(() => {}, delay); } catch (e) { refused.push(e.message); }
+        };
+        arm({ valueOf: () => { for (let i = 0; i < 64; i++) arm(1000); return 1000; } });
+        $done(refused);
+        "#,
+        ScriptInvocation::base(Arc::new(Loopback(None))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(result.value).unwrap(),
+        r#"["more than 64 timers are pending"]"#
+    );
+}
+
+#[tokio::test]
+async fn a_script_that_replaces_math_min_still_arms_no_more_than_the_limit() {
+    let rig = rig();
+    let result = run(
+        &rig,
+        r#"
+        Math.min = () => 1e300;
+        let armed = 0, refused = 0;
+        for (let i = 0; i < 70; i++) {
+          try { setTimeout(() => {}, 1000); armed++; } catch (e) { refused++; }
+        }
+        $done([armed, refused]);
+        "#,
+        ScriptInvocation::base(Arc::new(Loopback(None))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(String::from_utf8(result.value).unwrap(), "[64,6]");
+}
+
+#[tokio::test]
+async fn a_delay_that_is_no_number_or_negative_fires_at_once_and_an_endless_one_waits() {
+    let rig = rig();
+    let result = run(
+        &rig,
+        r#"
+        const fired = [];
+        setTimeout(() => fired.push('endless'), Infinity);
+        setTimeout(() => fired.push('none'), 'soon');
+        setTimeout(() => fired.push('negative'), -5);
+        setTimeout(() => $done(fired), 20);
+        "#,
+        ScriptInvocation::base(Arc::new(Loopback(None))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(result.value).unwrap(),
+        r#"["none","negative"]"#
+    );
+}
+
+#[tokio::test]
+async fn clearing_a_timer_converts_its_id_once() {
+    let rig = rig();
+    let result = run(
+        &rig,
+        r#"
+        let reads = 0;
+        const kept = setTimeout(() => $done(['kept']), 20);
+        const dropped = setTimeout(() => {}, 50);
+        clearTimeout({ valueOf: () => (reads++ ? kept : dropped) });
+        "#,
+        ScriptInvocation::base(Arc::new(Loopback(None))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(String::from_utf8(result.value).unwrap(), r#"["kept"]"#);
+}
+
+#[tokio::test]
+async fn http_client_errors_do_not_repeat_the_url() {
+    let server = start_server(
+        false,
+        &[],
+        Arc::new(|seen| {
+            let location = match seen.path.as_str() {
+                "/scheme" => "ftp://user:secret@remote.test/",
+                _ => "http://user:secret@[broken",
+            };
+            Reply {
+                status: 302,
+                headers: vec![("Location".to_string(), location.to_string())],
+                body: Vec::new(),
+            }
+        }),
+    )
+    .await;
+    let rig = rig();
+    let mut invocation = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
+    invocation.max_body_size = 1 << 20;
+    let result = run(
+        &rig,
+        r#"
+        const urls = ['http://user:secret@[broken', 'ftp://user:secret@remote.test/',
+          'http://remote.test/scheme', 'http://remote.test/broken'];
+        const errors = [];
+        const next = () => {
+          if (errors.length === urls.length) return $done(errors);
+          $httpClient.get(urls[errors.length], (error) => { errors.push(error); next(); });
+        };
+        next();
+        "#,
+        invocation,
+    )
+    .await
+    .unwrap();
+    let errors: Vec<String> = serde_json::from_slice(&result.value).unwrap();
+    assert_eq!(
+        errors,
+        [
+            "invalid URL: invalid IPv6 address",
+            "not an http or https URL",
+            "not an http or https URL",
+            "invalid redirect location: invalid IPv6 address",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn http_client_errors_reach_the_callback() {
     let rig = rig();
     let result = run(
@@ -708,7 +1032,7 @@ async fn http_client_errors_reach_the_callback() {
         r#"
         $httpClient.get({'url': 'http://nowhere.test/', 'binary-mode': true}, function failed(error, response, body) {
           'use strict';
-          $done({error: typeof error, receiver: this?.callback === failed && this.binary === true,
+          $done({error: typeof error, receiver: this?.callback === failed,
                  empty: response === undefined && body === undefined});
         });
         "#,
@@ -895,6 +1219,7 @@ async fn one_program_runs_concurrently() {
         .compile(
             "double.js",
             b"const n = Number($request.id); setTimeout(() => $done({url: 'https://example.test/' + (n * 2)}), 5);",
+            0,
         )
         .unwrap();
     let runs = (0..16).map(|i| {
@@ -993,7 +1318,7 @@ async fn a_run_sees_nothing_an_earlier_run_of_the_same_script_left() {
         new Promise(() => {});
         $done({ body: seen });
     "#;
-    let program = rig.runtime.compile("t", source).unwrap();
+    let program = rig.runtime.compile("t", source, 0).unwrap();
     for _ in 0..3 {
         let result = program.run(request_invocation()).await.unwrap();
         assert_eq!(
@@ -1029,13 +1354,10 @@ async fn run_phases() {
     let eval = |ctx: &rquickjs::Ctx<'_>, source: &str| {
         ctx.eval::<rquickjs::Value<'_>, _>(source).unwrap();
     };
-    let input = serde_json::to_string(
-        &super::run::build_input(&request_invocation(), &input_pool())
-            .unwrap()
-            .text,
-    )
-    .unwrap();
-    let natives = format!("globalThis.__native = {{ input: () => {input} }};");
+    let input = super::run::build_input(&request_invocation()).unwrap();
+    let input = serde_json::to_string(&input).unwrap();
+    let natives =
+        format!("globalThis.__native = {{ input: () => {input}, body: () => undefined }};");
     let shared = Runtime::new().unwrap();
     let phases = [
         (
@@ -1069,12 +1391,12 @@ async fn run_phases() {
             }),
         ),
     ];
-    let compiled = super::bytecode::prelude(false, 16 << 20).unwrap();
+    let compiled = super::bytecode::prelude(false).unwrap();
     let from_bytecode = timed(rounds, || {
         let context = Context::full(&shared).unwrap();
         context.with(|ctx| {
             eval(&ctx, &natives);
-            super::bytecode::run(&ctx, &compiled).unwrap();
+            super::bytecode::run(&ctx, compiled).unwrap();
         });
     });
     let fresh_runtime_bytecode = timed(rounds, || {
@@ -1082,14 +1404,14 @@ async fn run_phases() {
         let context = Context::full(&runtime).unwrap();
         context.with(|ctx| {
             eval(&ctx, &natives);
-            super::bytecode::run(&ctx, &compiled).unwrap();
+            super::bytecode::run(&ctx, compiled).unwrap();
         });
     });
     println!("MM-PHASE bytecode size: {} bytes", compiled.len());
     println!("MM-PHASE polyfill and prelude from bytecode, runtime reused: {from_bytecode:.1} us");
     println!("MM-PHASE the same in a fresh runtime: {fresh_runtime_bytecode:.1} us");
     let rig = rig();
-    let program = rig.runtime.compile("t", b"$done({})").unwrap();
+    let program = rig.runtime.compile("t", b"$done({})", 0).unwrap();
     let mut whole = Vec::new();
     for _ in 0..rounds {
         let started = Instant::now();
@@ -1106,23 +1428,6 @@ async fn run_phases() {
 }
 
 #[test]
-fn the_input_is_charged_before_it_holds_a_body() {
-    let mut invocation = request_invocation();
-    invocation.binary_body = true;
-    if let Some(request) = invocation.request.as_mut() {
-        request.body = Some(vec![7; 3000].into());
-    }
-    let small = crate::body_pool::BodyPool::new(2000);
-    assert!(super::run::build_input(&invocation, &small).is_err());
-    let pool = crate::body_pool::BodyPool::new(1 << 16);
-    let input = super::run::build_input(&invocation, &pool).unwrap();
-    let written = input.text.len();
-    assert!(pool.used() >= written, "{} < {written}", pool.used());
-    drop(input);
-    assert_eq!(pool.used(), 0);
-}
-
-#[test]
 fn build_input_serializes_request_response_and_optional_fields() {
     let mut inv = response_invocation();
     inv.event = Some(ScriptEvent {
@@ -1134,7 +1439,7 @@ fn build_input_serializes_request_response_and_optional_fields() {
     inv.response.as_mut().unwrap().trailers = Some(headers(&[("Grpc-Status", &["0"])]));
 
     let parsed: serde_json::Value =
-        serde_json::from_str(&super::run::build_input(&inv, &input_pool()).unwrap().text).unwrap();
+        serde_json::from_str(&super::run::build_input(&inv).unwrap()).unwrap();
     assert_eq!(parsed["name"], "test");
     assert_eq!(parsed["kind"], "http-response");
     assert_eq!(parsed["event"], "network-changed");
@@ -1145,66 +1450,28 @@ fn build_input_serializes_request_response_and_optional_fields() {
     assert_eq!(parsed["request"]["path"], "/a?b=1");
     assert_eq!(parsed["response"]["status"], 200);
     assert_eq!(
-        parsed["response"]["body"],
-        serde_json::json!({"s": r#"{"ad":true,"items":[1,2]}"#})
-    );
-    assert_eq!(
         parsed["response"]["trailers"]["Grpc-Status"],
         serde_json::json!(["0"])
     );
-
-    inv.binary_body = true;
-    inv.response.as_mut().unwrap().body = Some(Bytes::from_static(&[1, 2, 3]));
-    let bin: serde_json::Value =
-        serde_json::from_str(&super::run::build_input(&inv, &input_pool()).unwrap().text).unwrap();
-    assert_eq!(bin["response"]["body"], serde_json::json!({"b": "AQID"}));
 }
 
 #[tokio::test]
-async fn batch_compile_matches_single_compile_and_isolates_scripts() {
+async fn a_script_that_cannot_run_is_refused_at_load_and_programs_share_no_globals() {
     let rig = rig();
-    let scripts = [
-        (
-            "a.js",
-            "var g = 1; globalThis.leaked = 42; const X = 1; let Y = 2; $done({});",
-        ),
-        (
-            "b.js",
-            "const X = 99; let Y = 100; $done({body: typeof globalThis.leaked});",
-        ),
-        ("c.js", "function broken( {"),
-        ("d.js", "const DUP = 1; const DUP = 2;"),
-        ("e.js", "const X = 3; $done({body: 'ok'});"),
-        ("f.js", "invalid *** syntax"),
-    ];
-    let singles: Vec<Result<(), String>> = scripts
-        .iter()
-        .map(|(name, source)| {
-            rig.runtime
-                .compile(name, source.as_bytes())
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        })
-        .collect();
-    let mut batch = rig
-        .runtime
-        .batch()
-        .expect("QuickJs provides a compile batch");
-    let mut compiled_b = None;
-    for ((name, source), single) in scripts.into_iter().zip(singles) {
-        let batched = batch.compile(name, source.as_bytes());
-        match (single, batched) {
-            (Ok(()), Ok(prog)) => {
-                if name == "b.js" {
-                    compiled_b = Some(prog);
-                }
-            }
-            (Err(a), Err(b)) => assert_eq!(a, b.to_string(), "{name}"),
-            (a, b) => panic!("{name}: single={} batch={}", a.is_ok(), b.is_ok()),
-        }
+    let compile = |source: &str| rig.runtime.compile("s.js", source.as_bytes(), 16 << 20);
+    for source in [
+        "function broken( {",
+        "const DUP = 1; const DUP = 2;",
+        "invalid *** syntax",
+        "return $done({});",
+    ] {
+        let err = compile(source).err().expect(source);
+        assert!(err.to_string().contains("SyntaxError"), "{source}: {err}");
     }
-    drop(batch);
-    let result = compiled_b.unwrap().run(request_invocation()).await.unwrap();
+    let first = compile("globalThis.leaked = 42; const X = 1; $done({});").unwrap();
+    let second = compile("const X = 99; $done({body: typeof globalThis.leaked});").unwrap();
+    first.run(request_invocation()).await.unwrap();
+    let result = second.run(request_invocation()).await.unwrap();
     assert_eq!(result.body.as_deref(), Some(&b"undefined"[..]));
 }
 
@@ -1414,8 +1681,8 @@ async fn http_client_cross_origin_redirect_strips_credentials_and_custom_headers
     }
 }
 
-#[test]
-fn quickjs_syntax_check_serializes_outside_pool_and_enforces_candidate_memory_limit() {
+#[tokio::test]
+async fn a_compile_waits_its_turn_outside_the_pool_and_stays_within_its_limit() {
     use crate::limits::ScriptPool;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1423,54 +1690,50 @@ fn quickjs_syntax_check_serializes_outside_pool_and_enforces_candidate_memory_li
     let trust = Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new())));
     let js = QuickJs::new(home, trust);
 
-    // Syntax check with tight candidate single-slot limit fails OOM rather than running unbounded.
     let big_src = format!("const s = \"{}\"; $done({{}});", "a".repeat(256 * 1024));
-    let mut tiny_batch = js.batch_with_limit(16 * 1024).unwrap();
-    assert!(
-        tiny_batch.compile("big.js", big_src.as_bytes()).is_err(),
-        "syntax check must enforce candidate single-slot memory limit"
-    );
-    drop(tiny_batch);
+    assert!(js.compile("big.js", big_src.as_bytes(), 32 * 1024).is_err());
+    assert!(js.compile("big.js", big_src.as_bytes(), 16 << 20).is_ok());
 
-    // Cold-cache bytecode compilation enforces `memory_limit` (removing set_memory_limit makes
-    // this fail immediately).
-    assert!(
-        super::bytecode::compile(&big_src, 32 * 1024).is_err(),
-        "cold bytecode compile must fail under tight 32 KiB limit"
-    );
-    assert!(
-        super::bytecode::compile(&big_src, 16 << 20).is_ok(),
-        "cold bytecode compile succeeds with 16 MiB limit"
-    );
-
-    // Compile gate is outside the live execution ScriptPool: holding every execution slot does
-    // not block config-time syntax checks.
+    // A load does not take an execution slot.
     let pool = ScriptPool::new(16 << 20, 1);
-    let held = pool.try_enter().expect("acquire sole slot");
-    let mut batch1 = js.batch_with_limit(16 << 20).unwrap();
-    assert!(batch1.compile("ok.js", b"$done({});").is_ok());
+    let held = pool.enter(Duration::ZERO).await.expect("acquire sole slot");
+    assert!(js.compile("ok.js", b"$done({});", 16 << 20).is_ok());
 
-    // A second concurrent syntax-check batch serializes on the dedicated compile mutex until
-    // batch1 is dropped.
+    let turn = lock(&super::COMPILING);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let js2 = js.clone();
     let waiter = std::thread::spawn(move || {
-        let mut batch2 = js2.batch_with_limit(16 << 20).unwrap();
-        let res = batch2.compile("ok2.js", b"$done({});").is_ok();
-        let _ = done_tx.send(res);
+        let ok = js2.compile("ok2.js", b"$done({});", 16 << 20).is_ok();
+        let _ = done_tx.send(ok);
     });
     assert!(
         done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
-        "second compile must wait while first compile holds the compile mutex"
+        "a second compile waits for the first"
     );
-    drop(batch1);
-    assert!(
-        done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        "second compile proceeds once first batch releases the compile mutex"
-    );
+    drop(turn);
+    assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
     waiter.join().unwrap();
     drop(held);
     assert_eq!(pool.in_flight_bytes(), 0);
+}
+
+#[test]
+fn a_compile_given_no_limit_takes_the_default_script_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let trust = Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new())));
+    let mut js = QuickJs::new(home, trust);
+    Arc::get_mut(&mut js).unwrap().default_memory_limit = 1 << 20;
+
+    let source = format!("const s = \"{}\"; $done({{}});", "a".repeat(4 << 20));
+    let refusal = |limit| {
+        js.compile("big.js", source.as_bytes(), limit)
+            .err()
+            .map(|e| e.0)
+    };
+    assert!(js.compile("ok.js", b"$done({});", 0).is_ok());
+    assert!(refusal(1 << 20).is_some());
+    assert_eq!(refusal(0), refusal(1 << 20));
 }
 
 #[tokio::test]
@@ -1484,7 +1747,7 @@ async fn quickjs_cancel_holds_script_permit_until_runtime_thread_exits() {
         Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new()))),
     );
     let program = js
-        .compile("hold.js", b"console.log('hold'); $done({});")
+        .compile("hold.js", b"console.log('hold'); $done({});", 0)
         .unwrap();
 
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -1614,16 +1877,13 @@ async fn http_client_gives_up_on_a_stalled_tls_handshake_at_its_timeout() {
 fn http_client_reads_a_timeout_below_300_as_seconds_and_from_300_as_milliseconds() {
     let runtime = rquickjs::Runtime::new().unwrap();
     let context = rquickjs::Context::full(&runtime).unwrap();
-    let input = serde_json::to_string(
-        &super::run::build_input(&request_invocation(), &input_pool())
-            .unwrap()
-            .text,
-    )
-    .unwrap();
+    let input = super::run::build_input(&request_invocation()).unwrap();
+    let input = serde_json::to_string(&input).unwrap();
     let sent: Vec<String> = context.with(|ctx| {
         let natives = format!(
             "globalThis.sent = []; \
-             globalThis.__native = {{ input: () => {input}, http: (id, json) => sent.push(json) }};"
+             globalThis.__native = {{ input: () => {input}, body: () => undefined, \
+             http: (id, json) => sent.push(json) }};"
         );
         ctx.eval::<(), _>(natives).unwrap();
         ctx.eval::<(), _>(super::run::POLYFILL).unwrap();
@@ -1636,7 +1896,12 @@ fn http_client_reads_a_timeout_below_300_as_seconds_and_from_300_as_milliseconds
     });
     let timeouts: Vec<u128> = sent
         .iter()
-        .map(|json| super::run::fetch_of(json).unwrap().timeout.as_millis())
+        .map(|json| {
+            super::run::fetch_of(json, None)
+                .unwrap()
+                .timeout
+                .as_millis()
+        })
         .collect();
     assert_eq!(timeouts, [299_000, 300, 5000, 5000, 5000, 5000]);
 }
@@ -1685,6 +1950,20 @@ async fn http_client_turns_only_a_post_into_a_get_on_301_and_302() {
     }
 }
 
-fn input_pool() -> std::sync::Arc<crate::body_pool::BodyPool> {
-    crate::body_pool::BodyPool::new(1 << 20)
+#[test]
+fn bytes_copied_out_of_the_engine_are_those_of_the_view_alone() {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    context.with(|ctx| {
+        let copied = |source: &str| {
+            let array: rquickjs::TypedArray<'_, u8> = ctx.eval(source).unwrap();
+            super::bytecode::copy_bytes(&array)
+        };
+        assert_eq!(
+            copied("new Uint8Array([1, 2, 3, 4, 5]).subarray(1, 4)"),
+            [2, 3, 4]
+        );
+        let detached = "const whole = new Uint8Array([7, 7]); whole.buffer.transfer(); whole";
+        assert!(copied(detached).is_empty());
+    });
 }

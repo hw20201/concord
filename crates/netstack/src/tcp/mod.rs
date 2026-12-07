@@ -18,7 +18,7 @@ use crate::cc::{Congestion, Controller, Rtt};
 use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{
-    FLAG_ACK, FLAG_RST, FLAG_SYN, IPV4_HEADER, IPV6_HEADER, L4Checksum, MAX_SACK_BLOCKS,
+    FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, IPV4_HEADER, IPV6_HEADER, L4Checksum, MAX_SACK_BLOCKS,
     TCP_HEADER, TcpOptions, TcpSegment,
 };
 use rate::{Delivery, Stamp};
@@ -164,13 +164,6 @@ const TIME_WAIT: u64 = 5_000_000;
 const ORPHAN_TIMEOUT: u64 = 60_000_000;
 const DEFAULT_MSS: u32 = 536;
 const MIN_MSS: u32 = 48;
-
-/// What `input` did that the engine has to act on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Event {
-    pub established: bool,
-    pub closed: bool,
-}
 
 /// Wakers collected while the shared state is locked, woken after it is released.
 #[derive(Default)]
@@ -483,6 +476,16 @@ impl Tcb {
         self.state == State::Established && self.ooo.is_empty() && self.peer_fin.is_none()
     }
 
+    /// A timestamp older than the one last taken, which PAWS refuses (sing-tun
+    /// `stack_go_tcp_input.go:291-293`).
+    pub fn stale_timestamp(&self, seg: &TcpSegment<'_>) -> bool {
+        self.ts_ok
+            && seg
+                .options
+                .timestamp
+                .is_some_and(|(value, _)| (value.wrapping_sub(self.ts_recent) as i32) < 0)
+    }
+
     pub fn rcv_nxt(&self) -> Seq {
         self.rcv_nxt
     }
@@ -565,6 +568,7 @@ impl Tcb {
         clippy::too_many_arguments,
         reason = "input's arguments plus receive payload fact"
     )]
+    /// True when `seg` completed the handshake.
     pub fn input<'a>(
         &mut self,
         seg: &TcpSegment<'a>,
@@ -574,32 +578,39 @@ impl Tcb {
         pool: &ChunkPool,
         wakes: &mut Wakes,
         gather: &mut Gather<'a>,
-    ) -> Event {
-        let mut event = Event::default();
+    ) -> bool {
         match self.state {
-            State::Closed => return event,
-            State::SynSent => {
-                self.input_syn_sent(seg, now, state, wakes, &mut event);
-                return event;
+            State::Closed => return false,
+            State::SynSent => return self.input_syn_sent(seg, now, state, wakes),
+            // sing-tun `inputTombstone` (`stack_go_tcp_input.go:331-343`).
+            State::TimeWait => {
+                if seg.has(FLAG_RST) {
+                    self.close(state, wakes, None);
+                } else if seg.has(FLAG_FIN) {
+                    self.ack_now = true;
+                }
+                return false;
             }
             State::SynReceived if seg.is_syn() => {
                 if Seq(seg.seq) + 1 == self.rcv_nxt {
                     self.syn_pending = true;
                 }
-                return event;
+                return false;
             }
             _ => {}
         }
+        if !seg.has(FLAG_RST) && !seg.has(FLAG_SYN) {
+            self.record_duplicate(Seq(seg.seq), payload.total_len() as u32);
+        }
+        if !seg.has(FLAG_RST) && self.stale_timestamp(seg) {
+            self.ack_now = true;
+            return false;
+        }
         if !self.acceptable(seg, payload) {
             if !seg.has(FLAG_RST) {
-                let total = payload.total_len();
-                let end = Seq(seg.seq) + total as u32;
-                if total > 0 && end.le(self.rcv_nxt) {
-                    self.dsack = Some((Seq(seg.seq), end));
-                }
                 self.ack_now = true;
             }
-            return event;
+            return false;
         }
         self.last_recv = now;
         if seg.has(FLAG_RST) {
@@ -610,43 +621,48 @@ impl Tcb {
                     io::ErrorKind::ConnectionReset
                 };
                 self.close(state, wakes, Some(kind));
-                event.closed = true;
             } else {
                 self.ack_now = true;
             }
-            return event;
-        }
-        if seg.has(FLAG_SYN) {
-            self.ack_now = true;
-            return event;
-        }
-        if !seg.has(FLAG_ACK) {
-            return event;
+            return false;
         }
         if self.ts_ok
             && let Some((value, _)) = seg.options.timestamp
-            && Seq(seg.seq).le(self.rcv_nxt)
+            && Seq(seg.seq).le(self.ack_sent)
         {
             self.ts_recent = value;
         }
+        if seg.has(FLAG_SYN) {
+            self.ack_now = true;
+            return false;
+        }
+        if !seg.has(FLAG_ACK) {
+            return false;
+        }
+        let mut established = false;
         if self.state == State::SynReceived {
+            // `lt` first: half the sequence space off counts as behind.
+            if Seq(seg.ack).lt(self.iss + 1) {
+                self.abort(state, wakes, io::ErrorKind::ConnectionReset);
+                return false;
+            }
             if Seq(seg.ack) != self.iss + 1 {
-                self.reset_pending = true;
-                return event;
+                self.ack_now = true;
+                return false;
             }
             self.snd_una = self.iss + 1;
             self.snd_nxt = self.snd_nxt.max(self.snd_una);
             self.state = State::Established;
             self.syn_pending = false;
             self.on_established(now, state);
-            event.established = true;
+            established = true;
         }
-        let outcome = self.process_ack(seg, payload, now, state, pool, wakes, &mut event);
+        let outcome = self.process_ack(seg, payload, now, state, pool, wakes);
         if outcome == AckOutcome::DropSegment || self.state == State::Closed {
-            return event;
+            return established;
         }
-        self.process_data(seg, payload, now, state, pool, wakes, &mut event, gather);
-        event
+        self.process_data(seg, payload, now, state, pool, wakes, gather);
+        established
     }
 
     fn on_established(&mut self, now: u64, state: &mut SharedState) {
@@ -667,23 +683,21 @@ impl Tcb {
         now: u64,
         state: &mut SharedState,
         wakes: &mut Wakes,
-        event: &mut Event,
-    ) {
+    ) -> bool {
         if seg.has(FLAG_ACK) && Seq(seg.ack) != self.iss + 1 {
             if !seg.has(FLAG_RST) {
                 self.reset_pending = true;
             }
-            return;
+            return false;
         }
         if seg.has(FLAG_RST) {
             if seg.has(FLAG_ACK) {
                 self.close(state, wakes, Some(io::ErrorKind::ConnectionRefused));
-                event.closed = true;
             }
-            return;
+            return false;
         }
         if !seg.has(FLAG_SYN) || !seg.has(FLAG_ACK) {
-            return;
+            return false;
         }
         self.negotiate(&seg.options);
         self.initialize_receive_window(Seq(seg.seq) + 1);
@@ -698,7 +712,7 @@ impl Tcb {
         self.on_established(now, state);
         self.ack_now = true;
         wakes.add(state.wake_writer());
-        event.established = true;
+        true
     }
 
     fn acceptable(&self, seg: &TcpSegment<'_>, payload: RecvPayload<'_>) -> bool {

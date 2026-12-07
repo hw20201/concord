@@ -9,11 +9,11 @@ fn default_config_is_disabled_and_policy_selection_matches_upstream() {
     assert_eq!(
         ActivePolicy::select(cfg, || {
             probed = true;
-            AvailableSupport::Supported
+            true
         }),
         PolicyResolution::Disable
     );
-    assert!(!probed, "disabled config must not probe available_support");
+    assert!(!probed, "disabled config must not probe available memory");
 
     let yaml_set = concord_config::general::General {
         memory_limit: 512 * MIB,
@@ -51,16 +51,12 @@ fn default_config_is_disabled_and_policy_selection_matches_upstream() {
         ..Default::default()
     };
     assert_eq!(
-        ActivePolicy::select(enabled_no_limit, || AvailableSupport::Supported),
+        ActivePolicy::select(enabled_no_limit, || true),
         PolicyResolution::Run(ActivePolicy::Available)
     );
     assert_eq!(
-        ActivePolicy::select(enabled_no_limit, || AvailableSupport::Unsupported),
-        PolicyResolution::Disable
-    );
-    assert_eq!(
-        ActivePolicy::select(enabled_no_limit, || AvailableSupport::Unknown),
-        PolicyResolution::ProbeUnknown
+        ActivePolicy::select(enabled_no_limit, || false),
+        PolicyResolution::Unavailable
     );
 
     let with_limit = WatchdogConfig {
@@ -72,13 +68,13 @@ fn default_config_is_disabled_and_policy_selection_matches_upstream() {
     assert_eq!(
         ActivePolicy::select(with_limit, || {
             probed_limit = true;
-            AvailableSupport::Unsupported
+            false
         }),
         PolicyResolution::Run(ActivePolicy::MemoryLimit(200 * MIB))
     );
     assert!(
         !probed_limit,
-        "positive memory_limit must not probe available_support"
+        "positive memory_limit must not probe available memory"
     );
 }
 
@@ -324,26 +320,26 @@ async fn default_off_and_explicit_config_follows_start_stop_and_update() {
 async fn report_only_keeps_live_connection_and_active_mode_closes_it() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new_async().await;
-    let source = ControllableSource::new(AvailableSupport::Unsupported, sample(96 * MIB, None));
+    let source = ControllableSource::new(false, sample(96 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source);
     let config = limit(100 * MIB);
     let (record, _registration) = fx.register_conn();
     let closing = fx.engine.table.closing();
 
-    watchdog.configure(WatchdogConfig {
+    watchdog.apply(Some(WatchdogConfig {
         report_only: true,
         ..config
-    });
+    }));
     wait_for_pressure(MemoryPressure::Critical).await;
     assert!(!closing.is_cancelled());
     assert!(!record.is_closed());
 
-    watchdog.configure(config);
+    watchdog.apply(Some(config));
     tokio::time::timeout(PATIENCE, closing.cancelled())
         .await
         .unwrap();
     assert!(record.is_closed());
-    watchdog.stop_for_listeners();
+    watchdog.stop();
     finish_tasks(tracker).await;
     fx.engine.shutdown().await;
 }
@@ -385,23 +381,87 @@ async fn concurrent_engine_without_watchdog_shutdown_does_not_clear_other_engine
 async fn repeating_live_config_does_not_rearm_an_already_triggered_watchdog() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new_async().await;
-    let source = ControllableSource::new(AvailableSupport::Unsupported, sample(96 * MIB, None));
+    let source = ControllableSource::new(false, sample(96 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
     let cfg = limit(100 * MIB);
     let (old, _old_registration) = fx.register_conn();
-    watchdog.configure(cfg);
+    watchdog.apply(Some(cfg));
     wait_for_pressure(MemoryPressure::Critical).await;
     assert!(old.is_closed());
 
     let (new, _new_registration) = fx.register_conn();
     let samples = source.samples.load(Ordering::SeqCst);
-    watchdog.configure(cfg);
+    watchdog.apply(Some(cfg));
     assert_eq!(watchdog.active_config(), Some(cfg));
     watchdog.notify_external_pressure();
     source.wait_for_next_sample(samples).await;
     assert!(!new.is_closed());
 
-    watchdog.stop_for_listeners();
+    watchdog.stop();
+    finish_tasks(tracker).await;
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_probe_stops_the_watchdog_and_warns_once_each_time_one_would_start() {
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new_async().await;
+    let source = ControllableSource::new(false, sample(10 * MIB, None));
+    let (watchdog, tracker) = fx.watchdog(source.clone());
+    let config = WatchdogConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .finish();
+    // With one subscriber alive, a callsite another thread reaches first is cached as unwanted.
+    let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let warnings = || {
+        String::from_utf8_lossy(&lock(&logged.0))
+            .matches("available memory is unreadable")
+            .count()
+    };
+
+    watchdog.apply(Some(config));
+    assert_eq!(watchdog.active_config(), None);
+    assert_eq!(warnings(), 1);
+
+    *lock(&source.supported) = true;
+    watchdog.apply(Some(config));
+    assert_eq!(watchdog.active_config(), Some(config));
+
+    *lock(&source.supported) = false;
+    watchdog.apply(Some(config));
+    assert_eq!(
+        watchdog.active_config(),
+        Some(config),
+        "a running one was probed again"
+    );
+    assert_eq!(warnings(), 1);
+
+    watchdog.apply(Some(WatchdogConfig {
+        safety_margin: MIB,
+        ..config
+    }));
+    assert_eq!(watchdog.active_config(), None);
+    assert_eq!(warnings(), 2);
+
     finish_tasks(tracker).await;
     fx.engine.shutdown().await;
 }

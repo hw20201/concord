@@ -1,39 +1,33 @@
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use concord_common::sync::lock;
 use concord_group::Outbounds;
 use concord_platform::{HomeDir, StringMapFile};
 
-#[derive(Clone)]
-pub(super) struct OpenFile {
-    root: PathBuf,
-    file: Arc<StringMapFile>,
-}
-
 struct CachedFile {
-    open: OpenFile,
+    file: Arc<StringMapFile>,
     active: bool,
 }
 
+/// The selection file of the current home, closed by the switch to another.
 #[derive(Default)]
 pub(super) struct SelectedFile(Mutex<Option<CachedFile>>);
 
 impl SelectedFile {
-    pub(super) async fn open(&self, home: &Arc<HomeDir>) -> Option<OpenFile> {
-        if let Some(cached) = &*lock(&self.0)
-            && cached.open.root == home.root()
-        {
-            return Some(cached.open.clone());
+    pub(super) async fn open(&self, home: &Arc<HomeDir>) -> Option<Arc<StringMapFile>> {
+        if let Some(cached) = &*lock(&self.0) {
+            return Some(cached.file.clone());
         }
         let home = home.clone();
-        let opened = tokio::task::spawn_blocking(move || OpenFile::read(home))
-            .await
-            .map_err(io::Error::other)
-            .and_then(|result| result);
+        let opened = tokio::task::spawn_blocking(move || {
+            StringMapFile::open(home, "selected.bin", usize::MAX)
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result);
         match opened {
-            Ok(open) => Some(open),
+            Ok(file) => Some(Arc::new(file)),
             Err(err) => {
                 tracing::warn!("opening the selection store: {err}");
                 None
@@ -41,10 +35,10 @@ impl SelectedFile {
         }
     }
 
-    pub(super) fn install(&self, open: Option<OpenFile>, outbounds: &Outbounds) {
-        if let Some(open) = open {
-            outbounds.restore_selections(open.file.entries());
-            *lock(&self.0) = Some(CachedFile { open, active: true });
+    pub(super) fn install(&self, file: Option<Arc<StringMapFile>>, outbounds: &Outbounds) {
+        if let Some(file) = file {
+            outbounds.restore_selections(file.entries());
+            *lock(&self.0) = Some(CachedFile { file, active: true });
         } else if let Some(cached) = &mut *lock(&self.0) {
             cached.active = false;
         }
@@ -52,29 +46,17 @@ impl SelectedFile {
 
     pub(super) async fn close(&self) {
         let cached = lock(&self.0).take();
-        flush(cached.map(|cached| cached.open.file)).await;
+        flush(cached.map(|cached| cached.file)).await;
     }
 
+    /// Updates under the slot's lock, so a `close` flushes every pick its file was given.
     pub(super) fn record(&self, group: &str, proxy: &str) -> Option<Arc<StringMapFile>> {
-        let file = lock(&self.0)
-            .as_ref()
-            .filter(|cached| cached.active)?
-            .open
+        let slot = lock(&self.0);
+        let cached = slot.as_ref().filter(|cached| cached.active)?;
+        cached
             .file
-            .clone();
-        file.update(group, (!proxy.is_empty()).then_some(proxy));
-        Some(file)
-    }
-}
-
-impl OpenFile {
-    fn read(home: Arc<HomeDir>) -> io::Result<Self> {
-        let root = home.root().to_owned();
-        let file = StringMapFile::open(home, "selected.bin", *b"CSL1", usize::MAX)?;
-        Ok(Self {
-            root,
-            file: Arc::new(file),
-        })
+            .update(group, (!proxy.is_empty()).then_some(proxy));
+        Some(cached.file.clone())
     }
 }
 

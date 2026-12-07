@@ -9,7 +9,7 @@ description = "Outbound proxy protocols for Concord"
 repository.workspace = true
 
 [features]
-server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:ml-kem", "dep:percent-encoding", "dep:regex"]
+server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:ml-kem", "dep:percent-encoding", "dep:regex", "dep:serde"]
 testing = ["concord-common/testing", "concord-transport/testing"]
 
 [lib]
@@ -75,6 +75,7 @@ ipnetwork = { workspace = true }
 argon2 = { workspace = true }
 russh = { workspace = true }
 hickory-proto = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
 url = { workspace = true }
 

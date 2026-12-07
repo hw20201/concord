@@ -27,7 +27,7 @@ use crate::apply::{self, Applied, Options, Shared};
 use crate::dns_server::DnsServer;
 use crate::error::Failure;
 use crate::faults::Faults;
-use crate::oom::{LifeTicket, MemoryWatchdog, PressureArbiter};
+use crate::oom::{MemoryWatchdog, PressureArbiter};
 use crate::ops;
 use crate::probe::Prober;
 use crate::probe_env::TunnelProbes;
@@ -67,6 +67,8 @@ use tun::TunSlot;
 mod update;
 mod views;
 
+pub use commit::LifeTicket;
+pub(crate) use commit::{Claim, Lifetime};
 pub use mitm::MitmService;
 #[cfg(feature = "mitm")]
 pub use mitm::{
@@ -169,6 +171,7 @@ pub struct Engine {
     dns_update_seq: AtomicU64,
     pub(crate) mitm: Arc<MitmService>,
     pub(crate) ordered_events: events::OrderedEvents,
+    pub(super) lifetime: Arc<Lifetime>,
     pub(crate) pressure: Arc<PressureArbiter>,
     pub(crate) watchdog: MemoryWatchdog,
     pub(super) cli_watchdog: ArcSwap<CoreOptions>,
@@ -283,7 +286,12 @@ impl Engine {
             ordered_events.clone(),
             config.android,
         ));
-        let pressure = Arc::new(PressureArbiter::new(mitm.clone(), own.clone()));
+        let lifetime = Arc::<Lifetime>::default();
+        let pressure = Arc::new(PressureArbiter::new(
+            mitm.clone(),
+            own.clone(),
+            lifetime.clone(),
+        ));
         let watchdog = MemoryWatchdog::for_engine(
             table.clone(),
             tunnel.clone(),
@@ -304,7 +312,7 @@ impl Engine {
             }),
             trust,
             clock,
-            geo: GeoUpdater::new(geo_store, events.clone(), route.clone()),
+            geo: GeoUpdater::new(geo_store, events.clone(), route.clone(), tasks.clone()),
             events,
             fetcher,
             rule_providers: ArcSwapOption::empty(),
@@ -337,6 +345,7 @@ impl Engine {
             dns_update_seq: AtomicU64::new(0),
             mitm,
             ordered_events,
+            lifetime,
             pressure,
             watchdog,
             cli_watchdog: ArcSwap::from_pointee(CoreOptions::default()),
@@ -533,7 +542,6 @@ impl Engine {
         }
         #[cfg(test)]
         self.pause_after_setup_read().await;
-        let apply_guard = self.mitm.lock_apply_owned().await;
         let prepared_mitm = self
             .mitm
             .prepare_apply(
@@ -562,7 +570,6 @@ impl Engine {
                     selections,
                     deferred_geo,
                     rule_providers,
-                    apply_guard,
                     prepared_mitm,
                     applied,
                     save,

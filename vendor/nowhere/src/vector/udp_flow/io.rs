@@ -9,15 +9,17 @@ use std::sync::atomic::Ordering;
 use anyhow::{Result, bail};
 
 use crate::common::{BudgetedDatagram, UdpDatagramSend};
-use crate::protocol::write_udp_packet;
+use crate::protocol::{UDP_PACKET_MAX, validate_target, write_udp_packet};
 
 use super::{UdpReceiveTransport, UdpSendTransport, UdpTunnelReceiver, UdpTunnelSender};
 
 impl UdpTunnelSender {
-    // Concord: public so Concord's proxy crate can send over a split UDP tunnel half.
     pub async fn send(&mut self, payload: &[u8]) -> Result<bool> {
         if self.cancel.is_cancelled() {
             bail!("UDP Flow closed");
+        }
+        if payload.len() > UDP_PACKET_MAX {
+            return Ok(false);
         }
         let sent = match &mut self.transport {
             UdpSendTransport::Stream { writer, .. } => {
@@ -44,44 +46,45 @@ impl UdpTunnelSender {
 }
 
 impl UdpTunnelReceiver {
-    // Concord: public so Concord's proxy crate can receive over a split UDP tunnel half.
     pub async fn recv_into(&mut self, payload: &mut Vec<u8>) -> Result<Option<ReceivedUdpPacket>> {
-        let packet = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return Ok(None),
-            packet = async {
-                match &mut self.transport {
-                    UdpReceiveTransport::Stream { reader, framing } => {
-                        Ok::<_, anyhow::Error>(framing.read_packet(reader, payload).await?
-                            .map(|size| ReceivedUdpPacket::Buffered(0..size)))
+        loop {
+            let packet = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Ok(None),
+                packet = async {
+                    match &mut self.transport {
+                        UdpReceiveTransport::Stream { reader, framing } => {
+                            Ok::<_, anyhow::Error>(framing.read_packet(reader, payload).await?
+                                .map(|size| ReceivedUdpPacket::Buffered(0..size)))
+                        }
+                        UdpReceiveTransport::Quic(datagrams) => {
+                            Ok(datagrams.recv().await.map(ReceivedUdpPacket::Owned))
+                        }
                     }
-                    UdpReceiveTransport::Quic(datagrams) => {
-                        Ok(datagrams.recv().await.map(ReceivedUdpPacket::Owned))
-                    }
+                } => packet,
+            }?;
+            if let Some(packet) = &packet
+                && self.account
+            {
+                if validate_target(packet.payload(payload)).is_err() {
+                    continue;
                 }
-            } => packet,
-        }?;
-        if let Some(packet) = &packet
-            && self.account
-        {
-            self.stats
-                .udp_download_bytes
-                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                self.stats
+                    .udp_download_bytes
+                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
+            }
+            return Ok(packet);
         }
-        Ok(packet)
     }
 }
 
-// Concord: public so Concord's proxy crate can hold a received UDP packet.
-// `BudgetedDatagram` is public for the same reason; its payload stays
-// crate-visible and is read through `ReceivedUdpPacket::payload`.
+// Concord: public packet ownership is part of the embedding client surface.
 pub enum ReceivedUdpPacket {
     Buffered(Range<usize>),
     Owned(BudgetedDatagram),
 }
 
 impl ReceivedUdpPacket {
-    // Concord: public so Concord's proxy crate can size a received UDP packet.
     pub fn len(&self) -> usize {
         match self {
             Self::Buffered(range) => range.len(),
@@ -89,12 +92,11 @@ impl ReceivedUdpPacket {
         }
     }
 
-    // Concord: pairs the public packet length API with an emptiness query.
+    // Concord: pairs the public length query with an emptiness query.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    // Concord: public so Concord's proxy crate can read a received UDP packet's payload.
     pub fn payload<'a>(&'a self, buffer: &'a [u8]) -> &'a [u8] {
         match self {
             Self::Buffered(range) => &buffer[range.clone()],

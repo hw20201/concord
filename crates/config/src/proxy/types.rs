@@ -439,8 +439,8 @@ pub struct AnyTlsOpts {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NowhereCipher {
-    #[default]
     ChaCha,
+    #[default]
     Aes128Ctr,
 }
 
@@ -457,8 +457,8 @@ impl NowhereCipher {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NowhereMorphGrade {
-    #[default]
     Full,
+    #[default]
     Core,
 }
 

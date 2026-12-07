@@ -2,7 +2,7 @@ use std::io;
 use std::time::Duration;
 
 use concord_common::BoxStream;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split};
 use tokio::time::{Instant, sleep_until};
 
 /// `mihomo/transport/jls/jls.go:22-25`.
@@ -10,45 +10,6 @@ const BITS_PER_BYTE: u64 = 8;
 const RATE_LIMIT_CYCLE: Duration = Duration::from_millis(10);
 const MAX_RATE_LIMIT_BURST: usize = 64 * 1024;
 const UNLIMITED_CHUNK: usize = 32 * 1024;
-
-/// Bit-rate pacer matching `mihomo/transport/jls/jls.go:304-336` (`bitRateLimiter`).
-pub(crate) struct BitRateLimiter {
-    rate_bps: u64,
-    next: Option<Instant>,
-}
-
-impl BitRateLimiter {
-    pub(crate) fn new(rate_bps: u64) -> Self {
-        BitRateLimiter {
-            rate_bps,
-            next: None,
-        }
-    }
-
-    fn reserve(&mut self, now: Instant, bytes: usize) -> Duration {
-        if self.rate_bps == 0 || bytes == 0 {
-            return Duration::ZERO;
-        }
-        let nanos =
-            u128::try_from(bytes).unwrap_or(0) * u128::from(BITS_PER_BYTE) * 1_000_000_000u128
-                / u128::from(self.rate_bps);
-        let interval = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-        let ready = match self.next {
-            Some(prev) if prev > now => prev,
-            _ => now,
-        };
-        self.next = Some(ready + interval);
-        ready.saturating_duration_since(now)
-    }
-
-    pub(crate) async fn wait_n(&mut self, bytes: usize) {
-        let now = Instant::now();
-        let delay = self.reserve(now, bytes);
-        if !delay.is_zero() {
-            sleep_until(now + delay).await;
-        }
-    }
-}
 
 /// Burst size matching `newRateLimitedConn` (`transport/jls/jls.go:235-244`).
 pub(crate) fn burst_bytes(rate_bps: u64) -> usize {
@@ -62,8 +23,8 @@ pub(crate) fn burst_bytes(rate_bps: u64) -> usize {
     usize::try_from(clamped).unwrap_or(MAX_RATE_LIMIT_BURST)
 }
 
-/// Replays `prefix` to `dest` and relays both directions with independent read/write
-/// rate limiters matching `relayFallback` (`transport/jls/jls.go:213-224`).
+/// Replays `prefix` to `dest` and relays both directions, each paced on its own like
+/// `relayFallback` (`transport/jls/jls.go:213-224`). The first I/O error drops both streams.
 pub(crate) async fn relay_fallback(
     client: BoxStream,
     dest: BoxStream,
@@ -72,58 +33,46 @@ pub(crate) async fn relay_fallback(
 ) -> io::Result<()> {
     let (mut client_r, mut client_w) = split(client);
     let (mut dest_r, mut dest_w) = split(dest);
-    let chunk = burst_bytes(rate_limit_bps);
-
-    let upload = copy_paced(&mut client_r, &mut dest_w, &prefix, chunk, rate_limit_bps);
-    let download = copy_paced(&mut dest_r, &mut client_w, &[], chunk, rate_limit_bps);
-    if let Err(err) = tokio::try_join!(upload, download) {
-        // Give both writers a chance to send EOF. A blocked shutdown must not delay dropping
-        // the streams or returning the original error.
-        tokio::select! {
-            biased;
-            _ = async { tokio::join!(dest_w.shutdown(), client_w.shutdown()) } => {}
-            () = std::future::ready(()) => {}
-        }
-        return Err(err);
-    }
+    tokio::try_join!(
+        copy_paced(&mut client_r, &mut dest_w, &prefix, rate_limit_bps),
+        copy_paced(&mut dest_r, &mut client_w, &[], rate_limit_bps),
+    )?;
     Ok(())
 }
 
+/// Copies in burst-sized writes, each waiting until the bytes before it have had their time at
+/// `rate_bps` (`transport/jls/jls.go:304-336` `bitRateLimiter`); zero is unlimited.
 async fn copy_paced(
     reader: &mut ReadHalf<BoxStream>,
     writer: &mut WriteHalf<BoxStream>,
     prefix: &[u8],
-    chunk: usize,
-    rate: u64,
+    rate_bps: u64,
 ) -> io::Result<()> {
-    let mut limiter = BitRateLimiter::new(rate);
-    if !prefix.is_empty() {
-        write_paced(writer, prefix, chunk, &mut limiter).await?;
-    }
-    let mut buf = vec![0u8; chunk];
-    while let n @ 1.. = reader.read(&mut buf).await? {
-        let bytes = buf.get(..n).unwrap_or_default();
-        write_paced(writer, bytes, chunk, &mut limiter).await?;
+    let mut buf = vec![0u8; burst_bytes(rate_bps)];
+    let chunk = buf.len();
+    let mut next = Instant::now();
+    let mut pending = prefix;
+    loop {
+        for part in pending.chunks(chunk) {
+            let bit_nanos = part.len() as u64 * BITS_PER_BYTE * 1_000_000_000;
+            if let Some(nanos) = bit_nanos.checked_div(rate_bps) {
+                let now = Instant::now();
+                if next > now {
+                    sleep_until(next).await;
+                }
+                next = next.max(now) + Duration::from_nanos(nanos);
+            }
+            writer.write_all(part).await?;
+        }
+        writer.flush().await?;
+        let read = reader.read(&mut buf).await?;
+        if read == 0 {
+            break;
+        }
+        pending = buf.get(..read).unwrap_or_default();
     }
     let _ = writer.shutdown().await;
     Ok(())
-}
-
-async fn write_paced<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    mut data: &[u8],
-    burst: usize,
-    limiter: &mut BitRateLimiter,
-) -> io::Result<()> {
-    let step = burst.max(1);
-    while !data.is_empty() {
-        let take = data.len().min(step);
-        let (head, tail) = data.split_at(take);
-        limiter.wait_n(take).await;
-        writer.write_all(head).await?;
-        data = tail;
-    }
-    writer.flush().await
 }
 
 #[cfg(test)]
@@ -131,16 +80,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn burst_and_pacer_match_mihomo_constants() {
+    fn burst_matches_mihomo_constants() {
         assert_eq!(burst_bytes(0), UNLIMITED_CHUNK);
         assert_eq!(burst_bytes(80), 1);
         assert_eq!(burst_bytes(800_000), 1000);
         assert_eq!(burst_bytes(1_000_000_000), MAX_RATE_LIMIT_BURST);
-
-        let mut limiter = BitRateLimiter::new(8_000_000); // 1 MB/s
-        let t0 = Instant::now();
-        assert_eq!(limiter.reserve(t0, 1000), Duration::ZERO);
-        assert_eq!(limiter.reserve(t0, 1000), Duration::from_millis(1));
-        assert_eq!(limiter.reserve(t0, 1000), Duration::from_millis(2));
     }
 }

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use hickory_proto::op::Message;
 
 use crate::client::{
-    Client, by_deadline, decode, encode, exchange_framed, is_answer_to, with_random_id,
+    Client, by_deadline, decode, encode, exchange_framed, host_port, is_answer_to, with_random_id,
 };
 use crate::dialer::{Connector, Cx, UdpLink};
 
@@ -88,11 +88,6 @@ impl Client for PlainClient {
             Transport::Udp => "udp",
             Transport::Tcp => "tcp",
         };
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        format!("{scheme}://{host}:{}", self.port)
+        format!("{scheme}://{}", host_port(&self.host, self.port))
     }
 }

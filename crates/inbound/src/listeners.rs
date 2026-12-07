@@ -12,7 +12,7 @@ use concord_platform::FdPressure;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
-use tokio::task::JoinError;
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::timeout;
 use tokio_util::sync::DropGuard;
 
@@ -51,6 +51,21 @@ struct Port {
     endpoint: Option<RunningUdpEndpoint>,
     _cancel: DropGuard,
     stopped: ServeFuture,
+}
+
+async fn port_stopped(
+    label: String,
+    handles: Vec<JoinHandle<()>>,
+    udp_stopped: Option<ServeFuture>,
+) {
+    for handle in handles {
+        if let Err(err) = handle.await
+            && err.is_panic()
+        {
+            tracing::error!("{label} listener task panicked");
+        }
+    }
+    let _ = futures_util::future::OptionFuture::from(udp_stopped).await;
 }
 
 async fn drain_stops(ports: Vec<Port>) {
@@ -211,9 +226,10 @@ impl Listeners {
         if running.is_empty() {
             return;
         }
+        let ports: Vec<Port> = running.drain().flat_map(|(_, ports)| ports).collect();
         if let Err(err) = owner
             .spawn_to_end_join(async move {
-                drain_stops(running.drain().flat_map(|(_, ports)| ports).collect()).await;
+                drain_stops(ports).await;
                 drop(running);
             })
             .await
@@ -475,12 +491,7 @@ impl ListenerRuntime {
             tasks: tasks.clone(),
             endpoint,
             _cancel: cancel.drop_guard(),
-            stopped: Box::pin(async move {
-                for handle in handles {
-                    let _ = handle.await;
-                }
-                let _ = futures_util::future::OptionFuture::from(udp_stopped).await;
-            }),
+            stopped: Box::pin(port_stopped(want.label.clone(), handles, udp_stopped)),
         })
     }
 }
@@ -806,6 +817,62 @@ mod tests {
         buf[..n].to_vec()
     }
 
+    struct NeverAdmits(Arc<Notify>);
+
+    impl concord_common::serve::StreamService for NeverAdmits {
+        fn serve(self: Arc<Self>, stream: TcpStream, _: Peer, _: Arc<InboundCx>) -> ServeFuture {
+            Box::pin(async move {
+                let _held = stream;
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_serve_future_keeps_its_handshake_permit() {
+        let listeners = Listeners::from_parts(None, Arc::new(Quota::new(1)));
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let serving = Arc::new(Notify::new());
+        let mut listener = named_endpoint("pending", addr, b"", 1, None);
+        listener.service = Service::Protocol(Protocol {
+            kind: InboundKind::Trojan,
+            stream: Some(Arc::new(NeverAdmits(serving.clone()))),
+            udp: None,
+        });
+        let errors = listeners
+            .reconcile_with(
+                &ListenSpec::default(),
+                vec![listener],
+                handler,
+                None,
+                tasks.clone(),
+            )
+            .await;
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let _first = TcpStream::connect(addr).await.unwrap();
+        timeout(Duration::from_secs(2), serving.notified())
+            .await
+            .unwrap();
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = timeout(Duration::from_secs(2), second.read(&mut byte))
+            .await
+            .expect("the second connection was admitted past a full quota")
+            .unwrap();
+        assert_eq!(read, 0);
+        listeners.stop_all(&tasks).await;
+    }
+
     #[tokio::test]
     async fn same_address_reload_waits_for_the_last_udp_holder() {
         let listeners = Listeners::new();
@@ -1104,6 +1171,160 @@ mod tests {
         assert_eq!(errors[0].id, ListenerId::Default("reload"));
         assert_eq!(errors[0].source.kind(), io::ErrorKind::Interrupted);
         assert!(listeners.bound().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_all_after_the_listening_runtime_ended_frees_the_address_for_a_new_start() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ended = Tasks::new(
+            tokio_util::task::TaskTracker::new(),
+            CancellationToken::new(),
+            runtime.handle().clone(),
+        );
+        let listeners = Listeners::new();
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let spec = ListenSpec {
+            http_port: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            listeners
+                .reconcile(&spec, handler.clone(), ended.clone())
+                .await
+                .is_empty()
+        );
+        let bound = listeners.bound().await;
+        assert_eq!(bound.len(), 1);
+        let addr = bound[0].addr;
+
+        tokio::task::spawn_blocking(move || drop(runtime))
+            .await
+            .unwrap();
+        listeners.stop_all(&ended).await;
+        assert!(listeners.bound().await.is_empty());
+
+        let tasks = Tasks::current(
+            tokio_util::task::TaskTracker::new(),
+            CancellationToken::new(),
+        );
+        let again = ListenSpec {
+            http_port: Some(addr.port()),
+            ..Default::default()
+        };
+        assert!(
+            listeners
+                .reconcile(&again, handler.clone(), tasks.clone())
+                .await
+                .is_empty()
+        );
+        assert_eq!(listeners.bound().await[0].addr, addr);
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:80 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = [0u8; 39];
+        client.read_exact(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        assert_eq!(handler.hits.load(Ordering::SeqCst), 1);
+        listeners.stop_all(&tasks).await;
+    }
+
+    #[tokio::test]
+    async fn a_port_task_that_panics_is_logged_with_its_listener_label() {
+        struct Panicking(Arc<AtomicBool>);
+
+        impl Transparent for Panicking {
+            fn original_dst(&self, _conn: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn make_transparent(&self, _socket: &socket2::Socket, _is_v6: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn prepare_udp(&self, _socket: &socket2::Socket, _is_v6: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn recv_udp(
+                &self,
+                _socket: &tokio::net::UdpSocket,
+                _buf: &mut [u8],
+            ) -> io::Result<crate::transparent::TproxyDatagram> {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("recv_udp exploded");
+            }
+            fn reply_socket(
+                &self,
+                _from: SocketAddr,
+                _to: SocketAddr,
+            ) -> io::Result<std::net::UdpSocket> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _guard =
+            tracing::subscriber::set_default(crate::log_capture::EventCapture(events.clone()));
+        let reached = Arc::new(AtomicBool::new(false));
+        let listeners = Listeners::with_transparent(Arc::new(Panicking(reached.clone())));
+        let tasks = Tasks::current(
+            tokio_util::task::TaskTracker::new(),
+            CancellationToken::new(),
+        );
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
+        let spec = ListenSpec {
+            tproxy_port: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            listeners
+                .reconcile(&spec, handler, tasks.clone())
+                .await
+                .is_empty()
+        );
+        let addr = listeners.bound().await[0].addr;
+        StdUdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .send_to(b"x", addr)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !reached.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        listeners.stop_all(&tasks).await;
+
+        let captured = concord_common::sync::lock(&events);
+        assert!(
+            captured
+                .iter()
+                .any(|(level, text)| *level == tracing::Level::ERROR
+                    && text.contains("TProxy listener task panicked")),
+            "{captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|(_, text)| !text.contains("recv_udp exploded")),
+            "{captured:?}"
+        );
     }
 
     #[tokio::test]

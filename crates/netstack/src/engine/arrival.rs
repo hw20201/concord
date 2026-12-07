@@ -57,8 +57,14 @@ impl<'a> TcpArrival<'_, 'a> {
                 stack.settle(id, conn, egress);
                 return TcpInput::Handled;
             }
+            // A new incarnation takes the address pair at once; what the old one still owes
+            // its socket goes out from its slot.
             stack.flush(gather);
-            stack.remove(id, conn);
+            stack.by_addr.remove(&(local, remote));
+            conn._owner = None;
+            conn.tcb
+                .close(&mut conn.shared.lock(), &mut stack.wakes, None);
+            stack.settle(id, conn, egress);
         }
         if seg.has(FLAG_RST) {
             return TcpInput::Handled;

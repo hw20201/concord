@@ -26,6 +26,7 @@ impl ScriptDial for NoDial {
 
 fn invocation(body: usize) -> ScriptInvocation {
     let mut invocation = ScriptInvocation::base(Arc::new(NoDial));
+    invocation.kind = "http-response".into();
     invocation.response = Some(ScriptResponse {
         status: 200,
         header: Default::default(),
@@ -36,12 +37,16 @@ fn invocation(body: usize) -> ScriptInvocation {
 }
 
 #[tokio::test]
-async fn a_public_run_takes_a_body_within_the_runtimes_budget_only() {
+async fn a_public_run_takes_a_body_within_one_script_slot_only() {
     let home = tempfile::tempdir().unwrap();
     let trust = Arc::new(ArcSwap::new(TrustStore::new(&[], Vec::new())));
     let runtime = QuickJs::new(Arc::new(HomeDir::new(home.path())), trust);
-    let program = runtime.compile("t", b"$done({})").unwrap();
+    let program = runtime.compile("t", b"$done({})", 0).unwrap();
     program.run(invocation(3000)).await.unwrap();
-    let budget = default_limits(cfg!(target_os = "android")).body_buffer as usize;
-    assert!(program.run(invocation(budget + 1)).await.is_err());
+    let limits = default_limits(cfg!(target_os = "android"));
+    let slot = (limits.script_memory / limits.script_concurrency as u64) as usize;
+    assert!(program.run(invocation(slot + 1)).await.is_err());
+    let mut wider = invocation(slot + 1);
+    wider.memory_limit = u64::MAX;
+    assert!(program.run(wider).await.is_err());
 }

@@ -610,6 +610,501 @@ async fn the_memory_a_body_holds_is_counted() {
 }
 
 #[tokio::test]
+async fn an_answer_that_became_204_is_recorded_without_a_length() {
+    let gone = sync_program(|_| {
+        Ok(ScriptResult {
+            status: 204,
+            ..ScriptResult::default()
+        })
+    });
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("gone".into(), gone);
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok("0123456789"))).await;
+    let rig = rig_for(&server, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(rig.resources().join("gone.js"), "gone").unwrap();
+    capture(
+        &rig,
+        decrypting(json!({
+            "map-local": [r#"^https://example\.test/local data-type=text data="" status-code=204"#],
+            "script": [r"G = type=http-response,pattern=^https://example\.test/,script-path=gone.js"],
+        })),
+    )
+    .await;
+    let mut client = rig.client().await;
+    assert_eq!(client.get("/upstream").await.status.as_u16(), 204);
+    let upstream = settled(&rig, "conn-1", 1).await[0].id;
+    assert_eq!(client.get("/local").await.status.as_u16(), 204);
+    // A request answered without dialing is listed apart from the connection.
+    for id in [upstream, upstream + 1] {
+        let recorded = rig.mitm.exchange(id).unwrap();
+        assert_eq!(recorded.summary.status, 204);
+        let answered = recorded.response_header.as_ref();
+        assert_eq!(
+            header(answered, "content-length"),
+            "",
+            "{}",
+            recorded.summary.url
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_status_rewrite_is_framed_by_what_the_answer_carries_over_http2() {
+    let status = sync_program(|invocation| {
+        let url = &invocation.request.as_ref().unwrap().url;
+        Ok(ScriptResult {
+            status: if url.ends_with("/gone") { 204 } else { 200 },
+            body: url.ends_with("/made").then(|| b"made".to_vec()),
+            ..ScriptResult::default()
+        })
+    });
+    let handler: Handler = Arc::new(|seen| {
+        if seen.path == "/gone" {
+            return Reply::ok("0123456789");
+        }
+        Reply {
+            status: 304,
+            headers: vec![
+                ("Content-Length".into(), "123".into()),
+                ("Content-Encoding".into(), "gzip".into()),
+            ],
+            body: Vec::new(),
+        }
+    });
+    let server = start_server(true, &["h2"], handler).await;
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("status".into(), status);
+    let rig = rig_for(&server, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(rig.resources().join("status.js"), "status").unwrap();
+    capture(
+        &rig,
+        decrypting(json!({
+            "h2": true,
+            "header-rewrite": [r"http-response ^https://example\.test/gone header-add Trailer x-sum"],
+            "script": [r"G = type=http-response,pattern=^https://example\.test/gone,script-path=status.js", r"S = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=status.js"],
+        })),
+    )
+    .await;
+    let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    let made = client.get("/same").await;
+    assert_eq!(made.status.as_u16(), 200);
+    assert_eq!(made.header("content-length"), "0");
+    assert!(made.body.is_empty());
+    let gone = client.get("/gone").await;
+    assert_eq!(gone.status.as_u16(), 204);
+    assert!(!gone.headers.contains_key("trailer"));
+    let filled = client.get("/made").await;
+    assert_eq!(filled.status.as_u16(), 200);
+    assert_eq!(filled.header("content-length"), "4");
+    assert_eq!(filled.header("content-encoding"), "");
+    assert_eq!(filled.body, b"made");
+    let head = client.request("HEAD", "/same", &[], "");
+    let head = client.send(head).await.unwrap();
+    assert_eq!(head.headers["content-length"], "123");
+    let listed = settled(&rig, "conn-1", 4).await;
+    assert_eq!(
+        rig.mitm.body(listed[2].id, true).unwrap().data,
+        &b"made"[..]
+    );
+    for (exchange, length) in listed.iter().zip(["0", ""]) {
+        let recorded = rig.mitm.exchange(exchange.id).unwrap();
+        let answered = recorded.response_header.as_ref();
+        assert_eq!(header(answered, "content-length"), length);
+        assert_eq!(header(answered, "trailer"), "");
+    }
+}
+
+#[tokio::test]
+async fn a_body_given_to_a_request_without_one_is_captured() {
+    let fills = sync_program(|_| {
+        Ok(ScriptResult {
+            body: Some(b"given".to_vec()),
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["http/1.1"], Arc::new(|_| Reply::ok(""))).await;
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("fills".into(), fills);
+    let rig = rig_for(&server, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(rig.resources().join("fills.js"), "fills").unwrap();
+    capture(
+        &rig,
+        decrypting(json!({
+            "script": [r"F = type=http-request,pattern=^https://example\.test/,requires-body=1,script-path=fills.js"],
+        })),
+    )
+    .await;
+    let mut client = rig.client().await;
+    client.get("/p").await;
+    let listed = settled(&rig, "conn-1", 1).await;
+    assert_eq!(
+        rig.mitm.body(listed[0].id, false).unwrap().data,
+        &b"given"[..]
+    );
+}
+
+/// A 304 stating how the representation it stands for is encoded and how long it is, and the
+/// script that acts by the path asked.
+async fn standing_for(whole_heads: [(bool, &str, &str); 5]) -> (TestServer, Rig) {
+    let script = sync_program(|invocation| {
+        let url = &invocation.request.as_ref().unwrap().url;
+        let mut result = ScriptResult::default();
+        if url.ends_with("/headers") {
+            result.header = invocation
+                .response
+                .as_ref()
+                .map(|answer| answer.header.clone());
+        } else if url.ends_with("/trailers") {
+            result.trailers = Some(Default::default());
+        } else if url.ends_with("-restored") {
+            result.status = 200;
+            result.trailers = Some(Default::default());
+        } else {
+            result.body = Some(b"given".to_vec());
+        }
+        Ok(result)
+    });
+    let handler: Handler = Arc::new(|seen| {
+        if seen.path.starts_with("/full") {
+            return Reply::ok("full");
+        }
+        Reply {
+            status: 304,
+            headers: vec![
+                ("Content-Length".into(), "123".into()),
+                ("Content-Encoding".into(), "br".into()),
+            ],
+            body: Vec::new(),
+        }
+    });
+    let server = start_server(true, &["h2"], handler).await;
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("stand".into(), script);
+    let rig = rig_for(&server, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(rig.resources().join("stand.js"), "stand").unwrap();
+    let raw = serde_json::from_value(decrypting(json!({
+        "h2": true,
+        "header-rewrite": whole_heads.map(|(response, path, _)| {
+            let phase = if response { "http-response" } else { "http-request" };
+            format!(r"{phase} ^https://example\.test{path} header-del X-None")
+        }),
+        "script": [r"S = type=http-response,pattern=^https://example\.test/,requires-body=1,script-path=stand.js"],
+    })))
+    .unwrap();
+    let mut def = MitmDef::read(&raw);
+    for (line, (_, _, edit)) in def.header_rewrite.iter_mut().zip(whole_heads) {
+        let (pattern, with) = edit.split_once(" => ").unwrap();
+        line.read.as_mut().unwrap().edit =
+            concord_config::mitm::HeaderEditDef::Text(pattern.into(), with.into());
+    }
+    assert!(rig.config_def(def).await.is_empty());
+    rig.mitm.set_capture(true);
+    (server, rig)
+}
+
+#[tokio::test]
+async fn an_answer_without_content_states_no_length_a_script_could_not_know() {
+    let (_server, rig) = standing_for([
+        (true, "/made", "304 Not Modified => 200 OK"),
+        (false, "/full-ask-head", "^GET => HEAD"),
+        (false, "/full-ask-get", "^HEAD => GET"),
+        (true, "/full-304-restored", "200 OK => 304 Not Modified"),
+        (true, "/full-204-restored", "200 OK => 204 No Content"),
+    ])
+    .await;
+    let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    let cases = [
+        ("GET", "/stays", 304, "", "br", ""),
+        ("HEAD", "/stays", 304, "", "br", ""),
+        ("GET", "/trailers", 304, "123", "br", ""),
+        ("HEAD", "/trailers", 304, "123", "br", ""),
+        ("GET", "/made", 200, "5", "", "given"),
+        ("GET", "/full-ask-head", 200, "5", "", "given"),
+        ("HEAD", "/full-ask-get", 200, "", "", ""),
+        ("GET", "/headers", 304, "123", "br", ""),
+        ("HEAD", "/headers", 304, "123", "br", ""),
+        ("GET", "/full-304-restored", 200, "4", "", "full"),
+        ("GET", "/full-204-restored", 200, "4", "", "full"),
+    ];
+    for (n, (method, path, status, length, coding, body)) in cases.into_iter().enumerate() {
+        let request = client.request(method, path, &[], "");
+        let answer = client.send(request).await.unwrap();
+        let seen = (
+            answer.status.as_u16(),
+            answer.header("content-length"),
+            answer.header("content-encoding"),
+        );
+        let expected = (status, length.to_string(), coding.to_string());
+        assert_eq!(seen, expected, "{method} {path}");
+        assert_eq!(answer.body, body.as_bytes(), "{method} {path}");
+        let listed = settled(&rig, "conn-1", n + 1).await;
+        let recorded = rig.mitm.exchange(listed[n].id).unwrap();
+        let answered = recorded.response_header.as_ref();
+        assert_eq!(
+            header(answered, "content-length"),
+            length,
+            "{method} {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_head_a_script_answers_states_no_length() {
+    let answers = sync_program(|_| {
+        Ok(ScriptResult {
+            response: Some(ScriptResponse {
+                status: 200,
+                header: Default::default(),
+                body: Some(Bytes::from_static(b"four")),
+                trailers: None,
+            }),
+            ..ScriptResult::default()
+        })
+    });
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("answers".into(), answers);
+    let rig = rig_for(&server, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    std::fs::write(rig.resources().join("answers.js"), "answers").unwrap();
+    capture(
+        &rig,
+        decrypting(json!({
+            "h2": true,
+            "script": [r"A = type=http-request,pattern=^https://example\.test/,script-path=answers.js"],
+        })),
+    )
+    .await;
+    let mut id = 0;
+    for alpn in ["h2", "http/1.1"] {
+        let mut client = Client::tls(&rig, "example.test", 443, &[alpn])
+            .await
+            .unwrap();
+        for (method, length) in [("GET", "4"), ("HEAD", "")] {
+            let request = client.request(method, "/p", &[], "");
+            let answer = client.send(request).await.unwrap();
+            assert_eq!(answer.header("content-length"), length, "{alpn} {method}");
+            id += 1;
+            let recorded = rig.mitm.exchange(id).unwrap();
+            let answered = recorded.response_header.as_ref();
+            assert_eq!(
+                header(answered, "content-length"),
+                length,
+                "{alpn} {method}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_head_answered_locally_records_no_body_and_the_length_it_stands_for() {
+    let (_server, rig) = tls_rig(Arc::new(|_| Reply::ok("")), &["http/1.1"]).await;
+    capture(
+        &rig,
+        decrypting(json!({
+            "h2": true,
+            "map-local": [
+                r#"^https://example\.test/unchanged data-type=text data="mocked" status-code=304"#,
+                r#"^https://example\.test/ data-type=text data="mocked""#,
+            ],
+        })),
+    )
+    .await;
+    let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    let request = client.request("HEAD", "/p", &[], "");
+    assert_eq!(client.send(request).await.unwrap().status.as_u16(), 200);
+    assert_eq!(client.get("/unchanged").await.status.as_u16(), 304);
+    for (id, length) in [(1, "6"), (2, "")] {
+        let recorded = rig.mitm.exchange(id).unwrap();
+        assert_eq!(recorded.summary.response_size, 0);
+        assert_eq!(
+            header(recorded.response_header.as_ref(), "content-length"),
+            length
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_length_goes_beside_a_declared_trailer_over_http2() {
+    let (server, rig) = tls_rig(Arc::new(|_| Reply::ok("reply")), &["h2"]).await;
+    capture(
+        &rig,
+        decrypting(json!({
+            "h2": true,
+            "header-rewrite": [
+                r"http-request ^https://example\.test/ header-add Trailer x-sum",
+                r"http-response ^https://example\.test/ header-add Trailer x-sum",
+            ],
+        })),
+    )
+    .await;
+    let mut client = Client::tls(&rig, "example.test", 443, &["h2"])
+        .await
+        .unwrap();
+    let request = client.request("POST", "/p", &[], "body");
+    let answer = client.send(request).await.unwrap();
+    assert_eq!(answer.header("trailer"), "x-sum");
+    assert!(!answer.headers.contains_key("content-length"));
+    assert_eq!(answer.text(), "reply");
+    let seen = lock(&server.seen)[0].headers.clone();
+    assert_eq!(seen["trailer"], "x-sum");
+    assert!(!seen.contains_key("content-length"));
+    let exchange = settled(&rig, "conn-1", 1).await[0].id;
+    let recorded = rig.mitm.exchange(exchange).unwrap();
+    assert_eq!(header(Some(&recorded.request_header), "content-length"), "");
+}
+
+#[tokio::test]
+async fn a_request_that_has_ended_declares_no_trailer() {
+    let (server, rig) = tls_rig(Arc::new(|_| Reply::ok("")), &["http/1.1"]).await;
+    capture(
+        &rig,
+        decrypting(json!({
+            "header-rewrite": [r"http-request ^https://example\.test/ header-add Trailer x-sum"],
+        })),
+    )
+    .await;
+    let mut client = rig.client().await;
+    assert_eq!(client.get("/p").await.status.as_u16(), 200);
+    assert!(!lock(&server.seen)[0].headers.contains_key("trailer"));
+    let exchange = settled(&rig, "conn-1", 1).await[0].id;
+    let recorded = rig.mitm.exchange(exchange).unwrap();
+    for name in ["trailer", "transfer-encoding"] {
+        assert_eq!(header(Some(&recorded.request_header), name), "", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_length_the_http2_connection_states_is_recorded_as_sent() {
+    let (server, rig) = tls_rig(Arc::new(|_| Reply::ok("")), &["h2"]).await;
+    capture(&rig, decrypting(json!({}))).await;
+    let mut client = rig.client().await;
+    let request = client.request("POST", "/p", &[], "");
+    assert_eq!(client.send(request).await.unwrap().status.as_u16(), 200);
+    assert_eq!(lock(&server.seen)[0].headers["content-length"], "0");
+    let exchange = settled(&rig, "conn-1", 1).await[0].id;
+    let recorded = rig.mitm.exchange(exchange).unwrap();
+    assert_eq!(
+        header(Some(&recorded.request_header), "content-length"),
+        "0"
+    );
+}
+
+#[tokio::test]
+async fn the_head_recorded_as_sent_is_the_one_the_server_was_sent() {
+    let (server, rig) = tls_rig(Arc::new(|_| Reply::ok("")), &["http/1.1"]).await;
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    let large = "m".repeat(crate::rules::LOCAL_PIECE + 1);
+    std::fs::write(rig.resources().join("mock.txt"), large).unwrap();
+    capture(
+        &rig,
+        decrypting(json!({
+            "request-body-mock": [r#"^https://example\.test/ data="mock.txt""#],
+            "header-rewrite": [r"http-response ^https://example\.test/ header-add X-Seen yes"],
+        })),
+    )
+    .await;
+    let mut client = rig.client().await;
+    let request = client.request(
+        "POST",
+        "/p",
+        &[("Connection", "x-hop"), ("X-Hop", "1")],
+        "original",
+    );
+    assert_eq!(client.send(request).await.unwrap().status.as_u16(), 200);
+    assert!(!lock(&server.seen)[0].headers.contains_key("x-hop"));
+    let exchange = settled(&rig, "conn-1", 1).await[0].id;
+    let recorded = rig.mitm.exchange(exchange).unwrap();
+    let sent = Some(&recorded.request_header);
+    assert_eq!(header(sent, "x-hop"), "");
+    assert_eq!(header(sent, "transfer-encoding"), "chunked");
+    assert_eq!(header(sent, "host"), "example.test");
+}
+
+#[tokio::test]
+async fn a_captured_request_goes_out_framed_for_the_body_it_was_given() {
+    let lengths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reading = |lengths: &Arc<std::sync::Mutex<Vec<String>>>| {
+        let lengths = lengths.clone();
+        sync_program(move |invocation| {
+            let request = invocation.request.as_ref().unwrap();
+            lock(&lengths).push(header_value(&request.header, "content-length"));
+            Ok(ScriptResult::default())
+        })
+    };
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("before".into(), reading(&lengths));
+    runtime.0.insert("after".into(), reading(&lengths));
+    let server = start_server(true, &["http/1.1"], echo()).await;
+    let rig = rig_for(&server, Some(Arc::new(runtime) as Arc<dyn ScriptRuntime>));
+    std::fs::create_dir_all(rig.resources()).unwrap();
+    for name in ["before", "after"] {
+        std::fs::write(rig.resources().join(format!("{name}.js")), name).unwrap();
+    }
+    capture(
+        &rig,
+        decrypting(json!({
+            "body-rewrite": [
+                r"http-request ^https://example\.test/long a aaaa",
+                r"http-request ^https://example\.test/short aaaa a",
+                r"http-request ^https://example\.test/read a aaaa",
+            ],
+            "script": [
+                r"B = type=http-request,pattern=^https://example\.test/(gzip|read),requires-body=1,script-path=before.js",
+                r"A = type=http-response,pattern=^https://example\.test/,script-path=after.js",
+            ],
+        })),
+    )
+    .await;
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    packed.write_all(&[b'h'; 64]).unwrap();
+    let packed = Bytes::from(packed.finish().unwrap());
+    let plain = "h".repeat(64);
+
+    let mut client = rig.client().await;
+    // No request script runs on the first two, so nothing but the rewrite framed them.
+    for (index, (path, coding, sent, expected, scripts)) in [
+        ("/long", "identity", Bytes::from_static(b"a"), "aaaa", 1),
+        ("/short", "identity", Bytes::from_static(b"aaaa"), "a", 1),
+        ("/gzip", "gzip", packed, plain.as_str(), 2),
+        ("/read", "identity", Bytes::from_static(b"a"), "aaaa", 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = client.request("POST", path, &[("Content-Encoding", coding)], "");
+        *request.body_mut() = http_body_util::Full::new(sent);
+        assert_eq!(client.send(request).await.unwrap().status.as_u16(), 200);
+        let length = expected.len().to_string();
+        {
+            let seen = lock(&server.seen);
+            let upstream = &seen[index];
+            assert_eq!(upstream.body, expected.as_bytes(), "{path}");
+            assert_eq!(upstream.headers["content-length"], length, "{path}");
+        }
+        let exchange = settled(&rig, "conn-1", index + 1).await[index].id;
+        let recorded = rig.mitm.exchange(exchange).unwrap();
+        assert_eq!(
+            header(Some(&recorded.request_header), "content-length"),
+            length,
+            "{path}"
+        );
+        assert_eq!(*lock(&lengths), vec![length; scripts], "{path}");
+        lock(&lengths).clear();
+    }
+}
+
+#[tokio::test]
 async fn bodies_count_against_the_byte_limit() {
     let handler: Handler = Arc::new(|seen| match seen.path.as_str() {
         "/large" => Reply::ok(&"x".repeat(4096)),

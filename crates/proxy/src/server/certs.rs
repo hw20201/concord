@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
 use concord_config::listener::{ClientAuth, ServerTls, TcpTls};
 use concord_platform::{FileWatch, HomeDir};
 use concord_tls::has_certificate_pem;
@@ -138,15 +139,6 @@ struct FileSource {
 }
 
 impl FileSource {
-    fn visible_path(text: &str, home: &HomeDir) -> Result<Self, ServerError> {
-        let path = Self::confine(text, home, text)?;
-        let diagnostic_name = path.display().to_string();
-        Ok(Self {
-            path,
-            diagnostic_name,
-        })
-    }
-
     fn for_field(text: &str, home: &HomeDir, field: &'static str) -> Result<Self, ServerError> {
         let path = Self::confine(text, home, field)?;
         let diagnostic_name = field.into();
@@ -165,10 +157,11 @@ impl FileSource {
     }
 
     fn read(&self, home: &HomeDir) -> Result<Vec<u8>, ServerError> {
-        home.read(&self.path).map_err(|source| ServerError::File {
-            diagnostic_name: self.diagnostic_name.clone(),
-            source,
-        })
+        home.read_bounded(&self.path, DEFAULT_RESOURCE_LIMIT)
+            .map_err(|source| ServerError::File {
+                diagnostic_name: self.diagnostic_name.clone(),
+                source,
+            })
     }
 }
 
@@ -176,7 +169,7 @@ fn read_pem(text: &str, home: &HomeDir) -> Result<Vec<u8>, ServerError> {
     if has_certificate_pem(text.as_bytes()) {
         return Ok(text.as_bytes().to_vec());
     }
-    FileSource::visible_path(text, home)?.read(home)
+    FileSource::for_field(text, home, "client-auth-cert")?.read(home)
 }
 
 struct FileWatches<const N: usize>(FileWatch, [FileWatch; N]);
@@ -467,6 +460,20 @@ mod tests {
         let (_, cert_b) = x509_parser::prelude::parse_x509_certificate(der_b.as_ref()).unwrap();
         assert_ne!(cert_a.public_key().raw, cert_b.public_key().raw);
         assert!(home.load("", "", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_listener_file_over_the_resource_limit_is_refused() {
+        let home = Home::new();
+        home.write(&self_signed().unwrap());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(home.dir.path().join("server.key"))
+            .unwrap()
+            .set_len(DEFAULT_RESOURCE_LIMIT + 1)
+            .unwrap();
+        let error = home.load("server.crt", "server.key", None).err().unwrap();
+        assert!(error.to_string().contains("limit exceeded"), "{error}");
     }
 
     #[tokio::test]

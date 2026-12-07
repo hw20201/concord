@@ -103,22 +103,7 @@ fn ech_key_pem_parser_validates_format_and_rejects_non_x25519_kem() {
         "-----BEGIN ECH KEYS-----\n",
         "-----BEGIN ECH KEYS-----\nProc-Type: 4,PLAIN\nComment: key1\n\n",
     );
-    assert_eq!(
-        parse_ech_keys_pem(with_headers_and_blank.as_bytes())
-            .unwrap()
-            .len(),
-        1
-    );
-    let with_headers_direct = pem.replace(
-        "-----BEGIN ECH KEYS-----\n",
-        "-----BEGIN ECH KEYS-----\nComment: direct\n",
-    );
-    assert_eq!(
-        parse_ech_keys_pem(with_headers_direct.as_bytes())
-            .unwrap()
-            .len(),
-        1
-    );
+    assert!(parse_ech_keys_pem(with_headers_and_blank.as_bytes()).is_err());
 
     let no_trailing_nl = pem.trim_end_matches('\n').replace('\n', "\r\n");
     assert_eq!(
@@ -126,14 +111,9 @@ fn ech_key_pem_parser_validates_format_and_rejects_non_x25519_kem() {
         1
     );
 
-    let skipped_bad_block =
+    let after_a_bad_block =
         format!("-----BEGIN ECH KEYS-----\n!!!not-base64!!!\n-----END ECH KEYS-----\n{pem}");
-    assert_eq!(
-        parse_ech_keys_pem(skipped_bad_block.as_bytes())
-            .unwrap()
-            .len(),
-        1
-    );
+    assert!(parse_ech_keys_pem(after_a_bad_block.as_bytes()).is_err());
 
     let preceded_by_valid_other_block =
         format!("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n{pem}");

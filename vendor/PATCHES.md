@@ -74,6 +74,10 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | Check 62-bit packet payload length, Initial token length, and ACK range count in `u64` before narrowing to `usize` | None as of `7f612970` | Propose to quinn-rs/quinn for 32-bit target safety |
 | quinn-proto | Initialize stock BBR `min_rtt` on the first positive ACK sample, expire it independently of `app_limited`, and detect quiescence exit from per-packet path flight and the protocol-specific application-limited rule | None as of `7f612970` | Propose to quinn-rs/quinn citing Google quiche `bbr_sender.cc`, mihomo `bbr_sender.go:425-426,841`, sing-quic `bandwidth_sampler.go:634-635`, and RFC 9002 §6.3 |
 | quinn-proto | Decouple `TransportConfig::max_datagram_frame_size` from `datagram_receive_buffer_size` (clamped to window), enforce exact wire frame length with `PROTOCOL_VIOLATION`, and reject sending when peer `max_datagram_frame_size < 2` (RFC 9221 §3) | None as of `7f612970` | Propose to quinn-rs/quinn with the DATAGRAM frame-limit and send-bound contracts in `crates/quic/tests/quinn_rfc.rs` |
+| quinn-proto | Credit a datagram's anti-amplification bytes only to the path it came from, the whole datagram, measured before decryption; send an off-path PATH_RESPONSE under its destination's limit and outside the current path's recovery state | None | Propose to quinn-rs/quinn with the cross-address and off-path contracts in `crates/quic/tests/quinn_rfc.rs` (RFC 9000 §8.1, §8.2.2, §9.3.1) |
+| quinn-proto | Reason about RTT, loss and congestion only from acknowledged packets that have a record, apart from the largest number the peer acknowledged, which orders ECN feedback with or without counts | None | Propose with the mixed-ACK contract in `crates/quic/tests/quinn_rfc.rs` (RFC 9000 §9.4, RFC 9002 §5.1) |
+| quinn-proto | Probe Application Data only once the handshake is confirmed, and confirm it on an ACK of a 1-RTT packet | None | Propose with the PTO contracts in `crates/quic/tests/quinn_rfc.rs` (RFC 9002 §6.2.1, RFC 9001 §4.1.2) |
+| quinn-proto | Take the assembler's unique-byte bound in `u64` before narrowing | None | Small bug-fix PR for 32-bit targets |
 | quinn-proto | Read-only `Incoming::initial_src_cid` | None as of 0.11.19 (`quinn-proto/src/endpoint.rs:1224-1228` exposes only `orig_dst_cid`) | Propose to quinn-rs/quinn alongside `quinn::Incoming::initial_src_cid` |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
@@ -81,7 +85,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | shadowsocks | AEAD-2022 padding of 1 to 900 bytes under 900-byte payloads | None | PR citing sing-shadowsocks |
 | shadowsocks | `set_clock`; split halves; owned in-place writes | None | Last, as one design discussion: the largest and most Concord-specific |
 | shadowsocks | Cache a UDP cipher by key bytes, and only after its packet opens | None | Bug-fix PR: unauthenticated datagrams fill the cache |
-| tailscale | `Manager.SetConfigHook`, `Manager.QueryTailnet`, and `Resolver.QueryTailnet` / `SplitRouteFor` | None | Propose an effective-DNS observer hook and a no-default tailnet query path to metacubex/tailscale |
+| tailscale | `Manager.SetConfigHook`, and `QueryTailnet` on `Manager` and `Resolver` | None | Propose an effective-DNS observer hook and a no-default tailnet query path to metacubex/tailscale |
 | tokio | Notify peer workers only after `transition_from_parked` removes self from `idle.sleepers` | None | Bug-fix PR |
 | tokio | Check pending queues in `transition_worker_from_searching` before waking a parked worker | None | Bug-fix PR |
 | tokio | Notify peer workers on `yield_now` only when `should_notify_others()` is true | None | Bug-fix PR |
@@ -533,6 +537,28 @@ behavior change. ShadowQUIC uses it when claiming an authenticating capture.
   (`SendDatagramError::UnsupportedByPeer`) instead of `Some(0)` emitting an illegal 2-byte empty frame. Replaces
   Concord's TLS transport-parameter rewriter `CappedFrame`. Contracts in `crates/quic/tests/quinn_rfc.rs`.
 
+- `src/connection/mod.rs`, `src/connection/paths.rs`, `src/endpoint.rs`: anti-amplification credit goes only to the
+  path a datagram came from, once, for the whole datagram, after processing it, so the datagram that migrates the
+  connection counts on its new path (RFC 9000 §8.1, §9.3.1); the first datagram is measured by the endpoint before
+  decryption shortens it. A PATH_RESPONSE for another address is sent ahead of, and not bound by, the current path's
+  anti-amplification, congestion and pacing limits, and an on-path response queued after it does not hold it back. It
+  is not tracked, as the off-path PATH_CHALLENGE is not, so it stays out of that path's congestion, pacing and loss
+  state. An unvalidated destination gets at most three times the bytes of its datagrams, less what earlier responses
+  took (RFC 9000 §8.2.2); the response queue keeps that count per address from its first datagram and drops a response it cannot pay for.
+  It holds sixteen addresses, and an address with no response waiting gives up its place to a new one.
+- `src/connection/mod.rs`, `src/connection/spaces.rs`: each packet number space keeps two largest acknowledged
+  numbers. The one the ACK names orders ECN feedback, with counts or without them (RFC 9000 §13.4.2.1), and bounds the
+  encoding of sent packet numbers, as upstream does. RTT, loss and congestion reason from the largest acknowledged
+  packet that has a record, with its send time, and the RTT is sampled only when that is the one the ACK names: an
+  off-path probe has no record (§9.4). The sample and the first-sample boundary go to the path that packet was sent on,
+  and to none once that path is released; `Connection::path_of` is the one place a sent packet is matched to its path.
+- `src/connection/mod.rs`, `src/connection/spaces.rs`: no Application Data PTO until the handshake is confirmed
+  (RFC 9002 §6.2.1). A client confirms it on HANDSHAKE_DONE or on an ACK of a packet it sent with 1-RTT keys
+  (RFC 9001 §4.1.2), told from the 0-RTT ones by the first 1-RTT packet number.
+- `src/connection/assembler.rs`: the bound on unique buffered bytes takes its minimum in `u64`; narrowing the span
+  first truncates it on 32-bit targets.
+- `src/tests/mod.rs`: the exact anti-amplification credit of a first and of a migrating coalesced datagram.
+
 Upstream comparison: [quinn main `765abecf`](https://github.com/quinn-rs/quinn/blob/765abecf7b5e18e5eeb8aa46e30e2174c54547d7/quinn-proto/src/connection/spaces.rs)
 still queues only control retransmits in `maybe_queue_probe`, with no equivalent STREAM requeue or ACK-copy
 bookkeeping. The independent upstream DATAGRAM-ready guard is outside this patch.
@@ -543,7 +569,8 @@ Known failures of the crate's own tests, which the workspace does not run: `test
 expects an ACK in every datagram-only packet, the bundling the DATAGRAM ACK change above (`5694ec6e`) removes on
 purpose; `tests::blackhole_after_mtu_change_repairs_itself` expects at least three lost packets, and most likely the
 PTO requeue above (`b8b24977`), which does not report probes as congestion loss, lowers the count (inferred, not
-checked by withdrawing that change alone).
+checked by withdrawing that change alone); `tests::datagram_recv_buffer_overflow` expects the whole receive window as the
+peer's datagram limit, which the DATAGRAM limit change above clamps to what the window can hold.
 
 ## rustls 0.23.46
 
@@ -774,15 +801,15 @@ The package archive checksum is `10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662
   peer's STOP_SENDING becoming `StreamTerminated` and a lost connection its connection error. Withdraw with the h3
   change.
 
-## nowhere 3.5.0
+## nowhere 3.6.1
 
-Source: [NodePassProject/Nowhere](https://github.com/NodePassProject/Nowhere), tag `v3.5.0`,
-commit `000008d143d44688e9ed92363bd7fb1061f2cf06`. Unlike the crates above, Nowhere is not on
+Source: [NodePassProject/Nowhere](https://github.com/NodePassProject/Nowhere), tag `v3.6.1`,
+commit `00000a0f5706767a4a8dc2f662934ec4af282df6`. Unlike the crates above, Nowhere is not on
 crates.io: it is vendored from that tag and wired in as a path dependency
 (`nowhere = { path = "vendor/nowhere" }` in the workspace `Cargo.toml`, used by `concord-proxy`),
 with no `[patch.crates-io]` entry. Only `Cargo.toml`, `LICENSE`, `README.md`, `src/` and the
 `docs/protocol.md`, `docs/configuration.md`, `docs/prelude.md`, `docs/cipher.md`,
-`docs/grade.md` and `docs/telemetry.md` pages are copied, plus a regenerated `Cargo.lock` for standalone builds of the crate (see below);
+`docs/grade.md`, `docs/telemetry.md` and `docs/udp-socket.md` pages are copied, plus a regenerated `Cargo.lock` for standalone builds of the crate (see below);
 `.github/`, `Dockerfile` and `assets/` are omitted.
 
 The vendored `Cargo.toml` keeps its `[profile.release]` (`panic = "abort"`, `lto = "fat"`), but
@@ -869,20 +896,28 @@ path dependency and the crate builds under the workspace's profiles.
 - `src/vector/flow.rs`: `TcpTunnel`, `OpenFlowError`, `carrier()` and `close()` become public;
   `into_parts`, `BoxReader` and `BoxWriter` stay crate-visible.
 - `src/vector/udp_flow/mod.rs`: `UdpTunnel`, `UdpTunnelSender`, `UdpTunnelReceiver` and the
-  free `open_udp` function become public, with the tunnel's `activate`, `cancellation`, `send`,
-  `recv_into`, `split_mut` and `close` methods; the `stream`/`quic` constructors stay
-  crate-visible.
+  free `open_udp` function become public, with the tunnel's `activate`, `cancellation`,
+  `split_mut` and `close` methods; the `stream`/`quic` constructors stay crate-visible.
+  The 3.6 API opens one addressed flow without a target argument. Sending and receiving
+  use the split halves, as upstream now does; the old tunnel convenience methods are gone.
 - `src/vector/udp_flow/io.rs`: `ReceivedUdpPacket`, `UdpTunnelSender::send`,
   `UdpTunnelReceiver::recv_into` and `ReceivedUdpPacket::len`/`payload` become public.
   `ReceivedUdpPacket::is_empty` pairs with the public length query; focused tests cover
-  empty and nonempty buffered and owned packets.
+  empty and nonempty buffered and owned packets. Receive accounting uses the borrowed
+  address validator below instead of constructing a domain `String` it discards.
+- `src/protocol/request.rs`: domain decoding and receive validation share a borrowed
+  decoder, preserving upstream address, port and length checks without allocating a
+  temporary `Target::Domain` during accounting.
+- `src/tests/protocol/request.rs`: borrowed validation is checked against target decoding
+  for IPv4, IPv6, maximum-length and invalid domains, truncated addresses and zero ports.
 - `src/protocol/mod.rs`: `Credentials`, `Target`, `Carrier`, `FlowKind` and `SetupResult` are
   re-exported with `pub use` (`ALPN` was already public); the other codecs and helpers stay
   crate-visible.
 - `Cargo.lock`: the vendored crate keeps a lockfile for standalone builds of the
   path dependency; it was regenerated against the workspace's registry, so its
   dependency versions differ from the tag's lockfile and it is not part of the
-  pinned manifest.
+  pinned manifest. Like the workspace and fuzz lockfiles, it pins `serde_json`
+  1.0.157 to include the fixes for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 - `Cargo.toml`, `src/common/tls.rs`, `src/vector/tls.rs`: the vendored crate uses aws-lc-rs as its
   rustls crypto provider instead of ring (`quinn` `rustls-aws-lc-rs`, `rcgen`
   `aws_lc_rs`, `rustls` `aws_lc_rs`, `tokio-rustls` `aws_lc_rs`, and
@@ -906,17 +941,13 @@ Go module `github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`, w
   timeout stays recognisable.
 - `control/controlclient/direct.go`: the control key fetch and the register response decode wrap their cause
   (`%w`, upstream `%v`), for the same reason.
-- `net/dns/manager.go`: `Manager.SetConfigHook` observes the latest `*dns.Config` successfully installed into
-  `m.resolver` (coalescing concurrent updates; tracked via `installedCfg`, never pending retry configs stored in
-  `m.config` when `compileConfig` fails; cloned and serialized outside `m.mu` under `hookMu`, with a non-reentrant
-  callback contract) so `crates/tsnet/go` builds its digest from the installed DNS config instead of re-deriving
-  `dnsConfigForNetmap` from `tailcfg.DNSConfig` (eventual consistency holds between Go resolver activation and FFI
-  digest arrival in Rust). `Manager.QueryTailnet` mirrors `Manager.Query` while delegating to `Resolver.QueryTailnet`.
-- `net/dns/resolver/tsdns.go`: `Resolver.SetConfig` publishes a single atomic `tailnetSnapshot` containing local
-  hosts, authoritative suffixes, subdomain hosts, and explicit split-DNS routes (excluding `"."` and
-  `cloudHostFallback`); `SetMagicDNSHosts` publishes `magicBox` atomically. `Resolver.QueryTailnet` reads one
-  snapshot per query, handles reverse and non-reverse `PTR` locally or via explicit split routes (guarding empty
-  `PTR` answers in `marshalResponse`), forwards split matches by passing explicit resolvers to
-  `forwarder.forwardWithDestChan` so default resolvers and `cloudHostFallback` are never consulted, and returns
-  `NXDOMAIN` locally for unheld names. `Resolver.SplitRouteFor` exposes the matched explicit split suffix, and
-  `Resolver.TestOnlySetCloudFallback` injects observable cloud fallback resolvers for tests.
+- `net/dns/manager.go`: `Manager.SetConfigHook` hands every `Config` the resolver takes to a hook under `m.mu`
+  (never a retry config kept in `m.config` after `compileConfig` fails), so `crates/tsnet/go` builds its digest from
+  the installed DNS config instead of re-deriving `dnsConfigForNetmap` from `tailcfg.DNSConfig`. The hook must not
+  block or call back into the manager. `Manager.QueryTailnet` is `Manager.Query` through `Resolver.QueryTailnet`.
+- `net/dns/resolver/tsdns.go`: `Resolver.QueryTailnet` is `Resolver.Query`, local answers included, except that a name
+  to be forwarded goes to split DNS routes alone and is `NXDOMAIN` when none covers it.
+  `Resolver.TestOnlySetRoutesOnCloud` gives tests the routes of a cloud host.
+- `net/dns/resolver/forwarder.go`: `setRoutes` passes what the cloud host offers to `setRoutesFrom`, which marks the
+  route it adds for such a host; `resolversFor` with `splitOnly` passes over that route, the default route and
+  `cloudHostFallback`.

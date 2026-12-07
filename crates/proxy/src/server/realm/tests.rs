@@ -20,8 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot::error::TryRecvError;
 
 use super::state::{
-    EVENTS_BUFFER, MAX_PENDING, PendingConnect, RealmSettings, RealmState, SESSION_TTL,
-    Subscription, extract_client_ip,
+    EVENTS_BUFFER, MAX_PENDING, PendingConnect, RealmState, SESSION_TTL, Subscription,
+    extract_client_ip,
 };
 use super::*;
 use crate::server::{Carried, Keep, ServerEnv};
@@ -134,7 +134,6 @@ fn base_cfg(token: &str) -> Hysteria2RealmServer {
         trusted_proxy_header: String::new(),
         realm_name_pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$".into(),
         tls: None,
-        alpn: vec!["h2".into(), "http/1.1".into()],
     }
 }
 
@@ -365,13 +364,12 @@ async fn limits_auth_validation_and_oversized_body() {
     stop.cancel();
 }
 
-fn settings(max_realms_per_ip: usize) -> RealmSettings {
-    RealmSettings {
-        token: "tok".into(),
+fn settings(max_realms_per_ip: usize) -> Hysteria2RealmServer {
+    Hysteria2RealmServer {
         max_realms: 10,
         max_realms_per_ip,
-        trusted_proxy_header: String::new(),
         realm_name_pattern: "^[a-z0-9]+$".into(),
+        ..base_cfg("tok")
     }
 }
 
@@ -441,7 +439,7 @@ fn state_bounds_pending_events_and_reaps_expired_sessions() {
 
 #[test]
 fn an_empty_configured_token_admits_nobody() {
-    let state = RealmState::new(RealmSettings {
+    let state = RealmState::new(Hysteria2RealmServer {
         token: String::new(),
         ..settings(1)
     })
@@ -524,7 +522,26 @@ fn dropping_a_connect_frees_its_nonce() {
     drop(first);
 
     drop(connect(&state, "r1", &nonce(0), now).unwrap());
+    assert_eq!(
+        state.deliver_pending("r1", &sid, &nonce(0), addrs("9.9.9.9:9")),
+        Err(RealmError::AttemptNotFound)
+    );
+    drop(connect(&state, "r1", &nonce(0), now).unwrap());
     assert!(connect(&state, "r1", &nonce(0), now).is_ok());
+}
+
+#[test]
+fn an_answered_connect_leaves_the_next_attempt_on_its_nonce_waiting() {
+    let state = state_with(4);
+    let now = Instant::now();
+    let sid = register(&state, "r1", now);
+    let answer = || state.deliver_pending("r1", &sid, &nonce(0), addrs("9.9.9.9:9"));
+    let first = connect(&state, "r1", &nonce(0), now).unwrap();
+    answer().unwrap();
+    let mut second = connect(&state, "r1", &nonce(0), now).unwrap();
+    drop(first);
+    answer().unwrap();
+    assert_eq!(second.reply.try_recv(), Ok(addrs("9.9.9.9:9")));
 }
 
 #[test]
@@ -651,6 +668,85 @@ async fn every_endpoint_with_a_body_authenticates_before_reading_it() {
             .unwrap();
         assert_eq!(&head, b"HTTP/1.1 401", "{path}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_is_decoded_by_type_as_mihomo_decodes_it() {
+    let state = state_with(4);
+    for (body, said) in [
+        (r#"{"addresses":"1.2.3.4:1"}"#, "invalid json"),
+        ("null", "at least one address required"),
+        (r#"{"nonce":5}"#, "at least one address required"),
+        (r#"[["203.0.113.1:443"]]"#, "invalid json"),
+        (
+            r#"{"addresses":[],"addresses":["203.0.113.1:443"]}"#,
+            "session_id",
+        ),
+    ] {
+        let auth = "Authorization: Bearer tok\r\n";
+        let conn = send_post(&state, "/v1/r1", auth, body.len(), body).await;
+        let response = read_response(conn).await;
+        assert!(response.contains(said), "{body}: {response}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retired_core_ends_a_request_still_sending_its_body() {
+    let core = RealmCore {
+        state: state_with(4),
+        stop: CancellationToken::new(),
+    };
+    let (mut conn, server) = tokio::io::duplex(16 << 10);
+    let remote = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9));
+    tokio::spawn(serve_conn(
+        server,
+        remote,
+        core.state.clone(),
+        core.stop.clone(),
+    ));
+    let body = r#"{"addresses":["203.0.113.1:443"]}"#;
+    let head = format!(
+        "POST /v1/r1 HTTP/1.1\r\nHost: realm\r\nConnection: close\r\nAuthorization: Bearer tok\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    conn.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    drop(core);
+    let _ = conn.write_all(body.as_bytes()).await;
+    assert_eq!(read_response(conn).await, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn deregister_and_events_refuse_a_wrong_token() {
+    let state = state_with(4);
+    let sid = register(&state, "r1", Instant::now());
+    for line in ["DELETE /v1/r1", "GET /v1/r1/events"] {
+        let mut conn = serve_duplex(&state);
+        let request = format!(
+            "{line} HTTP/1.1\r\nHost: realm\r\nConnection: close\r\nAuthorization: Bearer wrong\r\n\r\n"
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        conn.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 401", "{line}");
+    }
+    assert_eq!(state.authorize("r1", &sid, Instant::now()), Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_head_that_stays_unfinished_closes_the_connection() {
+    let state = state_with(4);
+    let mut conn = serve_duplex(&state);
+    conn.write_all(b"POST /v1/r1 HTTP/1.1\r\nHost: realm\r\n")
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let mut response = Vec::new();
+    tokio::time::timeout(READ_HEADER_TIMEOUT * 2, conn.read_to_end(&mut response))
+        .await
+        .expect("the head was awaited past its bound")
+        .unwrap();
+    assert_eq!(started.elapsed(), READ_HEADER_TIMEOUT);
 }
 
 #[tokio::test(start_paused = true)]
@@ -907,7 +1003,31 @@ async fn kept_carries_state_when_unchanged_and_rebuilds_on_change() {
         Err(RealmError::InvalidSessionToken)
     );
 
-    drop(third);
+    let capped = Hysteria2RealmServer {
+        max_realms: 1,
+        ..changed.clone()
+    };
+    let fourth = Realm::new(&capped, &kept, &env).unwrap();
+    assert!(!Arc::ptr_eq(&third.core, &fourth.core));
+
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let secured = Hysteria2RealmServer {
+        tls: Some(concord_config::listener::TcpTls {
+            tls: concord_config::listener::ServerTls {
+                certificate: made.cert.pem(),
+                private_key: made.signing_key.serialize_pem(),
+                client_auth: concord_config::listener::ClientAuth::None,
+                client_auth_cert: String::new(),
+            },
+            ech_key: String::new(),
+        }),
+        ..capped.clone()
+    };
+    let fifth = Realm::new(&secured, &kept, &env).unwrap();
+    assert!(Arc::ptr_eq(&fourth.core, &fifth.core));
+    assert!(fifth.tls.is_some());
+
+    drop((third, fourth, fifth));
     stop.cancel();
 }
 

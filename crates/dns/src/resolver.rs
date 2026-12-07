@@ -246,6 +246,8 @@ impl Cache {
 /// The answer and the id of the record that told it, which every caller joining the flight notes.
 type Outcome = (Result<Arc<Message>, Arc<io::Error>>, Option<u64>);
 type Flight = watch::Receiver<Option<Outcome>>;
+/// A question, whether a node asks it, and the nodes it is asked through.
+type FlightKey = (String, bool, Arc<[Arc<str>]>);
 
 enum Retry {
     Once,
@@ -267,7 +269,7 @@ pub(crate) struct GroupParts {
 
 struct GroupState {
     cache: Cache,
-    flights: HashMap<String, Flight>,
+    flights: HashMap<FlightKey, Flight>,
 }
 
 /// One of the resolvers mihomo builds: its servers, its policy, its own cache.
@@ -364,7 +366,7 @@ impl Group {
 
     fn spawn_flight(
         self: &Arc<Self>,
-        key: String,
+        key: FlightKey,
         asked: Asked<'static>,
         initiator: Initiator,
         tx: watch::Sender<Option<Outcome>>,
@@ -427,18 +429,18 @@ impl Group {
         initiator: Initiator,
         retry: Retry,
     ) -> Flight {
-        let mut key = msg::cache_key(asked.query());
-        if initiator == Initiator::Proxy {
-            key.insert(0, 'p');
-        }
         // A node asking for its own server must not join the flight that dials it.
-        for via in dialer::through().iter() {
-            key.push('\t');
-            key.push_str(via);
-        }
+        let key = (
+            msg::cache_key(asked.query()),
+            initiator == Initiator::Proxy,
+            dialer::through(),
+        );
         let (tx, rx) = {
             let mut state = lock(&self.state);
-            if let Some(rx) = state.flights.get(&key) {
+            // A flight task that panicked or was stopped leaves its entry with no sender.
+            if let Some(rx) = state.flights.get(&key)
+                && rx.has_changed().is_ok()
+            {
                 return rx.clone();
             }
             let (tx, rx) = watch::channel(None);

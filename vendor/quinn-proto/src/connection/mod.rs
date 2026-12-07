@@ -276,7 +276,7 @@ impl Connection {
         let side = connection_side.side();
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(&init_cid, side)),
-            ..PacketSpace::new(now)
+            ..PacketSpace::new()
         };
         let state = State::Handshake(state::Handshake {
             rem_cid_set: side.is_server(),
@@ -322,7 +322,7 @@ impl Connection {
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
             spin: false,
-            spaces: [initial_space, PacketSpace::new(now), PacketSpace::new(now)],
+            spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
             highest_space: SpaceId::Initial,
             prev_crypto: None,
             next_crypto: None,
@@ -514,6 +514,14 @@ impl Connection {
             }
             _ => false,
         };
+
+        // Concord: before the current path's anti-amplification, congestion and pacing limits, which
+        // do not govern another destination.
+        if !close {
+            if let Some(response) = self.send_off_path_response(now, buf) {
+                return Some(response);
+            }
+        }
 
         // Check whether we need to send an ACK_FREQUENCY frame
         if let Some(config) = &self.config.ack_frequency_config {
@@ -880,38 +888,6 @@ impl Connection {
                 }
             }
 
-            // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
-            // validation can occur while the link is saturated.
-            if space_id == SpaceId::Data && num_datagrams == 1 {
-                if let Some((token, remote)) = self.path_responses.pop_off_path(self.path.remote) {
-                    // `unwrap` guaranteed to succeed because `builder_storage` was populated just
-                    // above.
-                    let mut builder = builder_storage.take().unwrap();
-                    trace!("PATH_RESPONSE {:08x} (off-path)", token);
-                    buf.write(frame::FrameType::PATH_RESPONSE);
-                    buf.write(token);
-                    self.stats.frame_tx.path_response += 1;
-                    builder.pad_to(MIN_INITIAL_SIZE);
-                    builder.finish_standalone(
-                        now,
-                        self,
-                        Some(SentFrames {
-                            non_retransmits: true,
-                            ..SentFrames::default()
-                        }),
-                        buf,
-                    );
-                    self.stats.udp_tx.on_sent(1, buf.len());
-                    return Some(Transmit {
-                        destination: remote,
-                        size: buf.len(),
-                        ecn: None,
-                        segment_size: None,
-                        src_ip: self.local_ip,
-                    });
-                }
-            }
-
             let sent =
                 self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
 
@@ -1027,7 +1003,7 @@ impl Connection {
                 non_retransmits: true,
                 ..Default::default()
             };
-            builder.finish_standalone(now, self, Some(sent_frames), buf);
+            builder.finish_standalone(now, self, sent_frames, buf);
 
             self.stats.path.sent_plpmtud_probes += 1;
             num_datagrams = 1;
@@ -1106,16 +1082,66 @@ impl Connection {
         // sending a datagram of this size
         builder.pad_to(MIN_INITIAL_SIZE);
 
+        Some(self.finish_off_path(builder, destination, now, buf))
+    }
+
+    // Concord: a datagram for another address than the current path's is not tracked, which keeps it
+    // out of that path's congestion, pacing and loss state.
+    fn finish_off_path(
+        &mut self,
+        builder: PacketBuilder,
+        destination: SocketAddr,
+        now: Instant,
+        buf: &mut Vec<u8>,
+    ) -> Transmit {
         builder.finish(self, now, buf);
         self.stats.udp_tx.on_sent(1, buf.len());
-
-        Some(Transmit {
+        Transmit {
             destination,
             size: buf.len(),
             ecn: None,
             segment_size: None,
             src_ip: self.local_ip,
-        })
+        }
+    }
+
+    // Concord: send a PATH_RESPONSE whose destination is not the current path.
+    fn send_off_path_response(&mut self, now: Instant, buf: &mut Vec<u8>) -> Option<Transmit> {
+        loop {
+            let (token, remote, allowance) = self.path_responses.pop_off_path(self.path.remote)?;
+            let validated = self
+                .prev_path
+                .as_ref()
+                .is_some_and(|(_, path)| path.remote == remote && path.validated);
+            let size = match validated {
+                true => usize::from(MIN_INITIAL_SIZE),
+                false => Ord::min(allowance, usize::from(MIN_INITIAL_SIZE)),
+            };
+            // Concord: an address whose challenge arrived while it was the current path has paid
+            // nothing here; its peer has to ask again.
+            if size < self.predict_1rtt_overhead(None) + 9 {
+                continue;
+            }
+            buf.reserve(usize::from(MIN_INITIAL_SIZE));
+            let mut builder = PacketBuilder::new(
+                now,
+                SpaceId::Data,
+                self.rem_cids.active(),
+                buf,
+                usize::from(MIN_INITIAL_SIZE),
+                0,
+                false,
+                self,
+            )?;
+            trace!("PATH_RESPONSE {:08x} (off-path)", token);
+            buf.write(frame::FrameType::PATH_RESPONSE);
+            buf.write(token);
+            self.stats.frame_tx.path_response += 1;
+            builder.pad_to(size as u16);
+            let transmit = self.finish_off_path(builder, remote, now, buf);
+            self.path_responses.on_datagram_sent(remote, transmit.size);
+            return Some(transmit);
+        }
     }
 
     /// Indicate what types of frames are ready to send for the given space
@@ -1181,18 +1207,22 @@ impl Connection {
 
                 self.stats.udp_rx.datagrams += 1;
                 self.stats.udp_rx.bytes += first_decode.len() as u64;
-                let data_len = first_decode.len();
+                let datagram_len = first_decode.len() + remaining.as_ref().map_or(0, |x| x.len());
 
                 self.handle_decode(now, remote, ecn, first_decode);
-                // The current `path` might have changed inside `handle_decode`,
-                // since the packet could have triggered a migration. Make sure
-                // the data received is accounted for the most recent path by accessing
-                // `path` after `handle_decode`.
-                self.path.total_recvd = self.path.total_recvd.saturating_add(data_len as u64);
-
                 if let Some(data) = remaining {
                     self.stats.udp_rx.bytes += data.len() as u64;
                     self.handle_coalesced(now, remote, ecn, data);
+                }
+                // Concord: the anti-amplification credit belongs to the address a datagram came
+                // from (RFC 9000 §8.1, §9.3.1). Credit after processing, so that the datagram which
+                // migrates the connection counts on its new path.
+                if remote == self.path.remote {
+                    self.path.total_recvd =
+                        self.path.total_recvd.saturating_add(datagram_len as u64);
+                } else {
+                    self.path_responses
+                        .on_datagram_received(remote, datagram_len);
                 }
 
                 self.config.qlog_sink.emit_recovery_metrics(
@@ -1515,22 +1545,6 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
-        let new_largest = {
-            let space = &mut self.spaces[space];
-            if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
-                space.largest_acked_packet = Some(ack.largest);
-                if let Some(info) = space.sent_packets.get(&ack.largest) {
-                    // This should always succeed, but a misbehaving peer might ACK a packet we
-                    // haven't sent. At worst, that will result in us spuriously reducing the
-                    // congestion window.
-                    space.largest_acked_packet_sent = info.time_sent;
-                }
-                true
-            } else {
-                false
-            }
-        };
-
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
@@ -1540,9 +1554,26 @@ impl Connection {
             }
         }
 
-        if newly_acked.is_empty() {
-            return Ok(());
+        // Concord: what the peer says it has seen orders its ECN feedback and bounds the encoding of
+        // our packet numbers; it may name a packet that has no record.
+        let state = &mut self.spaces[space];
+        let new_largest = state.largest_acked_packet.is_none_or(|pn| ack.largest > pn);
+        if new_largest {
+            state.largest_acked_packet = Some(ack.largest);
         }
+
+        let Some(newest) = newly_acked.max() else {
+            return Ok(());
+        };
+        // `advanced_on` is the path generation of the packet that raises the recorded number.
+        let (recorded_sent, advanced_on) = match state.largest_recorded_ack {
+            Some((pn, sent)) if pn >= newest => (sent, None),
+            _ => {
+                let info = &state.sent_packets[&newest];
+                state.largest_recorded_ack = Some((newest, info.time_sent));
+                (info.time_sent, Some(info.path_generation))
+            }
+        };
 
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
@@ -1576,11 +1607,12 @@ impl Connection {
             now,
             self.path.in_flight.bytes,
             self.app_limited,
-            self.spaces[space].largest_acked_packet,
+            self.spaces[space].largest_recorded_ack.map(|(pn, _)| pn),
             self.spaces.each_ref().map(|space| space.next_packet_number),
         );
 
-        if new_largest && ack_eliciting_acked {
+        if let Some(generation) = advanced_on.filter(|_| newest == ack.largest && ack_eliciting_acked)
+        {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
             } else {
@@ -1589,11 +1621,13 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
-            if self.path.first_packet_after_rtt_sample.is_none() {
-                self.path.first_packet_after_rtt_sample =
-                    Some((space, self.spaces[space].next_packet_number));
+            let rtt = now.saturating_duration_since(recorded_sent);
+            let boundary = (space, self.spaces[space].next_packet_number);
+            // Concord: the sample is of the path the packet went out on, which after a move need
+            // not be the current one (RFC 9000 §9.4). A released path takes none.
+            if let Some(path) = self.path_of(generation) {
+                path.rtt.update(ack_delay, rtt);
+                path.first_packet_after_rtt_sample.get_or_insert(boundary);
             }
         }
 
@@ -1605,21 +1639,24 @@ impl Connection {
         }
 
         // Explicit congestion notification
-        if self.path.sending_ecn {
+        // We only examine ECN feedback from ACKs that we are certain we received in transmit order,
+        // allowing us to compute an increase in ECN counts to compare against the number of newly
+        // acked packets that remains well-defined in the presence of arbitrary packet reordering.
+        // Concord: missing counts fail validation under the same condition (RFC 9000 §13.4.2.1).
+        if self.path.sending_ecn && new_largest {
             if let Some(ecn) = ack.ecn {
-                // We only examine ECN counters from ACKs that we are certain we received in transmit
-                // order, allowing us to compute an increase in ECN counts to compare against the number
-                // of newly acked packets that remains well-defined in the presence of arbitrary packet
-                // reordering.
-                if new_largest {
-                    let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
-                }
+                self.process_ecn(now, space, newly_acked.len() as u64, ecn, recorded_sent);
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
                 debug!("ECN not acknowledged by peer");
                 self.path.sending_ecn = false;
             }
+        }
+
+        // Concord: RFC 9001 §4.1.2 — an ACK of a 1-RTT packet confirms the client's handshake as
+        // HANDSHAKE_DONE does. 0-RTT packets share the number space.
+        if space == SpaceId::Data && newest >= self.spaces[space].first_1rtt_packet_number {
+            self.confirm_handshake(now);
         }
 
         self.set_loss_detection_timer(now);
@@ -1750,7 +1787,7 @@ impl Connection {
         let rtt = self.path.rtt.conservative();
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
-        let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
+        let (largest_acked_packet, _) = self.spaces[pn_space].largest_recorded_ack.unwrap();
         let packet_threshold = self.config.packet_threshold as u64;
         let mut size_of_lost_packets = 0u64;
 
@@ -1905,8 +1942,9 @@ impl Connection {
                 continue;
             }
             if space == SpaceId::Data {
-                // Skip ApplicationData until handshake completes.
-                if self.is_handshaking() {
+                // Concord: skip ApplicationData until the handshake is confirmed (RFC 9002
+                // §6.2.1); until then the peer may be unable to read it.
+                if self.is_handshaking() || self.spaces[SpaceId::Handshake].crypto.is_some() {
                     return result;
                 }
                 // Include max_ack_delay and backoff for ApplicationData.
@@ -2071,7 +2109,7 @@ impl Connection {
     pub(crate) fn handle_first_packet(
         &mut self,
         now: Instant,
-        remote: SocketAddr,
+        datagram_len: usize,
         ecn: Option<EcnCodepoint>,
         packet_number: u64,
         packet: InitialPacket,
@@ -2080,8 +2118,9 @@ impl Connection {
         let span = trace_span!("first recv");
         let _guard = span.enter();
         debug_assert!(self.side.is_server());
-        let len = packet.header_data.len() + packet.payload.len();
-        self.path.total_recvd = len as u64;
+        let remote = self.path.remote;
+        // Concord: measured by the endpoint before decryption removed the Initial's tag.
+        self.path.total_recvd = datagram_len as u64;
 
         match self.state {
             State::Handshake(ref mut state) => {
@@ -2248,6 +2287,8 @@ impl Connection {
         );
         trace!("{:?} keys ready", space);
         if space == SpaceId::Data {
+            // Concord: tells 1-RTT packet numbers from 0-RTT ones in on_ack_received.
+            self.spaces[space].first_1rtt_packet_number = self.spaces[space].next_packet_number;
             // Precompute the first key update
             self.next_crypto = Some(
                 self.crypto
@@ -2262,6 +2303,13 @@ impl Connection {
         if space == SpaceId::Data && self.side.is_client() {
             // Discard 0-RTT keys because 1-RTT keys are available.
             self.zero_rtt_crypto = None;
+        }
+    }
+
+    // Concord: the Handshake keys last until the handshake is confirmed (RFC 9001 §4.9.2).
+    fn confirm_handshake(&mut self, now: Instant) {
+        if self.spaces[SpaceId::Handshake].crypto.is_some() {
+            self.discard_space(now, SpaceId::Handshake);
         }
     }
 
@@ -2295,7 +2343,6 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
     ) {
-        self.path.total_recvd = self.path.total_recvd.saturating_add(data.len() as u64);
         let mut remaining = Some(data);
         while let Some(data) = remaining {
             match PartialDecode::new(
@@ -2575,7 +2622,7 @@ impl Connection {
                     crypto: Some(self.crypto.initial_keys(&rem_cid, self.side.side())),
                     next_packet_number: self.spaces[SpaceId::Initial].next_packet_number,
                     crypto_offset: client_hello.len() as u64,
-                    ..PacketSpace::new(now)
+                    ..PacketSpace::new()
                 };
                 self.spaces[SpaceId::Initial]
                     .pending
@@ -3073,9 +3120,8 @@ impl Connection {
                             "client sent HANDSHAKE_DONE",
                         ));
                     }
-                    if self.spaces[SpaceId::Handshake].crypto.is_some() {
-                        self.discard_space(now, SpaceId::Handshake);
-                    }
+                    // Concord: shared with the ACK of a 1-RTT packet.
+                    self.confirm_handshake(now);
                 }
             }
         }
@@ -3801,11 +3847,16 @@ impl Connection {
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
     fn remove_in_flight(&mut self, packet: &SentPacket) -> Option<&mut PathData> {
-        // Visit known paths from newest to oldest to find the one `packet` was sent on
+        let path = self.path_of(packet.path_generation)?;
+        path.remove_in_flight(packet).then_some(path)
+    }
+
+    fn path_of(&mut self, generation: u64) -> Option<&mut PathData> {
+        // Visit known paths from newest to oldest
         [&mut self.path]
             .into_iter()
             .chain(self.prev_path.as_mut().map(|(_, data)| data))
-            .find_map(|path| path.remove_in_flight(packet).then_some(path))
+            .find(|path| path.generation() == generation)
     }
 
     /// Terminate the connection instantly, without sending a close packet

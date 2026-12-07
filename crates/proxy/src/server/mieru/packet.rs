@@ -1,10 +1,11 @@
-use crate::mieru::sessions::{Farewell, SendGate};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant as StdInstant;
 
+use concord_common::Tasks;
 use concord_common::addr::unmap;
 use concord_common::serve::{
     HeldUdp, InboundCx, Peer, ReloadOutcome, StartedUdp, UdpEndpoint, UdpReload, UdpServe,
@@ -12,22 +13,20 @@ use concord_common::serve::{
 use concord_common::task::until_cancelled;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::auth::{new_session_id, valid_server_direction};
-use super::session_io::{ServerOut, ServerSink, ServerStream};
-use super::udp_session::{self, UdpSessionInit};
+use super::udp_session::ServerUdpRole;
 use super::{Shared, serve_over_udp};
 use crate::mieru::MTU;
-use crate::mieru::cipher::PacketCipher;
-use crate::mieru::frame::{self, DataFrame};
-use crate::mieru::meta::{self, Meta, NONCE_LEN, invalid};
+use crate::mieru::meta::{self, Meta, NONCE_LEN};
 use crate::mieru::packet::{
-    EVENT_QUEUE, INBOUND_QUEUE, Inbound, MAX_PADDING, NON_HEADER, OUT_QUEUE, PACKET_OVERHEAD, TICK,
-    parse_payload,
+    Datagrams, EVENT_QUEUE, INBOUND_QUEUE, Inbound, NON_HEADER, OUT_QUEUE, TICK, parse_payload,
 };
-use crate::mieru::padding;
-use crate::mieru::pattern::Pattern;
+use crate::mieru::session::Session;
+use crate::mieru::stream::MieruStream;
+use crate::mieru::underlay::{Link, Out};
 use crate::util::lock;
 
 pub(super) struct MieruUdp {
@@ -71,70 +70,45 @@ impl UdpEndpoint for MieruUdp {
     }
 }
 
+#[derive(Clone)]
 struct UdpHandle {
-    cipher: Arc<PacketCipher>,
-    user: Arc<str>,
+    datagrams: Arc<Datagrams>,
     inbound: mpsc::Sender<Inbound>,
 }
 
 #[derive(Default)]
 pub(super) struct SessionTable {
-    by_key: HashMap<(SocketAddr, u32), UdpHandle>,
-    by_peer: HashMap<SocketAddr, Vec<u32>>,
+    peers: HashMap<SocketAddr, HashMap<u32, UdpHandle>>,
 }
 
 impl SessionTable {
-    fn peer_ciphers(&self, peer: SocketAddr) -> Vec<(Arc<PacketCipher>, Arc<str>)> {
-        let Some(ids) = self.by_peer.get(&peer) else {
-            return Vec::new();
-        };
-        ids.iter()
-            .filter_map(|id| {
-                self.by_key
-                    .get(&(peer, *id))
-                    .map(|h| (h.cipher.clone(), h.user.clone()))
-            })
+    fn of_peer(&self, peer: SocketAddr) -> Vec<Arc<Datagrams>> {
+        self.peers
+            .get(&peer)
+            .into_iter()
+            .flat_map(HashMap::values)
+            .map(|handle| handle.datagrams.clone())
             .collect()
     }
 
-    fn insert(&mut self, peer: SocketAddr, id: u32, handle: UdpHandle) {
-        self.by_key.insert((peer, id), handle);
-        let list = self.by_peer.entry(peer).or_default();
-        if !list.contains(&id) {
-            list.push(id);
-        }
+    fn session(&self, peer: SocketAddr, id: u32) -> Option<UdpHandle> {
+        self.peers.get(&peer)?.get(&id).cloned()
     }
 
     pub(super) fn remove(&mut self, peer: SocketAddr, id: u32) {
-        self.by_key.remove(&(peer, id));
-        if let Some(list) = self.by_peer.get_mut(&peer) {
-            list.retain(|entry| *entry != id);
-            if list.is_empty() {
-                self.by_peer.remove(&peer);
+        if let Some(sessions) = self.peers.get_mut(&peer) {
+            sessions.remove(&id);
+            if sessions.is_empty() {
+                self.peers.remove(&peer);
             }
-        }
-    }
-
-    fn route(&self, peer: SocketAddr, id: u32, seg: Inbound) -> Result<(), Inbound> {
-        match self.by_key.get(&(peer, id)) {
-            Some(handle) => {
-                let _ = handle.inbound.try_send(seg);
-                Ok(())
-            }
-            None => Err(seg),
         }
     }
 
     fn prune_closed(&mut self) {
-        let closed: Vec<(SocketAddr, u32)> = self
-            .by_key
-            .iter()
-            .filter(|(_, h)| h.inbound.is_closed())
-            .map(|(k, _)| *k)
-            .collect();
-        for (peer, id) in closed {
-            self.remove(peer, id);
-        }
+        self.peers.retain(|_, sessions| {
+            sessions.retain(|_, handle| !handle.inbound.is_closed());
+            !sessions.is_empty()
+        });
     }
 }
 
@@ -166,26 +140,19 @@ pub(super) async fn send_datagram(
 async fn udp_loop(
     socket: Arc<PortSocket>,
     bound: SocketAddr,
-    mut current: watch::Receiver<(Arc<Shared>, Arc<InboundCx>)>,
+    current: watch::Receiver<(Arc<Shared>, Arc<InboundCx>)>,
 ) {
     let bound_v6 = bound.is_ipv6();
     let local = SocketAddr::new(unmap(bound.ip()), bound.port());
     let die = &socket.stop;
     let stop_on_exit = die.clone().drop_guard();
     let table = Arc::new(Mutex::new(SessionTable::default()));
-    let mut shared = current.borrow_and_update().0.clone();
     let mut buf = vec![0u8; 2048];
     let mut clean = tokio::time::interval(TICK);
 
     loop {
         tokio::select! {
             () = die.cancelled() => break,
-            changed = current.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                shared = current.borrow_and_update().0.clone();
-            }
             _ = clean.tick() => {
                 lock(&table).prune_closed();
             }
@@ -203,7 +170,7 @@ async fn udp_loop(
                 };
                 let peer = SocketAddr::new(unmap(from.ip()), from.port());
                 let Some(raw) = buf.get(..len) else { continue };
-                let cx = current.borrow().1.clone();
+                let (shared, cx) = current.borrow().clone();
                 let dispatch = DispatchCx {
                     shared: &shared,
                     socket: &socket,
@@ -218,9 +185,7 @@ async fn udp_loop(
     }
 
     drop(stop_on_exit);
-    let mut guard = lock(&table);
-    guard.by_key.clear();
-    guard.by_peer.clear();
+    lock(&table).peers.clear();
 }
 
 struct DispatchCx<'a> {
@@ -237,28 +202,11 @@ async fn handle_packet(dcx: &DispatchCx<'_>, peer: SocketAddr, raw: &[u8]) {
         return;
     }
     let (header, rest) = raw.split_at(NON_HEADER);
-    let (nonce, sealed_meta) = header.split_at(NONCE_LEN);
+    let (nonce, _) = header.split_at(NONCE_LEN);
 
-    let (meta_bytes, cipher, user, discovered_user_id) =
-        match try_existing(dcx.table, peer, nonce, sealed_meta) {
-            Some((meta_bytes, cipher, user)) => (meta_bytes, cipher, user, None),
-            None => {
-                let Some(hit) = dcx.shared.users.discover(
-                    header,
-                    Some(peer.ip()),
-                    dcx.shared.user_hint_is_mandatory,
-                    meta::unix_now(),
-                ) else {
-                    return;
-                };
-                let cipher = Arc::new(PacketCipher::new(
-                    &hit.key,
-                    &hit.user,
-                    dcx.shared.pattern.nonce.clone(),
-                ));
-                (hit.meta_bytes, cipher, hit.user, Some(hit.user_id))
-            }
-        };
+    let Some((meta, datagrams, session)) = authenticate(dcx, peer, header) else {
+        return;
+    };
     if dcx
         .shared
         .replays
@@ -267,52 +215,29 @@ async fn handle_packet(dcx: &DispatchCx<'_>, peer: SocketAddr, raw: &[u8]) {
     {
         return;
     }
-    let Ok(meta) = Meta::decode(&meta_bytes) else {
-        return;
-    };
     if !valid_server_direction(&meta) {
         return;
     }
-    let Ok(payload) = parse_payload(&cipher, nonce, meta, rest) else {
+    let Ok(payload) = parse_payload(&datagrams.cipher, nonce, meta, rest) else {
         return;
     };
-    if let Some(user_id) = discovered_user_id {
-        dcx.shared.users.record_authenticated(peer.ip(), user_id);
-    }
     let seg = Inbound { meta, payload };
 
+    if let Some(inbound) = session {
+        let _ = inbound.try_send(seg);
+        return;
+    }
     match meta {
         Meta::Session {
             kind: meta::OPEN_REQUEST,
             ..
         } => {
-            let Some(id) = new_session_id(&meta) else {
-                return;
-            };
-            let routed = lock(dcx.table).route(peer, id, seg);
-            if let Err(seg) = routed {
-                open_udp_session(dcx, peer, id, cipher, user, seg);
+            if let Some(id) = new_session_id(&meta) {
+                open_udp_session(dcx, peer, id, datagrams, seg);
             }
         }
-        Meta::Session {
-            kind: meta::CLOSE_REQUEST | meta::CLOSE_RESPONSE,
-            id,
-            ..
-        } => {
-            let _ = lock(dcx.table).route(peer, id, seg);
-        }
         Meta::Data { id, unack, .. } => {
-            let missing = lock(dcx.table).route(peer, id, seg).is_err();
-            if missing
-                && let Ok(close) = session_datagram(
-                    &cipher,
-                    &user,
-                    &dcx.shared.pattern,
-                    meta::CLOSE_REQUEST,
-                    id,
-                    unack,
-                )
-            {
+            if let Ok(close) = datagrams.session(meta::CLOSE_REQUEST, id, unack, &[]) {
                 let _ = send_datagram(dcx.socket, dcx.bound_v6, &close, peer).await;
             }
         }
@@ -320,65 +245,97 @@ async fn handle_packet(dcx: &DispatchCx<'_>, peer: SocketAddr, raw: &[u8]) {
     }
 }
 
-fn try_existing(
-    table: &Arc<Mutex<SessionTable>>,
+/// Reads a datagram's header. A session's id takes only what that session's own key opens,
+/// and comes with its inbound queue; anything for a free id is for the current users to
+/// admit, as the user the returned builder answers as.
+fn authenticate(
+    dcx: &DispatchCx<'_>,
     peer: SocketAddr,
-    nonce: &[u8],
-    sealed_meta: &[u8],
-) -> Option<(Vec<u8>, Arc<PacketCipher>, Arc<str>)> {
-    let candidates = lock(table).peer_ciphers(peer);
-    for (cipher, user) in candidates {
-        if let Ok(meta_bytes) = cipher.open(nonce, sealed_meta) {
-            return Some((meta_bytes, cipher, user));
-        }
+    header: &[u8],
+) -> Option<(Meta, Arc<Datagrams>, Option<mpsc::Sender<Inbound>>)> {
+    let (nonce, sealed_meta) = header.split_at(NONCE_LEN);
+    let open = |datagrams: &Datagrams| datagrams.cipher.open(nonce, sealed_meta).ok();
+    let session = |meta: &Meta| {
+        let (Meta::Session { id, .. } | Meta::Data { id, .. }) = *meta;
+        lock(dcx.table).session(peer, id)
+    };
+
+    // Any key of the source's sessions reads the id.
+    let held = lock(dcx.table).of_peer(peer);
+    let read = held
+        .iter()
+        .find_map(|datagrams| Some((datagrams, open(datagrams)?)));
+    if let Some((reader, bytes)) = read
+        && let Ok(named) = Meta::decode(&bytes)
+        && let Some(own) = session(&named)
+    {
+        // The builder that read the header holds the session's key if it is the session's own.
+        let meta = if Arc::ptr_eq(reader, &own.datagrams) {
+            named
+        } else {
+            Meta::decode(&open(&own.datagrams)?).ok()?
+        };
+        return Some((meta, own.datagrams, Some(own.inbound)));
     }
-    None
+
+    let hit =
+        dcx.shared
+            .users
+            .discover(header, dcx.shared.user_hint_is_mandatory, meta::unix_now())?;
+    let meta = Meta::decode(&hit.meta_bytes).ok()?;
+    if session(&meta).is_some() {
+        return None;
+    }
+    // A user and key this source already uses keep their builder, whose nonce pattern may
+    // apply to its first packet only.
+    let datagrams = held
+        .into_iter()
+        .find(|held| {
+            held.user == hit.user && *held.pattern == *dcx.shared.pattern && open(held).is_some()
+        })
+        .unwrap_or_else(|| {
+            Arc::new(Datagrams::new(
+                &hit.key,
+                &hit.user,
+                dcx.shared.pattern.clone(),
+                MTU,
+            ))
+        });
+    Some((meta, datagrams, None))
 }
 
 fn open_udp_session(
     dcx: &DispatchCx<'_>,
     peer_src: SocketAddr,
     id: u32,
-    cipher: Arc<PacketCipher>,
-    user: Arc<str>,
+    datagrams: Arc<Datagrams>,
     first: Inbound,
 ) {
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
     let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
     let _ = inbound_tx.try_send(first);
-    {
-        let mut guard = lock(dcx.table);
-        if guard.by_key.contains_key(&(peer_src, id)) {
-            return;
-        }
-        guard.insert(
-            peer_src,
-            id,
-            UdpHandle {
-                cipher: cipher.clone(),
-                user: user.clone(),
-                inbound: inbound_tx,
-            },
-        );
-    }
-    let sink = Arc::new(UdpSessionSink { out: out_tx });
-    let session = udp_session::spawn(UdpSessionInit {
+    match lock(dcx.table).peers.entry(peer_src).or_default().entry(id) {
+        Entry::Occupied(_) => return,
+        Entry::Vacant(slot) => slot.insert(UdpHandle {
+            datagrams: datagrams.clone(),
+            inbound: inbound_tx,
+        }),
+    };
+    let user = datagrams.user.clone();
+    let role = ServerUdpRole {
         socket: Arc::downgrade(dcx.socket),
         bound_v6: dcx.bound_v6,
         peer: peer_src,
-        id,
-        cipher,
-        user: user.clone(),
-        pattern: dcx.shared.pattern.clone(),
+        datagrams,
         table: dcx.table.clone(),
         die: dcx.socket.stop.clone(),
-        events: events_tx,
-        inbound: inbound_rx,
+        client_low_entropy: false,
         tasks: dcx.cx.tasks.clone(),
-    });
-    dcx.cx.tasks.spawn(session.run(out_rx));
-    let stream = ServerStream::new(id, sink, events_rx, meta::MAX_PDU);
+    };
+    let session = Session::new(role, id, events_tx, inbound_rx);
+    spawn_session(&dcx.cx.tasks, dcx.socket.stop.clone(), session, out_rx);
+    let stream = MieruStream::accepted(id, Arc::new(UdpSessionLink), (out_tx, events_rx));
     let peer = Peer {
         src: peer_src,
         local: dcx.local,
@@ -388,95 +345,22 @@ fn open_udp_session(
         .spawn(serve_over_udp(stream, user, peer, dcx.cx.clone()));
 }
 
-struct UdpSessionSink {
-    out: mpsc::Sender<ServerOut>,
+/// The session ends with the port as well as the engine, which also stops the delivery of
+/// what it received to a reader that never comes.
+fn spawn_session(
+    tasks: &Tasks,
+    port: CancellationToken,
+    session: Session<ServerUdpRole>,
+    out_rx: mpsc::Receiver<Out>,
+) -> JoinHandle<()> {
+    tasks.spawn(async move {
+        until_cancelled(&port, session.run(out_rx)).await;
+    })
 }
 
-impl SendGate<ServerOut> for UdpSessionSink {}
+struct UdpSessionLink;
 
-impl ServerSink for UdpSessionSink {
-    fn sender(&self) -> mpsc::Sender<ServerOut> {
-        self.out.clone()
-    }
-
-    fn release(&self, id: u32, farewell: Farewell) {
-        if !farewell.packet_close() {
-            return;
-        }
-        // A full queue needs no waiter: this sink holds the last sender, whose drop closes
-        // the session as the frame would.
-        let _ = self.out.try_send(ServerOut::Close { id });
-    }
-}
-
-fn padding_cap(payload: usize, existing: usize, configured: usize) -> usize {
-    let room = MTU.saturating_sub(payload + PACKET_OVERHEAD);
-    let base = if room <= existing {
-        0
-    } else {
-        (room - existing).min(MAX_PADDING)
-    };
-    base.min(configured)
-}
-
-pub(super) fn session_datagram(
-    cipher: &PacketCipher,
-    user: &str,
-    pattern: &Pattern,
-    kind: u8,
-    id: u32,
-    seq: u32,
-) -> io::Result<Vec<u8>> {
-    let cap = padding_cap(0, 0, pattern.max_end);
-    let padding = padding::session_padding(cap, PACKET_OVERHEAD, user);
-    let mut out = Vec::with_capacity(PACKET_OVERHEAD + padding.len());
-    frame::write_session(&mut cipher.sealer(), kind, id, seq, &[], &padding, &mut out)?;
-    Ok(out)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "packet data frame encodes all Mieru dataAck header fields"
-)]
-pub(super) fn data_datagram(
-    cipher: &PacketCipher,
-    pattern: &Pattern,
-    kind: u8,
-    id: u32,
-    seq: u32,
-    ack: (u32, u16),
-    fragment: u8,
-    payload: &[u8],
-    client_low: bool,
-) -> io::Result<Vec<u8>> {
-    let low = pattern
-        .low_entropy
-        .filter(|_| kind == meta::DATA_S2C && client_low);
-    let wire_len = match low {
-        Some(low) => padding::encoded_len(payload.len(), low.mode)?,
-        None => payload.len(),
-    };
-    let prefix = padding::middle_padding(padding_cap(wire_len, 0, pattern.max_middle));
-    let suffix = padding::middle_padding(padding_cap(wire_len, prefix.len(), pattern.max_end));
-    let frame = DataFrame {
-        kind,
-        id,
-        seq,
-        unack: ack.0,
-        window: ack.1,
-        fragment,
-        prefix: &prefix,
-        suffix: &suffix,
-        payload,
-        low,
-    };
-    let mut out = Vec::with_capacity(PACKET_OVERHEAD + wire_len + prefix.len() + suffix.len());
-    frame::write_data(&mut cipher.sealer(), &frame, &mut out)?;
-    if low.is_some() && out.len() > MTU {
-        return Err(invalid("low entropy datagram exceeds the MTU"));
-    }
-    Ok(out)
-}
+impl Link for UdpSessionLink {}
 
 #[cfg(test)]
 #[allow(
@@ -486,23 +370,38 @@ pub(super) fn data_datagram(
 mod tests {
     use std::time::Duration;
 
-    use concord_common::Tasks;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::mieru::cipher::PacketCipher;
+    use crate::mieru::pattern::Pattern;
 
-    /// A session whose peer closed while its second chunk still waits to be read, and the
-    /// task running it.
-    async fn closed_by_peer_unread() -> (ServerStream, tokio::task::JoinHandle<()>) {
+    fn datagrams() -> Arc<Datagrams> {
+        let pattern = Arc::new(Pattern::parse("").unwrap());
+        Arc::new(Datagrams::new(&[0; 32], "alice", pattern, MTU))
+    }
+
+    struct Closed {
+        stream: MieruStream,
+        running: tokio::task::JoinHandle<()>,
+        table: Arc<Mutex<SessionTable>>,
+        peer: SocketAddr,
+        port: CancellationToken,
+    }
+
+    /// A session closed, by the peer or by a shutdown here, while its second chunk still
+    /// waits to be read.
+    async fn closed_unread(by_peer: bool) -> Closed {
         let (udp, _released) = HeldUdp::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let socket = Arc::new(PortSocket {
             udp,
             stop: CancellationToken::new(),
         });
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let pattern = Arc::new(Pattern::parse("").unwrap());
-        let cipher = Arc::new(PacketCipher::new(&[0; 32], "alice", pattern.nonce.clone()));
+        let pattern = Pattern::parse("").unwrap();
+        let cipher = PacketCipher::new(&[0; 32], "alice", pattern.nonce.clone());
+        let tasks = Tasks::current(Default::default(), Default::default());
         let (events, events_rx) = mpsc::channel(1);
         let (out, out_rx) = mpsc::channel(OUT_QUEUE);
         let (inbound, inbound_rx) = mpsc::channel(4);
@@ -536,52 +435,86 @@ mod tests {
             session_segment(meta::OPEN_REQUEST, 0),
             data_segment(1),
             data_segment(2),
-            session_segment(meta::CLOSE_REQUEST, 3),
         ] {
             inbound.try_send(segment).ok().unwrap();
         }
-        let session = udp_session::spawn(UdpSessionInit {
+        let close = session_segment(meta::CLOSE_REQUEST, 3);
+        if by_peer {
+            inbound.try_send(close).ok().unwrap();
+        }
+        let peer = client.local_addr().unwrap();
+        let table = Arc::new(Mutex::new(SessionTable::default()));
+        lock(&table).peers.entry(peer).or_default().insert(
+            1,
+            UdpHandle {
+                datagrams: datagrams(),
+                inbound,
+            },
+        );
+        let role = ServerUdpRole {
             socket: Arc::downgrade(&socket),
             bound_v6: false,
-            peer: client.local_addr().unwrap(),
-            id: 1,
-            cipher: cipher.clone(),
-            user: "alice".into(),
-            pattern,
-            table: Default::default(),
+            peer,
+            datagrams: datagrams(),
+            table: table.clone(),
             die: socket.stop.clone(),
-            events,
-            inbound: inbound_rx,
-            tasks: Tasks::current(Default::default(), Default::default()),
-        });
-        let sink = Arc::new(UdpSessionSink { out });
-        let stream = ServerStream::new(1, sink, events_rx, meta::MAX_PDU);
-        let running = tokio::spawn(session.run(out_rx));
+            client_low_entropy: false,
+            tasks: tasks.clone(),
+        };
+        let session = Session::new(role, 1, events, inbound_rx);
+        let mut stream = MieruStream::accepted(1, Arc::new(UdpSessionLink), (out, events_rx));
+        let running = spawn_session(&tasks, socket.stop.clone(), session, out_rx);
+        if !by_peer {
+            // Both chunks are in before the close can be seen.
+            let mut acked = [0; 2048];
+            while {
+                tokio::time::timeout(Duration::from_secs(5), client.recv(&mut acked))
+                    .await
+                    .expect("the data is acknowledged")
+                    .unwrap();
+                let sealed = &acked[NONCE_LEN..NON_HEADER];
+                let reply = cipher.open(&acked[..NONCE_LEN], sealed).unwrap();
+                !matches!(Meta::decode(&reply).unwrap(), Meta::Data { unack: 3, .. })
+            } {}
+            stream.shutdown().await.unwrap();
+        }
+        let told = if by_peer {
+            meta::CLOSE_RESPONSE
+        } else {
+            meta::CLOSE_REQUEST
+        };
 
         let mut buf = [0; 2048];
         loop {
             tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
                 .await
-                .expect("the close is answered")
+                .expect("the peer is told")
                 .unwrap();
             let sealed = &buf[NONCE_LEN..NON_HEADER];
             let reply = cipher.open(&buf[..NONCE_LEN], sealed).unwrap();
             if matches!(
                 Meta::decode(&reply).unwrap(),
-                Meta::Session {
-                    kind: meta::CLOSE_RESPONSE,
-                    ..
-                }
+                Meta::Session { kind, .. } if kind == told
             ) {
                 break;
             }
         }
-        (stream, running)
+        Closed {
+            stream,
+            running,
+            table,
+            peer,
+            port: socket.stop.clone(),
+        }
     }
 
     #[tokio::test]
     async fn a_write_after_the_peer_closed_fails_while_its_data_is_undelivered() {
-        let (mut stream, running) = closed_by_peer_unread().await;
+        let Closed {
+            mut stream,
+            running,
+            ..
+        } = closed_unread(true).await;
         assert!(!running.is_finished(), "delivery is not held back");
         let err = stream.write_all(b"late").await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -590,12 +523,45 @@ mod tests {
 
     #[tokio::test]
     async fn a_shutdown_after_the_peer_closed_succeeds_and_the_data_is_still_read() {
-        let (mut stream, running) = closed_by_peer_unread().await;
+        let Closed {
+            mut stream,
+            running,
+            ..
+        } = closed_unread(true).await;
         stream.shutdown().await.unwrap();
         let mut got = Vec::new();
         stream.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, [0, 0]);
         running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_leaves_the_table_before_its_data_is_read() {
+        for by_peer in [false, true] {
+            let mut closed = closed_unread(by_peer).await;
+            let left = async {
+                while lock(&closed.table).session(closed.peer, 1).is_some() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), left)
+                .await
+                .unwrap_or_else(|_| panic!("the id stays taken, by the peer: {by_peer}"));
+            assert!(!closed.running.is_finished(), "delivery is not held back");
+            let mut got = Vec::new();
+            closed.stream.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, [0, 0], "closed by the peer: {by_peer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_port_ends_a_delivery_nobody_reads() {
+        let closed = closed_unread(false).await;
+        closed.port.cancel();
+        tokio::time::timeout(Duration::from_secs(5), closed.running)
+            .await
+            .expect("the delivery ends")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -630,8 +596,6 @@ mod tests {
             stop: stop.clone(),
         });
         let holder = Arc::downgrade(&socket);
-        let pattern = Arc::new(Pattern::parse("").unwrap());
-        let cipher = Arc::new(PacketCipher::new(&[0; 32], "alice", pattern.nonce.clone()));
         let (events, _app) = mpsc::channel(1);
         let (_out, out) = mpsc::channel(1);
         let (peer, inbound) = mpsc::channel(1);
@@ -647,20 +611,17 @@ mod tests {
             payload: Vec::new(),
         })
         .unwrap_or_else(|_| panic!("close request should fit"));
-        let session = udp_session::spawn(UdpSessionInit {
+        let role = ServerUdpRole {
             socket: holder.clone(),
             bound_v6: false,
             peer: addr,
-            id: 1,
-            cipher,
-            user: "alice".into(),
-            pattern,
+            datagrams: datagrams(),
             table: Default::default(),
             die: stop.clone(),
-            events,
-            inbound,
+            client_low_entropy: false,
             tasks: Tasks::current(Default::default(), Default::default()),
-        });
+        };
+        let session = Session::new(role, 1, events, inbound);
         session.run(out).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while holder.strong_count() < 2 {

@@ -1710,10 +1710,6 @@ async fn snell_random_probe_matches_mihomo() {
             (&b"GET http://[fe80::1%25\xff]/ HTTP/1.1\r\n"[..], false),
             (&b"GET / HTTP/1.1\r\nBad\x01: v\r\n"[..], false),
             (&b"GET / HTTP/1.1\r\nHost: a\x01\r\n"[..], false),
-            (
-                &b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection:\r\n Upgrade\r\n\r\n"[..],
-                false,
-            ),
             (&b"GET foo HTTP/1.1\r\n"[..], true),
             (&b"GET / HTTP/1.1junk\r\n"[..], true),
             (&b"GET / HTTP/1.1 x\r\n"[..], true),
@@ -1732,6 +1728,41 @@ async fn snell_random_probe_matches_mihomo() {
                 &b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"[..],
                 true,
             ),
+            (&b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: \r\n\r\n"[..], true),
+            (&b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: x\r\n\r\n"[..], true),
+            (&b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: +1\r\n\r\n"[..], true),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: 9223372036854775808\r\n\r\n"
+                    [..],
+                true,
+            ),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"
+                    [..],
+                true,
+            ),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n"
+                    [..],
+                false,
+            ),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+                true,
+            ),
+            (
+                &b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    [..],
+                true,
+            ),
+            (
+                &b"GET / HTTP/1.0\r\nConnection: Upgrade\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+                false,
+            ),
+            (
+                &b"GET / HTTP/0.0\r\nConnection: Upgrade\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+                true,
+            ),
         ] {
             let concord_closed = probe_obfs_http_closed_early(*c_port, probe).await.unwrap();
             let mihomo_closed = probe_obfs_http_closed_early(*m_port, probe).await.unwrap();
@@ -1744,6 +1775,16 @@ async fn snell_random_probe_matches_mihomo() {
                 "obfs-http probe {probe:?}: Concord closed={concord_closed} != mihomo closed={mihomo_closed}"
             );
         }
+        // The registered `chunked` difference: mihomo goes on to read the body.
+        let probe = b"GET / HTTP/0.0\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(
+            probe_obfs_http_closed_early(*c_port, probe).await.unwrap(),
+            "obfs-http: Concord kept a chunked HTTP/0.0 request open"
+        );
+        assert!(
+            !probe_obfs_http_closed_early(*m_port, probe).await.unwrap(),
+            "obfs-http: mihomo closed a chunked HTTP/0.0 request"
+        );
     }
     engine.shutdown().await;
 }

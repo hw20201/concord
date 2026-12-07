@@ -27,8 +27,8 @@ use super::frame::{CMD_SYN, MAX_FRAME};
 use super::owner::AcceptStream;
 pub(super) use super::owner::{Chunk, Flow};
 use super::owner::{
-    ClosePlan, Entry, LentReader, OpenWatch, QueuedLease, ReleaseAction, RemoteClose,
-    SessionCloseGuard, StreamSlot, StreamTable,
+    ClosePlan, Entry, LentReader, OpenWatch, ReleaseAction, RemoteClose, SessionCloseGuard,
+    StreamTable,
 };
 use super::padding::{Padding, parse_map};
 use super::pool::Pool;
@@ -64,7 +64,7 @@ pub(super) enum Role {
 }
 
 pub(super) struct ClientSide {
-    seq: u64,
+    pub(super) seq: u64,
     pool: Weak<Pool>,
     watch: OpenWatch,
     tasks: Tasks,
@@ -205,6 +205,9 @@ impl Session {
         }
     }
 
+    /// Writes a continued frame from the stream's own task while the writer is parked. Once a
+    /// byte is on the wire the frame is committed here: what is left, or its flush, is queued
+    /// before the table is unlocked, so no close of the stream can drop it.
     pub(super) fn try_write_owned(
         self: &Arc<Self>,
         cx: &mut Context<'_>,
@@ -212,31 +215,37 @@ impl Session {
         flow: &Arc<Flow>,
         frame: &mut StreamBuffer,
     ) -> io::Result<OwnedWriteTry> {
-        let mut table = lock(&self.streams);
+        let table = lock(&self.streams);
         if self.die.is_cancelled() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let Some(slot) = table.match_open(sid, flow, self) else {
+        if !table.holds(sid, flow) {
             return Ok(OwnedWriteTry::Stale);
-        };
+        }
         let mut parked = self.writer.try_lock().ok();
         let Some(writer) = parked.as_mut().and_then(|parked| parked.as_mut()) else {
-            return Ok(OwnedWriteTry::Queue(slot.claim()));
+            return Ok(OwnedWriteTry::Queue);
         };
         let mut sink = std::pin::Pin::new(&mut writer.sink);
         match sink.as_mut().poll_write(cx, frame.as_slice()) {
-            Poll::Pending => return Ok(OwnedWriteTry::Queue(slot.claim())),
+            Poll::Pending => return Ok(OwnedWriteTry::Queue),
             Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
             Poll::Ready(Ok(n)) => frame.consume(n)?,
             Poll::Ready(Err(err)) => return Err(err),
         }
-        if !frame.is_empty() {
-            return Ok(OwnedWriteTry::Queue(slot.claim()));
+        if frame.is_empty()
+            && let Poll::Ready(result) = sink.poll_flush(cx)
+        {
+            return result.map(|()| OwnedWriteTry::Done);
         }
-        match sink.poll_flush(cx) {
-            Poll::Ready(result) => result.map(|()| OwnedWriteTry::Done),
-            Poll::Pending => Ok(OwnedWriteTry::Queue(QueuedLease::NONE)),
-        }
+        drop(parked);
+        flow.send(|| {
+            Out::Payload(Payload::OwnedFrame {
+                frame: frame.take_owned(),
+                kind: OwnedWrite::Continued,
+            })
+        })?;
+        Ok(OwnedWriteTry::Done)
     }
 
     /// Reads the stream's next frame with the reader the session lent it. Ready(None) when the
@@ -308,28 +317,36 @@ impl Session {
         drop(plan.entry);
         self.give_back(&flow);
         match plan.release {
-            #[cfg(feature = "server")]
             ReleaseAction::None => {}
             ReleaseAction::Close => self.close(),
-            ReleaseAction::Pool(side) => match side.pool.upgrade() {
-                Some(pool) => pool.return_idle(side.seq, || self.close()),
-                None => self.close(),
-            },
+            ReleaseAction::Pool(pool, seq) => pool.return_idle(seq),
+        }
+    }
+
+    /// Removes a stream under the table lock and carries out what that leaves to do.
+    fn finish_stream(
+        self: &Arc<Self>,
+        remove: impl FnOnce(&mut StreamTable, Option<&Arc<Pool>>) -> Option<ClosePlan>,
+    ) {
+        // Upgraded outside the table lock: dropping the last `Pool` inside it would close its
+        // sessions, which takes that lock.
+        let pool = match &self.role {
+            Role::Client(side) => side.pool.upgrade(),
+            #[cfg(feature = "server")]
+            Role::Server(_) => None,
+        };
+        let plan = remove(&mut lock(&self.streams), pool.as_ref());
+        if let Some(plan) = plan {
+            self.finish_plan(plan);
         }
     }
 
     pub(super) fn finish_local(self: &Arc<Self>, sid: u32, flow: &Arc<Flow>) {
-        let plan = lock(&self.streams).finish_local(sid, flow, self);
-        if let Some(plan) = plan {
-            self.finish_plan(plan);
-        }
+        self.finish_stream(|table, pool| table.finish_local(sid, flow, &self.role, pool));
     }
 
     fn finish_remote(self: &Arc<Self>, sid: u32, close: RemoteClose) {
-        let plan = lock(&self.streams).finish_remote(sid, close, self);
-        if let Some(plan) = plan {
-            self.finish_plan(plan);
-        }
+        self.finish_stream(|table, pool| table.finish_remote(sid, close, &self.role, pool));
     }
 
     fn read_target(&self, sid: u32) -> DataTarget {
@@ -456,7 +473,7 @@ impl Session {
                 Step::Reply(reply) => {
                     let deadline = tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT;
                     if !self
-                        .send_control(reply, ControlEnd::KeepOpen, QueuedLease::NONE, deadline)
+                        .send_control(reply, ControlEnd::KeepOpen, deadline)
                         .await
                     {
                         return Ok(None);
@@ -550,12 +567,8 @@ impl ClientSession {
             if self.die.is_cancelled() {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            let Some(sid) = table.alloc_sid() else {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            };
-            table
-                .map
-                .insert(sid, StreamSlot::open(Entry::new(tx, flow.clone())));
+            let sid = table.alloc_sid();
+            table.map.insert(sid, Entry::new(tx, flow.clone()));
             sid
         };
         // Close the session if open_stream is dropped before returning a stream.
@@ -686,7 +699,6 @@ async fn read_loop(session: Arc<Session>, source: BoxRead, guard: SessionCloseGu
             .send_control(
                 last,
                 ControlEnd::CloseSession,
-                QueuedLease::NONE,
                 tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT,
             )
             .await
@@ -709,7 +721,7 @@ mod tests {
         }
 
         pub(crate) fn set_next_sid(&self, next: u32) {
-            lock(&self.streams).next_sid = Some(next);
+            lock(&self.streams).last_sid = next - 1;
         }
     }
 
@@ -725,9 +737,7 @@ mod tests {
         let flow = Arc::new(Flow::default());
         let (fin_tx, _fin_rx) = mpsc::channel(1);
         let mut table = StreamTable::new(fin_tx);
-        table
-            .map
-            .insert(1, StreamSlot::open(Entry::new(tx, flow.clone())));
+        table.map.insert(1, Entry::new(tx, flow.clone()));
         let session = Arc::new(Session {
             out,
             writer: Mutex::new(None),
@@ -816,7 +826,7 @@ mod tests {
         let payload = vec![0x5a; 100];
         let mut buffer = relay_buffer(0, &payload);
         assert_eq!(write_buffer(&mut stream, &mut buffer).await.unwrap(), 100);
-        let Some(Out::Payload(Payload::Data(bytes, _))) = queue.recv().await else {
+        let Some(Out::Payload(Payload::Data(bytes))) = queue.recv().await else {
             panic!("expected a copied frame");
         };
         assert_eq!(bytes, frame(CMD_PSH, 1, &payload));
@@ -827,7 +837,7 @@ mod tests {
             write_buffer(&mut stream, &mut buffer).await.unwrap(),
             MAX_FRAME
         );
-        let Some(Out::Payload(Payload::Data(bytes, _))) = queue.recv().await else {
+        let Some(Out::Payload(Payload::Data(bytes))) = queue.recv().await else {
             panic!("expected copied first frame");
         };
         assert_eq!(bytes, frame(CMD_PSH, 1, &payload[..MAX_FRAME]));
@@ -858,7 +868,7 @@ mod tests {
         );
         assert!(matches!(
             queue.recv().await,
-            Some(Out::Payload(Payload::Data(_, _)))
+            Some(Out::Payload(Payload::Data(_)))
         ));
         assert_eq!(write_buffer(&mut stream, &mut buffer).await.unwrap(), 100);
         assert_eq!(sender.capacity(), 0);
@@ -1285,22 +1295,28 @@ mod tests {
         assert_eq!(stream.read(&mut got).await.unwrap(), 0);
     }
 
+    #[cfg(feature = "server")]
     #[tokio::test]
     async fn a_session_with_two_streams_keeps_its_reader() {
-        let (near, mut far) = tokio::io::duplex(1 << 17);
-        let pool = Pool::new(false, 0, crate::testing::test_tasks());
-        let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
-        let session = Session::start(Box::new(near), 1, &pool, padding, "");
-        let mut first = session.open_stream(Vec::new()).await.unwrap();
-        let mut second = session.open_stream(Vec::new()).await.unwrap();
+        let (mut peer, mut streams) = served();
+        let md5 = Padding::parse(b"stop=1").unwrap().md5;
+        let settings = format!("v=1\npadding-md5={md5}");
+        peer.write_all(&frame(CMD_SETTINGS, 0, settings.as_bytes()))
+            .await
+            .unwrap();
+        peer.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
+        peer.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
+        let mut first = streams.recv().await.unwrap();
+        let mut second = streams.recv().await.unwrap();
+        let session = first.test_session();
         let mut got = [0];
         for byte in *b"abc" {
-            far.write_all(&frame(CMD_PSH, 1, &[byte])).await.unwrap();
+            peer.write_all(&frame(CMD_PSH, 1, &[byte])).await.unwrap();
             first.read_exact(&mut got).await.unwrap();
             assert_eq!(got, [byte]);
             assert!(!matches!(*lock(&session.reader), LentReader::Lent { .. }));
         }
-        far.write_all(&frame(CMD_PSH, 2, b"d")).await.unwrap();
+        peer.write_all(&frame(CMD_PSH, 2, b"d")).await.unwrap();
         second.read_exact(&mut got).await.unwrap();
         assert_eq!(got, *b"d");
         session.close();
@@ -2309,8 +2325,97 @@ mod tests {
     }
 
     #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn server_refuses_a_sid_not_above_the_highest_it_has_taken() {
+        let (gate, mut client, ctrl) = make_gate_stream();
+        let tasks = crate::testing::test_tasks();
+        let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
+        let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<AnyTlsStream>();
+        Session::start_server(
+            Box::new(gate),
+            padding,
+            &tasks,
+            Box::new(move |s| {
+                let _ = acc_tx.send(s);
+            }),
+        );
+
+        client
+            .write_all(&frame(CMD_SETTINGS, 0, b"v=2\npadding-md5=none"))
+            .await
+            .unwrap();
+        client.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
+        client.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
+        client
+            .write_all(&frame(CMD_HEART_REQUEST, 200, &[]))
+            .await
+            .unwrap();
+        let mut s2 = acc_rx.recv().await.unwrap();
+        let session = s2.test_session();
+        let mut cursor = 0;
+        let opened = collect_until_heart(&ctrl, &mut cursor, 200).await;
+        assert!(
+            opened.iter().all(|(cmd, _, _)| *cmd != CMD_FIN),
+            "a repeated SYN of an open stream is ignored: {opened:?}"
+        );
+
+        // Stream 2's data is still queued when the peer closes it and names the id again.
+        ctrl.block_write.store(true, Ordering::Release);
+        let entered = ctrl.write_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        s2.write_all(b"old-data").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("old data did not reach the writer");
+        client.write_all(&frame(CMD_FIN, 2, &[])).await.unwrap();
+        client.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
+        client
+            .write_all(&frame(CMD_PSH, 2, b"refused"))
+            .await
+            .unwrap();
+        client.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
+        client
+            .write_all(&frame(CMD_PSH, 3, b"live-3"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lock(&session.streams).open_entry(2).is_some() || session.out.capacity() > 0 {
+                assert!(acc_rx.try_recv().is_err(), "SYN(2) must not open again");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("FIN(2)+SYN(2) was not processed");
+        ctrl.unblock_write();
+        let mut s3 = acc_rx.recv().await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = s3.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"live-3");
+        s3.write_all(b"reply-3").await.unwrap();
+
+        client.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
+        client
+            .write_all(&frame(CMD_HEART_REQUEST, 201, &[]))
+            .await
+            .unwrap();
+        let mut frames = collect_until_heart(&ctrl, &mut cursor, 201).await;
+        frames.retain(|(cmd, _, _)| *cmd == CMD_PSH || *cmd == CMD_FIN);
+        assert_eq!(
+            frames,
+            vec![
+                (CMD_PSH, 2, b"old-data".to_vec()),
+                (CMD_FIN, 2, Vec::new()),
+                (CMD_PSH, 3, b"reply-3".to_vec()),
+                (CMD_FIN, 1, Vec::new()),
+            ]
+        );
+        assert!(acc_rx.try_recv().is_err());
+    }
+
+    #[cfg(feature = "server")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn server_admits_idle_lower_or_reused_sid_and_isolates_old_generation() {
+    async fn a_closed_stream_emits_nothing_and_leaves_the_lent_reader_to_its_owner() {
         use tokio_util::task::TaskTracker;
 
         let (gate, mut client, ctrl) = make_gate_stream();
@@ -2328,91 +2433,43 @@ mod tests {
             }),
         );
 
-        // Phase 0: out-of-order SYN(2) before idle lower SYN(1) must admit BOTH streams (matching
-        // sing-anytls lazy SYN ordering); duplicate active SYN(2) is silently ignored.
         client
             .write_all(&frame(CMD_SETTINGS, 0, b"v=2\npadding-md5=none"))
             .await
             .unwrap();
-        client.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
-        client
-            .write_all(&frame(CMD_PSH, 2, b"live-2"))
-            .await
-            .unwrap();
-        client
-            .write_all(&frame(CMD_PSH, 1, b"live-1"))
-            .await
-            .unwrap();
+        for sid in 1..=3 {
+            client.write_all(&frame(CMD_SYN, sid, &[])).await.unwrap();
+        }
         client
             .write_all(&frame(CMD_HEART_REQUEST, 100, &[]))
             .await
             .unwrap();
         client.flush().await.unwrap();
-
-        let mut s2 = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("server did not accept stream 2")
-            .unwrap();
-        let session = s2.test_session();
-        let mut s1 = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("server must admit idle lower stream ID 1 after SYN(2)")
-            .unwrap();
+        let s1 = acc_rx.recv().await.unwrap();
+        let mut s2 = acc_rx.recv().await.unwrap();
+        let mut s3 = acc_rx.recv().await.unwrap();
+        let session = s1.test_session();
         let mut wire_cursor = 0usize;
         let _handshake = collect_until_heart(&ctrl, &mut wire_cursor, 100).await;
-        assert!(
-            acc_rx.try_recv().is_err(),
-            "duplicate active SYN(2) must be ignored"
-        );
         let mut buf = [0u8; 32];
-        let n2 = tokio::time::timeout(Duration::from_secs(2), s2.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n2], b"live-2");
-        let n1 = tokio::time::timeout(Duration::from_secs(2), s1.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n1], b"live-1");
 
-        // Phase 1: remote FIN(1) frees sid 1 and SYN(1) immediately reuses it; old s1's late
-        // handshake_success() must fail with BrokenPipe and dropping old s1 must NOT remove or
-        // FIN the live new-generation stream on sid 1.
+        // The peer closes stream 1: its late SYNACK and its drop reach nothing.
         client.write_all(&frame(CMD_FIN, 1, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
         client
-            .write_all(&frame(CMD_PSH, 1, b"reused-1"))
+            .write_all(&frame(CMD_HEART_REQUEST, 101, &[]))
             .await
             .unwrap();
         client.flush().await.unwrap();
-        let mut s1_new = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("server must admit reused idle sid 1 after FIN")
-            .unwrap();
+        let after_fin = collect_until_heart(&ctrl, &mut wire_cursor, 101).await;
+        assert!(after_fin.is_empty(), "{after_fin:?}");
         let err = s1
             .handshake_success()
             .await
-            .expect_err("closed old generation must not send late SYNACK on reused sid");
+            .expect_err("a closed stream must not send a late SYNACK");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         drop(s1);
-        let n1_new = tokio::time::timeout(Duration::from_secs(2), s1_new.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n1_new], b"reused-1");
-        assert!(lock(&session.streams).map.contains_key(&1));
 
-        // Phase 2: open stream 3 and warm it into continued owned direct-write mode
-        // (`session.writer == Some`), then advance the wire cursor strictly AFTER warm-up.
-        client.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-        client.flush().await.unwrap();
-        let mut s3 = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("server did not accept stream 3")
-            .unwrap();
+        // Warm stream 3 into continued owned direct-write mode.
         let mut warm1 = relay_buffer(HEADER, b"w1");
         assert_eq!(write_buffer(&mut s3, &mut warm1).await.unwrap(), 2);
         let mut warm2 = relay_buffer(HEADER, b"w2");
@@ -2429,27 +2486,17 @@ mod tests {
             parse_wire_frames(&lock(&ctrl.written)[wire_cursor..post_close_cursor]);
         assert!(
             between_frames.iter().all(|(_, sid, _)| *sid != 1),
-            "old sid 1 handshake_success/drop must emit zero frames before warm-up cursor: {between_frames:?}"
+            "closed stream 1 must emit no frame: {between_frames:?}"
         );
 
-        // Phase 3: close and reuse sid 3; closed old s3's owned write must return BrokenPipe,
-        // preserve caller buffer without prepended header, and emit 0 wire bytes.
         client.write_all(&frame(CMD_FIN, 3, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
+        client.write_all(&frame(CMD_FIN, 2, &[])).await.unwrap();
         client
-            .write_all(&frame(CMD_PSH, 3, b"reused-3"))
+            .write_all(&frame(CMD_HEART_REQUEST, 102, &[]))
             .await
             .unwrap();
         client.flush().await.unwrap();
-        let mut s3_new = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("server must admit reused idle sid 3")
-            .unwrap();
-        let n3 = tokio::time::timeout(Duration::from_secs(2), s3_new.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n3], b"reused-3");
+        let _ = collect_until_heart(&ctrl, &mut post_close_cursor, 102).await;
 
         let mut owned = relay_buffer(HEADER, b"old-owned");
         let o_res = write_buffer(&mut s3, &mut owned).await;
@@ -2467,24 +2514,6 @@ mod tests {
         assert!(owned.headroom() >= HEADER);
         drop(s3);
 
-        // Phase 4: close and reuse sid 2; closed old s2's queued write must return BrokenPipe.
-        client.write_all(&frame(CMD_FIN, 2, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
-        client
-            .write_all(&frame(CMD_PSH, 2, b"reused-2"))
-            .await
-            .unwrap();
-        client.flush().await.unwrap();
-        let mut s2_new = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("server must admit reused idle sid 2")
-            .unwrap();
-        let n2_new = tokio::time::timeout(Duration::from_secs(2), s2_new.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n2_new], b"reused-2");
-
         let q_res = s2.write_all(b"old-queued").await;
         assert_eq!(
             q_res
@@ -2495,64 +2524,33 @@ mod tests {
         assert!(!session.is_closed());
         drop(s2);
 
-        s1_new.write_all(b"reply-1").await.unwrap();
-        s2_new.write_all(b"reply-2").await.unwrap();
-        s3_new.write_all(b"reply-3").await.unwrap();
         client
-            .write_all(&frame(CMD_HEART_REQUEST, 102, &[]))
+            .write_all(&frame(CMD_HEART_REQUEST, 103, &[]))
             .await
             .unwrap();
         client.flush().await.unwrap();
-
-        let frames = collect_until_heart(&ctrl, &mut post_close_cursor, 102).await;
-        let for_sid = |target: u32| -> Vec<(u8, Vec<u8>)> {
-            frames
-                .iter()
-                .filter(|(_, sid, _)| *sid == target)
-                .map(|(cmd, _, body)| (*cmd, body.clone()))
-                .collect()
-        };
-        assert_eq!(
-            for_sid(1),
-            vec![(CMD_PSH, b"reply-1".to_vec())],
-            "reused sid 1 must contain only new-generation reply: {frames:?}"
-        );
-        assert_eq!(
-            for_sid(2),
-            vec![(CMD_PSH, b"reply-2".to_vec())],
-            "reused sid 2 must contain only new-generation reply: {frames:?}"
-        );
-        assert_eq!(
-            for_sid(3),
-            vec![(CMD_PSH, b"reply-3".to_vec())],
-            "reused sid 3 must contain only new-generation reply: {frames:?}"
-        );
-        assert_eq!(
-            frames.len(),
-            3,
-            "post-close window before heartbeat fence must contain only the 3 new-generation replies: {frames:?}"
+        let frames = collect_until_heart(&ctrl, &mut post_close_cursor, 103).await;
+        assert!(
+            frames.is_empty(),
+            "closed streams must emit nothing: {frames:?}"
         );
 
-        // Verify LentReader identity arbitration across distinct streams: a foreign open Flow
-        // cannot steal or return stream 3's lent reader once streams 1 and 2 close.
-        drop(s1_new);
-        drop(s2_new);
-        let s3_new_flow = lock(&session.streams)
-            .open_entry(3)
-            .expect("reused stream 3 missing")
+        // A foreign open Flow cannot steal or return the reader lent to stream 4.
+        client.write_all(&frame(CMD_SYN, 4, &[])).await.unwrap();
+        client.flush().await.unwrap();
+        let mut s4 = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
+            .await
+            .expect("server did not accept stream 4")
+            .unwrap();
+        let s4_flow = lock(&session.streams)
+            .open_entry(4)
+            .expect("stream 4 missing")
             .flow
             .clone();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&session.streams).map.len() != 1 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
         for msg in [b"warm-lent-1".as_slice(), b"warm-lent-2", b"lent-3"] {
-            client.write_all(&frame(CMD_PSH, 3, msg)).await.unwrap();
+            client.write_all(&frame(CMD_PSH, 4, msg)).await.unwrap();
             client.flush().await.unwrap();
-            let n = tokio::time::timeout(Duration::from_secs(2), s3_new.read(&mut buf))
+            let n = tokio::time::timeout(Duration::from_secs(2), s4.read(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2560,18 +2558,18 @@ mod tests {
         }
         assert!(matches!(
             &*lock(&session.reader),
-            LentReader::Lent { flow, .. } if Arc::ptr_eq(flow, &s3_new_flow)
+            LentReader::Lent { flow, .. } if Arc::ptr_eq(flow, &s4_flow)
         ));
         let foreign = Arc::new(Flow::default());
         session.give_back(&foreign);
-        let stolen = poll_fn(|cx| Poll::Ready(session.poll_lent(cx, 3, &foreign))).await;
+        let stolen = poll_fn(|cx| Poll::Ready(session.poll_lent(cx, 4, &foreign))).await;
         assert!(matches!(stolen, Poll::Ready(None)));
         assert!(matches!(
             &*lock(&session.reader),
-            LentReader::Lent { flow, .. } if Arc::ptr_eq(flow, &s3_new_flow)
+            LentReader::Lent { flow, .. } if Arc::ptr_eq(flow, &s4_flow)
         ));
 
-        drop(s3_new);
+        drop(s4);
         token.cancel();
         tokio::time::timeout(Duration::from_secs(2), async {
             while !tracker.is_empty() {
@@ -2586,84 +2584,410 @@ mod tests {
     async fn last_stream_close_under_sustained_write_backpressure_reclaims_session() {
         use tokio_util::task::TaskTracker;
 
-        for disable_reuse in [true, false] {
+        let (gate, _far, ctrl) = make_gate_stream();
+        let tracker = TaskTracker::new();
+        let token = CancellationToken::new();
+        let tasks = Tasks::current(tracker.clone(), token.clone());
+        let pool = Pool::new(false, 0, tasks.clone());
+        let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
+        let ticket = pool.ticket();
+        let session = Session::start(Box::new(gate), 1, &pool, padding, "");
+        assert!(pool.register(session.clone(), ticket));
+
+        let mut stream = session
+            .open_stream(b"hello".to_vec())
+            .await
+            .expect("open_stream");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session.out.capacity() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("initial open did not drain");
+
+        // Create sustained write backpressure: block GateWrite and saturate OUT_QUEUE.
+        ctrl.block_write.store(true, Ordering::Release);
+        stream.write_all(b"block-writer").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), ctrl.write_entered.notified())
+            .await
+            .expect("write_loop did not block in GateWrite");
+        stream.write_all(b"fill-queue").await.unwrap();
+        assert_eq!(session.out.capacity(), 0);
+
+        pool.start_cleaner(Duration::from_millis(15), Duration::from_millis(25));
+
+        // Close and drop the last user stream while write backpressure persists indefinitely.
+        stream.shutdown().await.unwrap();
+        drop(stream);
+
+        assert!(
+            !session.is_closed(),
+            "reusable session should enter idle before cleaner timeout"
+        );
+        assert_eq!(
+            pool.idle_count(),
+            1,
+            "reusable session must enter pool.idle immediately despite write backpressure"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !session.is_closed() || pool.session_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("idle cleaner did not reap reusable session under sustained write backpressure");
+
+        ctrl.unblock_write();
+        token.cancel();
+        drop(pool);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tracker.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("session tasks did not exit");
+    }
+
+    const SLACK: Duration = Duration::from_millis(100);
+
+    /// The write half, beside the read half that keeps a split stream's other side alive.
+    fn writing_end(
+        stream: super::super::stream::AnyTlsStream,
+        split: bool,
+    ) -> (Option<concord_common::BoxRead>, concord_common::BoxWrite) {
+        use concord_common::Stream as _;
+
+        if split {
+            let (reader, writer) = Box::new(stream).into_split();
+            (Some(reader), writer)
+        } else {
+            (None, Box::new(stream))
+        }
+    }
+
+    /// One frame on the stalled wire and one filling the queue.
+    async fn fill_the_queue(writer: &mut concord_common::BoxWrite, ctrl: &GateControl) {
+        ctrl.block_write.store(true, Ordering::Release);
+        writer.write_all(b"tail-1").await.unwrap();
+        ctrl.write_entered.notified().await;
+        writer.write_all(b"tail-2").await.unwrap();
+    }
+
+    /// A full queue, and a given-up write in line behind it.
+    async fn leave_a_cancelled_write(writer: &mut concord_common::BoxWrite, ctrl: &GateControl) {
+        fill_the_queue(writer, ctrl).await;
+        tokio::select! {
+            biased;
+            _ = writer.write_all(b"never") => panic!("the queue has no room"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retired_client_session_sends_its_last_frames_before_closing() {
+        for (writable_again, split) in [(true, false), (true, true), (false, false)] {
             let (gate, _far, ctrl) = make_gate_stream();
-            let tracker = TaskTracker::new();
-            let token = CancellationToken::new();
-            let tasks = Tasks::current(tracker.clone(), token.clone());
-            let pool = Pool::new(disable_reuse, 0, tasks.clone());
+            let tracker = tokio_util::task::TaskTracker::new();
+            let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
+            let pool = Pool::new(true, 0, tasks);
             let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
             let ticket = pool.ticket();
             let session = Session::start(Box::new(gate), 1, &pool, padding, "");
             assert!(pool.register(session.clone(), ticket));
+            let stream = session.open_stream(b"dst".to_vec()).await.unwrap();
+            while session.out.capacity() == 0 || lock(&ctrl.written).is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let cursor = lock(&ctrl.written).len();
+            let (_reader, mut writer) = writing_end(stream, split);
 
-            let mut stream = session
-                .open_stream(b"hello".to_vec())
-                .await
-                .expect("open_stream");
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while session.out.capacity() == 0 {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("initial open did not drain");
-
-            // Create sustained write backpressure: block GateWrite and saturate OUT_QUEUE.
             ctrl.block_write.store(true, Ordering::Release);
-            stream.write_all(b"block-writer").await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), ctrl.write_entered.notified())
-                .await
-                .expect("write_loop did not block in GateWrite");
-            stream.write_all(b"fill-queue").await.unwrap();
-            assert_eq!(session.out.capacity(), 0);
+            leave_a_cancelled_write(&mut writer, &ctrl).await;
+            let limit = tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT + SLACK;
+            writer.shutdown().await.unwrap();
+            assert!(!session.is_closed(), "the tail is still queued");
+            assert!(pool.take_idle().is_none());
 
-            if !disable_reuse {
-                pool.start_cleaner(Duration::from_millis(15), Duration::from_millis(25));
-            }
-
-            // Close and drop the last user stream while write backpressure persists indefinitely.
-            stream.shutdown().await.unwrap();
-            drop(stream);
-
-            if disable_reuse {
-                assert!(
-                    session.is_closed(),
-                    "disable_reuse session must close immediately when last stream exits under backpressure"
-                );
-                assert_eq!(pool.session_count(), 0);
-                assert!(pool.take_idle().is_none());
-            } else {
-                assert!(
-                    !session.is_closed(),
-                    "reusable session should enter idle before cleaner timeout"
-                );
+            if writable_again {
+                ctrl.unblock_write();
+                tokio::time::timeout_at(limit, session.die.cancelled())
+                    .await
+                    .unwrap();
+                let frames = parse_wire_frames(&lock(&ctrl.written)[cursor..]);
                 assert_eq!(
-                    pool.idle_count(),
-                    1,
-                    "reusable session must enter pool.idle immediately despite write backpressure"
+                    frames,
+                    vec![
+                        (CMD_PSH, 1, b"tail-1".to_vec()),
+                        (CMD_PSH, 1, b"tail-2".to_vec()),
+                        (CMD_FIN, 1, Vec::new()),
+                    ]
                 );
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while !session.is_closed() || pool.session_count() != 0 {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect(
-                    "idle cleaner did not reap reusable session under sustained write backpressure",
-                );
+            } else {
+                tokio::time::timeout_at(limit, session.die.cancelled())
+                    .await
+                    .expect("a stuck retiring session outlived the control write limit");
             }
+            assert_eq!(pool.session_count(), 0);
+            tracker.close();
+            tracker.wait().await;
+        }
+    }
 
-            ctrl.unblock_write();
-            token.cancel();
-            drop(pool);
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !tracker.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+    #[cfg(feature = "server")]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ending {
+        Shutdown,
+        PeerFin,
+        PeerFinWhileWaiting,
+        WriterDropped,
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_stops_writing_leaves_the_queue_to_the_others() {
+        use Ending::*;
+
+        for ending in [Shutdown, PeerFin, PeerFinWhileWaiting, WriterDropped] {
+            let (gate, mut peer, ctrl) = make_gate_stream();
+            let tasks = Tasks::current(Default::default(), CancellationToken::new());
+            let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
+            let (acc_tx, mut acc_rx) = mpsc::unbounded_channel();
+            Session::start_server(
+                Box::new(gate),
+                padding.clone(),
+                &tasks,
+                Box::new(move |s| {
+                    let _ = acc_tx.send(s);
+                }),
+            );
+            let settings = format!("v=2\npadding-md5={}", padding.load().md5);
+            peer.write_all(&frame(CMD_SETTINGS, 0, settings.as_bytes()))
+                .await
+                .unwrap();
+            peer.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
+            peer.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
+            let first = acc_rx.recv().await.unwrap();
+            let mut second = acc_rx.recv().await.unwrap();
+            let session = first.test_session();
+            while lock(&ctrl.written).is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let cursor = lock(&ctrl.written).len();
+            let (_reader, mut writer) = writing_end(first, true);
+
+            if ending == PeerFinWhileWaiting {
+                fill_the_queue(&mut writer, &ctrl).await;
+                let waiting = tokio::spawn(async move {
+                    let result = writer.write_all(b"never").await;
+                    (writer, result)
+                });
+                tokio::time::sleep(SLACK).await;
+                peer.write_all(&frame(CMD_FIN, 1, &[])).await.unwrap();
+                let (kept, result) = tokio::time::timeout(SLACK, waiting)
+                    .await
+                    .expect("the waiting write was not woken")
+                    .unwrap();
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                writer = kept;
+            } else {
+                leave_a_cancelled_write(&mut writer, &ctrl).await;
+            }
+            let _kept = match ending {
+                Shutdown => {
+                    writer.shutdown().await.unwrap();
+                    Some(writer)
                 }
-            })
-            .await
-            .expect("session tasks did not exit");
+                PeerFin => {
+                    peer.write_all(&frame(CMD_FIN, 1, &[])).await.unwrap();
+                    tokio::time::sleep(SLACK).await;
+                    Some(writer)
+                }
+                PeerFinWhileWaiting => Some(writer),
+                WriterDropped => {
+                    drop(writer);
+                    None
+                }
+            };
+            ctrl.unblock_write();
+            tokio::time::sleep(CONTROL_WRITE_TIMEOUT + SLACK).await;
+
+            assert!(!session.is_closed(), "{ending:?}");
+            tokio::time::timeout(SLACK, second.write_all(b"alive"))
+                .await
+                .unwrap_or_else(|_| panic!("{ending:?}: the other stream cannot write"))
+                .unwrap();
+            tokio::time::sleep(SLACK).await;
+            let mut want = vec![
+                (CMD_PSH, 1, b"tail-1".to_vec()),
+                (CMD_PSH, 1, b"tail-2".to_vec()),
+            ];
+            if ending == Shutdown {
+                want.push((CMD_FIN, 1, Vec::new()));
+            }
+            want.push((CMD_PSH, 2, b"alive".to_vec()));
+            let frames = parse_wire_frames(&lock(&ctrl.written)[cursor..]);
+            assert_eq!(frames, want, "{ending:?}");
+            session.close();
+        }
+    }
+
+    #[derive(Default)]
+    struct Noted(AtomicBool);
+
+    impl std::task::Wake for Noted {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_half_leaves_no_waiter_behind() {
+        let (stream, _queue, _) = queued_stream();
+        let (_reader, mut writer) = writing_end(stream, true);
+        writer.write_all(b"full").await.unwrap();
+        let noted = Arc::new(Noted::default());
+        {
+            let waker = std::task::Waker::from(noted.clone());
+            let mut cx = Context::from_waker(&waker);
+            let write = std::pin::Pin::new(&mut writer).poll_write(&mut cx, b"never");
+            assert!(write.is_pending());
+        }
+
+        drop(writer);
+
+        assert_eq!(Arc::strong_count(&noted), 1);
+        assert!(
+            !noted.0.load(Ordering::Acquire),
+            "a writer that left was woken"
+        );
+    }
+
+    /// Takes up to `takes` bytes of one write, none meaning `Pending`, and never flushes.
+    #[cfg(feature = "server")]
+    struct Short {
+        takes: usize,
+        got: Arc<Mutex<Vec<u8>>>,
+    }
+
+    #[cfg(feature = "server")]
+    impl tokio::io::AsyncWrite for Short {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.takes == 0 {
+                return Poll::Pending;
+            }
+            let take = self.takes.min(buf.len());
+            lock(&self.got).extend_from_slice(&buf[..take]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn a_frame_begun_inline_is_queued_before_the_stream_can_end() {
+        let payload = [0x4d; 42];
+        for (takes, refused) in [(16, false), (16, true), (42, false), (0, false)] {
+            let (stream, mut queue, _) = queued_stream();
+            let session = stream.test_session();
+            let flow = lock(&session.streams).open_entry(1).unwrap().flow.clone();
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let sink = Short {
+                takes,
+                got: got.clone(),
+            };
+            let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
+            *lock(&session.writer) = Some(FrameWriter {
+                sink: Box::new(sink),
+                framer: Session::client_framer(&padding, ""),
+            });
+            std::future::poll_fn(|cx| flow.poll_place(cx, || session.sender()))
+                .await
+                .unwrap();
+            let mut buffer = relay_buffer(HEADER, &payload);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+
+            let wrote = session
+                .try_write_owned(&mut cx, 1, &flow, &mut buffer)
+                .unwrap();
+            let end = if refused {
+                RemoteClose::Refused("no".into())
+            } else {
+                RemoteClose::Fin
+            };
+            session.finish_remote(1, end);
+
+            if takes == 0 {
+                assert!(matches!(wrote, OwnedWriteTry::Queue));
+                assert_eq!(buffer.as_slice(), payload);
+                assert!(queue.try_recv().is_err());
+                continue;
+            }
+            assert!(matches!(wrote, OwnedWriteTry::Done), "{takes}");
+            let Ok(Out::Payload(Payload::OwnedFrame { frame, .. })) = queue.try_recv() else {
+                panic!("the rest of the frame was not queued: {takes}, {refused}");
+            };
+            assert_eq!([lock(&got).as_slice(), frame.as_slice()].concat(), payload);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_returned_by_the_peer_can_open_its_next_stream() {
+        for refused in [false, true] {
+            let (gate, mut peer, ctrl) = make_gate_stream();
+            let tracker = tokio_util::task::TaskTracker::new();
+            let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
+            let pool = Pool::new(false, 0, tasks);
+            let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
+            let ticket = pool.ticket();
+            let session = Session::start(Box::new(gate), 1, &pool, padding, "");
+            assert!(pool.register(session.clone(), ticket));
+            let stream = session.open_stream(b"dst".to_vec()).await.unwrap();
+            while session.out.capacity() == 0 || lock(&ctrl.written).is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let (_reader, mut writer) = writing_end(stream, false);
+            leave_a_cancelled_write(&mut writer, &ctrl).await;
+
+            let end = if refused {
+                frame(CMD_SYNACK, 1, b"refused")
+            } else {
+                frame(CMD_FIN, 1, &[])
+            };
+            peer.write_all(&end).await.unwrap();
+            tokio::time::sleep(SLACK).await;
+            let next = pool.take_idle().expect("the session is reusable");
+            ctrl.unblock_write();
+            let _second = tokio::time::timeout(SLACK, next.open_stream(b"next".to_vec()))
+                .await
+                .expect("the ended stream still held the queue")
+                .unwrap();
+            tokio::time::sleep(SLACK).await;
+            let frames = parse_wire_frames(&lock(&ctrl.written));
+            assert!(
+                frames
+                    .iter()
+                    .any(|(cmd, sid, _)| (*cmd, *sid) == (CMD_SYN, 2))
+            );
+            session.close();
         }
     }
 
@@ -3024,7 +3348,10 @@ mod tests {
             .write_all(&frame(CMD_SYN, limit + 1, &[]))
             .await
             .unwrap();
-        let (cmd, sid, body) = read_frame(&mut client).await;
+        let (cmd, sid, body) =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("a SYN past the cap must get a FIN");
         assert_eq!(cmd, CMD_FIN);
         assert_eq!(sid, limit + 1);
         assert!(body.is_empty());
@@ -3039,18 +3366,16 @@ mod tests {
         assert_eq!(fin_cmd, CMD_FIN);
         assert_eq!(fin_sid, limit);
 
-        // After freeing one slot, retrying the previously rejected idle SID must be admitted
-        // (matching sing-anytls: only currently active SIDs are rejected as duplicates).
         client
-            .write_all(&frame(CMD_SYN, limit + 1, &[]))
+            .write_all(&frame(CMD_SYN, limit + 2, &[]))
             .await
             .unwrap();
         let admitted = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
             .await
-            .expect("previously rejected idle SID should be admitted after freeing one slot")
+            .expect("a freed slot admits the next stream")
             .unwrap();
         assert_eq!(session.table_len(), limit as usize);
-        assert!(lock(&session.streams).map.contains_key(&(limit + 1)));
+        assert!(lock(&session.streams).map.contains_key(&(limit + 2)));
         drop(admitted);
         drop(held);
     }
@@ -3172,7 +3497,6 @@ mod tests {
             .send_control(
                 frame(CMD_ALERT, 0, b"shutdown-err"),
                 ControlEnd::CloseSession,
-                QueuedLease::NONE,
                 tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT,
             )
             .await;
@@ -3193,7 +3517,6 @@ mod tests {
             .send_control(
                 frame(CMD_ALERT, 0, b"shutdown-ok"),
                 ControlEnd::CloseSession,
-                QueuedLease::NONE,
                 tokio::time::Instant::now() + CONTROL_WRITE_TIMEOUT,
             )
             .await;
@@ -3458,7 +3781,7 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[tokio::test]
-    async fn fin_is_served_under_continuous_data_writes_and_queued_fins_hold_the_stream_cap() {
+    async fn fin_is_served_under_continuous_data_writes_and_queued_fins_refuse_new_streams() {
         // Part A: FIN is delivered fairly alongside continuous data writes from another stream.
         let (mut client, server) = tokio::io::duplex(4096);
         let tasks = Tasks::current(Default::default(), Default::default());
@@ -3506,8 +3829,8 @@ mod tests {
         writer.abort();
         drop(client);
 
-        // Part B: under a blocked writer every closed stream's queued FIN keeps its admission
-        // slot, so a SYN past the cap is refused and the FIN queue never overflows.
+        // Part B: under a blocked writer closed streams' FINs queue up, new streams are refused
+        // once no room is left for theirs, and the session lives on.
         let (gate, mut peer, ctrl) = make_gate_stream();
         let (acc_tx, mut acc_rx) = mpsc::unbounded_channel();
         Session::start_server(
@@ -3524,433 +3847,55 @@ mod tests {
         while lock(&ctrl.written).is_empty() {
             tokio::task::yield_now().await;
         }
-        let mut cursor = lock(&ctrl.written).len();
+        let cursor = lock(&ctrl.written).len();
         ctrl.block_write.store(true, Ordering::Release);
 
         let limit = concord_transport::MAX_INCOMING_STREAMS as u32;
         let mut session = None;
-        for sid in 1..=limit {
+        let mut opened = 0;
+        loop {
+            let sid = opened + 1;
+            let read = ctrl.read_bytes.load(Ordering::Acquire);
             peer.write_all(&frame(CMD_SYN, sid, &[])).await.unwrap();
-            let s = acc_rx.recv().await.unwrap();
+            ctrl.wait_read_bytes(read + HEADER).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let Ok(s) = acc_rx.try_recv() else {
+                break;
+            };
             session.get_or_insert_with(|| s.test_session());
             drop(s);
+            opened = sid;
+            assert!(opened <= limit + 1, "the FIN queue must stay bounded");
         }
         let session = session.unwrap();
-        let read = ctrl.read_bytes.load(Ordering::Acquire);
-        peer.write_all(&frame(CMD_SYN, limit + 1, &[]))
-            .await
-            .unwrap();
-        ctrl.wait_read_bytes(read + HEADER).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        assert!(opened >= limit, "refused too early at {opened}");
         assert!(
-            acc_rx.try_recv().is_err(),
-            "SYN past the cap must not open while queued FINs hold every slot"
+            !session.is_closed(),
+            "closing must not overflow the FIN queue"
         );
-        assert!(!session.is_closed(), "queued FINs must not overflow");
 
         ctrl.unblock_write();
-        peer.write_all(&frame(CMD_HEART_REQUEST, 242, &[]))
-            .await
-            .unwrap();
-        let mut frames = collect_until_heart(&ctrl, &mut cursor, 242).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while session.table_len() > 0 {
+        let fins = opened as usize + 1;
+        let frames = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frames = parse_wire_frames(&lock(&ctrl.written)[cursor..]);
+                if frames.iter().filter(|(cmd, _, _)| *cmd == CMD_FIN).count() >= fins {
+                    break frames;
+                }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("queued FINs did not drain");
-        peer.write_all(&frame(CMD_HEART_REQUEST, 243, &[]))
-            .await
-            .unwrap();
-        frames.extend(collect_until_heart(&ctrl, &mut cursor, 243).await);
-        let fins = frames.iter().filter(|(cmd, _, _)| *cmd == CMD_FIN).count();
-        assert_eq!(fins, limit as usize + 1, "every FIN and the refusal drain");
-        assert!(frames.contains(&(CMD_FIN, limit + 1, Vec::new())));
+        .expect("every FIN and the refusal drain");
+        assert!(frames.contains(&(CMD_FIN, opened + 1, Vec::new())));
         assert!(!session.is_closed());
     }
 
     #[cfg(feature = "server")]
     #[tokio::test]
-    async fn closing_sid_with_queued_frames_rejects_reused_syn_with_fin_and_isolates_data() {
-        let (gate, mut client, ctrl) = make_gate_stream();
-        let tasks = crate::testing::test_tasks();
-        let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
-        let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<AnyTlsStream>();
-        Session::start_server(
-            Box::new(gate),
-            padding,
-            &tasks,
-            Box::new(move |s| {
-                let _ = acc_tx.send(s);
-            }),
-        );
-
-        client
-            .write_all(&frame(CMD_SETTINGS, 0, b"v=2\npadding-md5=none"))
-            .await
-            .unwrap();
-        client.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 4, &[])).await.unwrap();
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 200, &[]))
-            .await
-            .unwrap();
-        let mut s1 = acc_rx.recv().await.unwrap();
-        let session = s1.test_session();
-        let s3 = acc_rx.recv().await.unwrap();
-        let mut s4 = acc_rx.recv().await.unwrap();
-        let mut cursor = 0;
-        let _ = collect_until_heart(&ctrl, &mut cursor, 200).await;
-
-        // Case 1: queued old CMD_PSH(1) + remote FIN(1) + immediate reused SYN(1) replies FIN(1)
-        // without opening a new stream, drains old data, and admits sid 1 cleanly once drained.
-        ctrl.block_write.store(true, Ordering::Release);
-        let entered = ctrl.write_entered.notified();
-        tokio::pin!(entered);
-        entered.as_mut().enable();
-        s1.write_all(b"old-data-1").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("old CMD_PSH(1) did not park at GateWrite");
-
-        client.write_all(&frame(CMD_FIN, 1, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
-        client
-            .write_all(&frame(CMD_PSH, 1, b"rejected-1"))
-            .await
-            .unwrap();
-        client.write_all(&frame(CMD_SYN, 2, &[])).await.unwrap();
-        client
-            .write_all(&frame(CMD_PSH, 2, b"unrelated-2"))
-            .await
-            .unwrap();
-
-        // Wait until read_loop processes FIN(1)+SYN(1) (removing sid 1 and filling out's single
-        // slot with the rejection FIN, or erroneously opening a new stream) before unblocking.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&session.streams).open_entry(1).is_some() || session.out.capacity() > 0 {
-                if acc_rx.try_recv().is_ok() {
-                    panic!(
-                        "reused SYN(1) while old CMD_PSH(1) was draining must not open a new stream"
-                    );
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("read_loop did not process FIN(1)+SYN(1)");
-        let mut buf = [0u8; 32];
-        ctrl.unblock_write();
-        let mut s2 = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("unrelated sid 2 must still be accepted")
-            .unwrap();
-        let n2 = s2.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n2], b"unrelated-2");
-        assert!(
-            acc_rx.try_recv().is_err(),
-            "reused SYN(1) while old CMD_PSH(1) was draining must not open a new stream"
-        );
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 201, &[]))
-            .await
-            .unwrap();
-        let frames_1 = collect_until_heart(&ctrl, &mut cursor, 201).await;
-        assert_eq!(
-            frames_1,
-            vec![
-                (CMD_PSH, 1, b"old-data-1".to_vec()),
-                (CMD_FIN, 1, Vec::new()),
-            ],
-            "old data must drain and duplicate SYN(1) must receive FIN(1): {frames_1:?}"
-        );
-        assert!(!lock(&session.streams).map.contains_key(&1));
-        drop(s1);
-
-        // Once drained, reusing sid 1 succeeds cleanly with zero old bytes.
-        client.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
-        client
-            .write_all(&frame(CMD_PSH, 1, b"fresh-1"))
-            .await
-            .unwrap();
-        let mut s1_fresh = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("sid 1 must reopen once queued frames finish")
-            .unwrap();
-        let n1 = s1_fresh.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n1], b"fresh-1");
-        s1_fresh.write_all(b"reply-1").await.unwrap();
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 202, &[]))
-            .await
-            .unwrap();
-        assert_eq!(
-            collect_until_heart(&ctrl, &mut cursor, 202).await,
-            vec![(CMD_PSH, 1, b"reply-1".to_vec())]
-        );
-
-        // Case 2: queued old CMD_SYNACK(3) blocks immediate SYN(3) reuse with FIN(3).
-        ctrl.block_write.store(true, Ordering::Release);
-        let entered3 = ctrl.write_entered.notified();
-        tokio::pin!(entered3);
-        entered3.as_mut().enable();
-        let synack_task = tokio::spawn(async move {
-            let res = s3.handshake_success().await;
-            (s3, res)
-        });
-        tokio::time::timeout(Duration::from_secs(2), entered3)
-            .await
-            .expect("old CMD_SYNACK(3) did not park at GateWrite");
-        client.write_all(&frame(CMD_FIN, 3, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-        client.write_all(&frame(CMD_SYN, 5, &[])).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&session.streams).open_entry(3).is_some() || session.out.capacity() > 0 {
-                if acc_rx.try_recv().is_ok() {
-                    panic!("reused SYN(3) during queued SYNACK(3) must be rejected");
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("FIN(3)+SYN(3) was not processed");
-        ctrl.unblock_write();
-        let (s3, synack_res) = tokio::time::timeout(Duration::from_secs(2), synack_task)
-            .await
-            .unwrap()
-            .unwrap();
-        synack_res.unwrap();
-        drop(s3);
-        let _s5 = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("sid 5 must be accepted after rejected SYN(3)")
-            .unwrap();
-        assert!(
-            acc_rx.try_recv().is_err(),
-            "reused SYN(3) during queued SYNACK(3) must be rejected"
-        );
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 203, &[]))
-            .await
-            .unwrap();
-        let frames_3 = collect_until_heart(&ctrl, &mut cursor, 203).await;
-        assert_eq!(
-            frames_3,
-            vec![(CMD_SYNACK, 3, Vec::new()), (CMD_FIN, 3, Vec::new())],
-            "queued SYNACK(3) must drain and duplicate SYN(3) must get FIN(3): {frames_3:?}"
-        );
-        assert!(!lock(&session.streams).map.contains_key(&3));
-
-        // Case 3: local shutdown with queued CMD_PSH(4)+CMD_FIN(4) rejects reused SYN(4) with FIN(4).
-        ctrl.block_write.store(true, Ordering::Release);
-        let entered4 = ctrl.write_entered.notified();
-        tokio::pin!(entered4);
-        entered4.as_mut().enable();
-        s4.write_all(b"last-4").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), entered4)
-            .await
-            .expect("s4 PSH did not park at GateWrite");
-        s4.shutdown().await.unwrap();
-        drop(s4);
-        // Wait until run_fin_loop parks local FIN(4) in out, then send a sentinel SYN(10)
-        // followed by duplicate SYN(4) and SYN(6) in one write.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while session.out.capacity() > 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("local FIN(4) did not enter out queue");
-        let mut batch = frame(CMD_SYN, 10, &[]);
-        batch.extend_from_slice(&frame(CMD_SYN, 4, &[]));
-        batch.extend_from_slice(&frame(CMD_SYN, 6, &[]));
-        let duplicate_header = ctrl.read_bytes.load(Ordering::Acquire) + 2 * HEADER;
-        client.write_all(&batch).await.unwrap();
-        let _s10 = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("sentinel sid 10 was not accepted")
-            .unwrap();
-        ctrl.wait_read_bytes(duplicate_header).await;
-        assert!(
-            acc_rx.try_recv().is_err(),
-            "reused SYN(4) during local closing drain must be rejected"
-        );
-        ctrl.unblock_write();
-        let _s6 = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("sid 6 must be accepted after rejected SYN(4)")
-            .unwrap();
-        assert!(
-            acc_rx.try_recv().is_err(),
-            "reused SYN(4) during local closing drain must be rejected"
-        );
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 204, &[]))
-            .await
-            .unwrap();
-        let frames_4 = collect_until_heart(&ctrl, &mut cursor, 204).await;
-        assert!(
-            frames_4.contains(&(CMD_PSH, 4, b"last-4".to_vec())),
-            "queued PSH(4) must finish writing on local close: {frames_4:?}"
-        );
-        assert_eq!(
-            frames_4
-                .iter()
-                .filter(|(cmd, sid, _)| *cmd == CMD_FIN && *sid == 4)
-                .count(),
-            2,
-            "local FIN(4) and duplicate-SYN rejection FIN(4) must both drain: {frames_4:?}"
-        );
-        assert!(!lock(&session.streams).map.contains_key(&4));
-        assert!(!session.is_closed());
-    }
-
-    #[cfg(feature = "server")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn draining_synack_holds_admission_slot_against_stream_cap() {
-        let (gate, mut client, ctrl) = make_gate_stream();
-        let tasks = crate::testing::test_tasks();
-        let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
-        let (acc_tx, mut acc_rx) = mpsc::unbounded_channel::<AnyTlsStream>();
-        Session::start_server(
-            Box::new(gate),
-            padding.clone(),
-            &tasks,
-            Box::new(move |s| {
-                let _ = acc_tx.send(s);
-            }),
-        );
-
-        let settings = format!("v=2\npadding-md5={}", padding.load().md5);
-        client
-            .write_all(&frame(CMD_SETTINGS, 0, settings.as_bytes()))
-            .await
-            .unwrap();
-        let limit = concord_transport::MAX_INCOMING_STREAMS as u32;
-        let mut open_batch = Vec::with_capacity((limit as usize) * HEADER);
-        for sid in 1..=limit {
-            open_batch.extend_from_slice(&frame(CMD_SYN, sid, &[]));
-        }
-        client.write_all(&open_batch).await.unwrap();
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 240, &[]))
-            .await
-            .unwrap();
-        let mut streams = Vec::with_capacity(limit as usize);
-        for _ in 1..=limit {
-            streams.push(
-                tokio::time::timeout(Duration::from_secs(5), acc_rx.recv())
-                    .await
-                    .expect("server did not accept all streams up to cap")
-                    .unwrap(),
-            );
-        }
-        let mut cursor = 0;
-        let _ = collect_until_heart(&ctrl, &mut cursor, 240).await;
-
-        ctrl.block_write.store(true, Ordering::Release);
-        let entered = ctrl.write_entered.notified();
-        tokio::pin!(entered);
-        entered.as_mut().enable();
-        let session = streams[0].test_session();
-        let mut synack_tasks = Vec::with_capacity(limit as usize);
-        for stream in streams {
-            synack_tasks.push(tokio::spawn(async move {
-                let res = stream.handshake_success().await;
-                (stream, res)
-            }));
-        }
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .expect("first SYNACK did not park at GateWrite");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !lock(&session.streams)
-                .map
-                .values()
-                .all(|slot| matches!(slot, StreamSlot::Open { queued, .. } if *queued > 0))
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("not all SYNACK leases registered before peer FIN");
-
-        // A peer FIN sends no FIN of ours, so only the parked SYNACKs keep these slots taken.
-        let mut fin_batch = Vec::with_capacity((limit as usize + 1) * HEADER);
-        for sid in 1..=limit {
-            fin_batch.extend_from_slice(&frame(CMD_FIN, sid, &[]));
-        }
-        fin_batch.extend_from_slice(&frame(CMD_SYN, limit + 1, &[]));
-        client.write_all(&fin_batch).await.unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&session.streams)
-                .map
-                .values()
-                .any(|slot| matches!(slot, StreamSlot::Open { .. }))
-            {
-                if acc_rx.try_recv().is_ok() {
-                    panic!(
-                        "SYN(limit + 1) must be rejected while draining SYNACKs occupy all slots"
-                    );
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("peer FINs did not transition all open streams to Draining");
-        assert_eq!(session.table_len(), limit as usize);
-        assert!(
-            acc_rx.try_recv().is_err(),
-            "SYN(limit + 1) must not be admitted while draining SYNACKs hold the cap"
-        );
-
-        ctrl.unblock_write();
-        for task in synack_tasks {
-            let (stream, res) = tokio::time::timeout(Duration::from_secs(5), task)
-                .await
-                .unwrap()
-                .unwrap();
-            res.unwrap();
-            drop(stream);
-        }
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 241, &[]))
-            .await
-            .unwrap();
-        let frames = collect_until_heart(&ctrl, &mut cursor, 241).await;
-        assert_eq!(
-            frames
-                .iter()
-                .filter(|(cmd, _, _)| *cmd == CMD_SYNACK)
-                .count(),
-            limit as usize,
-            "all draining SYNACKs must finish writing"
-        );
-        assert!(
-            frames.contains(&(CMD_FIN, limit + 1, Vec::new())),
-            "over-cap SYN(limit + 1) must receive FIN"
-        );
-        assert!(acc_rx.try_recv().is_err());
-        assert_eq!(session.table_len(), 0);
-
-        client
-            .write_all(&frame(CMD_SYN, limit + 2, &[]))
-            .await
-            .unwrap();
-        let _fresh = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("new stream must open once draining slots clear")
-            .unwrap();
-    }
-
-    #[cfg(feature = "server")]
-    #[tokio::test]
-    async fn partial_owned_write_finishes_tail_contiguously_even_if_sid_reused() {
+    async fn partial_owned_write_finishes_tail_contiguously_even_if_its_sid_is_named_again() {
         let (gate, mut client, ctrl) = make_gate_stream();
         let tasks = crate::testing::test_tasks();
         let padding = Arc::new(ArcSwap::from_pointee(Padding::parse(b"stop=0").unwrap()));
@@ -4051,29 +3996,6 @@ mod tests {
         assert!(acc_rx.try_recv().is_err());
         assert!(lock(&session.streams).map.is_empty());
         drop(s1);
-
-        // Once drained, reusing sid 1 opens cleanly.
-        client.write_all(&frame(CMD_SYN, 1, &[])).await.unwrap();
-        client
-            .write_all(&frame(CMD_PSH, 1, b"reused-1"))
-            .await
-            .unwrap();
-        let mut s1_new = tokio::time::timeout(Duration::from_secs(2), acc_rx.recv())
-            .await
-            .expect("sid 1 must reopen after partial tail and rejection FIN drain")
-            .unwrap();
-        let mut buf = [0u8; 16];
-        let n = s1_new.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"reused-1");
-        s1_new.write_all(b"after-tail").await.unwrap();
-        client
-            .write_all(&frame(CMD_HEART_REQUEST, 217, &[]))
-            .await
-            .unwrap();
-        assert_eq!(
-            collect_until_heart(&ctrl, &mut cursor, 217).await,
-            vec![(CMD_PSH, 1, b"after-tail".to_vec())]
-        );
     }
 
     #[cfg(feature = "server")]

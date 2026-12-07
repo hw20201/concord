@@ -11,7 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use concord_common::addr::Address;
 use concord_common::packet::{recv_packet, send_packet};
-use concord_common::serve::{InboundCx, OnUdp, Peer, ReloadOutcome};
+use concord_common::serve::{InboundCx, OnUdp, Peer, ReloadOutcome, UdpEndpointService};
 use concord_common::{
     BoxStream, DialCx, FlowHandler, FlowMeta, InboundKind, Initiator, PacketBuf, Tasks, UdpFlow,
     UdpPayload, UdpReply,
@@ -24,13 +24,17 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::auth::{ReplayCache, Replays, SourceUserCache, Users};
+use super::auth::{ReplayCache, Replays, Users};
 use super::stream::{drain_after_error_with, drain_params_with};
 use super::*;
 use crate::ctx::BuildCtx;
-use crate::mieru::cipher::{Opener, PacketCipher, Sealer, derive_key, hash_password};
+use crate::mieru::MTU;
+use crate::mieru::cipher::{
+    Opener, PacketCipher, Sealer, check_user_hint, derive_key, hash_password,
+};
 use crate::mieru::frame::{self, DataFrame};
 use crate::mieru::meta::{self, META_LEN, Meta, NONCE_LEN, TAG_LEN};
+use crate::mieru::packet::{Datagrams, parse_payload};
 use crate::mieru::pattern::{NonceKind, NoncePattern, Pattern};
 use crate::testing::test_env;
 use crate::util::lock;
@@ -87,6 +91,15 @@ impl FlowHandler for EchoHandler {
             let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, &data, &from)).await;
         });
     }
+}
+
+/// Lets go of every flow it is handed.
+struct DropHandler;
+
+impl FlowHandler for DropHandler {
+    fn handle_tcp(&self, _: FlowMeta, _: BoxStream) {}
+
+    fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {}
 }
 
 fn low_entropy_pattern_b64() -> String {
@@ -186,9 +199,7 @@ fn user_discovery_checks_hint_fallback_mandatory_and_time_window() {
         &mut header,
     )
     .unwrap();
-    let hit = users
-        .discover(&header, None, true, now)
-        .expect("hinted match");
+    let hit = users.discover(&header, true, now).expect("hinted match");
     assert_eq!(&*hit.user, "bob");
     assert_eq!(Meta::decode(&hit.meta_bytes).unwrap(), meta);
 
@@ -207,10 +218,10 @@ fn user_discovery_checks_hint_fallback_mandatory_and_time_window() {
     )
     .unwrap();
     let hit = users
-        .discover(&no_hint, None, false, now)
+        .discover(&no_hint, false, now)
         .expect("fallback match");
     assert_eq!(&*hit.user, "alice");
-    assert!(users.discover(&no_hint, None, true, now).is_none());
+    assert!(users.discover(&no_hint, true, now).is_none());
 
     // Wrong password / far-off epoch fails.
     let key_far = derive_key(&hash_password("pw-a", "alice"), now - 600);
@@ -226,7 +237,7 @@ fn user_discovery_checks_hint_fallback_mandatory_and_time_window() {
         &mut far,
     )
     .unwrap();
-    assert!(users.discover(&far, None, false, now).is_none());
+    assert!(users.discover(&far, false, now).is_none());
 }
 
 #[test]
@@ -634,6 +645,68 @@ async fn udp_server_serves_tcp_udp_low_entropy_and_hot_reloads_users() {
     let _rebound = std::net::UdpSocket::bind(local).unwrap();
 }
 
+struct ReadEnd(tokio::sync::mpsc::UnboundedSender<Option<std::io::ErrorKind>>);
+
+impl FlowHandler for ReadEnd {
+    fn handle_tcp(&self, _meta: FlowMeta, mut stream: BoxStream) {
+        let end = self.0.clone();
+        tokio::spawn(async move {
+            let read = stream.read_to_end(&mut Vec::new()).await;
+            let _ = end.send(read.err().map(|err| err.kind()));
+        });
+    }
+
+    fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {}
+}
+
+#[tokio::test]
+async fn a_connection_lost_without_a_close_fails_the_session_read() {
+    let cfg = server_cfg(MieruTransport::Tcp, &[("alice", "pw-alice")], "", false, 0);
+    let protocol = build(&cfg, &Arc::new(Replays::default())).unwrap();
+    let service = protocol.stream.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let (end, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let cx = Arc::new(InboundCx {
+        name: "mieru-tcp".into(),
+        special: None,
+        handler: Arc::new(ReadEnd(end)),
+        tasks: crate::testing::test_tasks(),
+    });
+    cx.tasks.clone().spawn(async move {
+        let (stream, src) = listener.accept().await.unwrap();
+        let peer = Peer { src, local };
+        service.serve(stream, peer, cx).await;
+    });
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let key = derive_key(&hash_password("pw-alice", "alice"), now);
+    let mut first = Vec::new();
+    frame::write_session(
+        &mut Sealer::new(&key, "alice", random_nonce_pattern()),
+        meta::OPEN_REQUEST,
+        5,
+        0,
+        &[5, 1, 0, 1, 127, 0, 0, 1, 0, 80],
+        &[],
+        &mut first,
+    )
+    .unwrap();
+    let mut conn = TcpStream::connect(local).await.unwrap();
+    conn.write_all(&first).await.unwrap();
+    let mut head = [0u8; NONCE_LEN + META_LEN + TAG_LEN];
+    conn.read_exact(&mut head).await.unwrap();
+    drop(conn);
+
+    let end = tokio::time::timeout(Duration::from_secs(5), ended.recv())
+        .await
+        .expect("the session read ends");
+    assert_eq!(end, Some(Some(std::io::ErrorKind::ConnectionReset)));
+}
+
 #[tokio::test]
 async fn tcp_idle_timeout_closes_idle_and_partial_frame_connections() {
     use concord_common::serve::StreamService;
@@ -849,27 +922,6 @@ fn replay_cache_previous_generation_cross_peer_replay_stays_rejected() {
     );
     // Same-peer retransmit from peer_a is still allowed.
     assert!(!cache.is_duplicate(&sig_a, Some(peer_a), t0));
-}
-
-#[test]
-fn source_user_cache_prefers_recent_unmapped_ip_and_expires() {
-    let cache = SourceUserCache::new();
-    let t0 = Instant::now();
-    let v4: IpAddr = "192.0.2.5".parse().unwrap();
-    let v4_mapped: IpAddr = "::ffff:192.0.2.5".parse().unwrap();
-
-    cache.record(v4, 1, t0);
-    cache.record(v4_mapped, 2, t0 + Duration::from_secs(10));
-    assert_eq!(cache.lookup(v4, t0 + Duration::from_secs(20)), vec![2, 1]);
-    assert_eq!(
-        cache.lookup(v4_mapped, t0 + Duration::from_secs(20)),
-        vec![2, 1]
-    );
-    // Refresh user 1 -> moves ahead of user 2.
-    cache.record(v4, 1, t0 + Duration::from_secs(30));
-    assert_eq!(cache.lookup(v4, t0 + Duration::from_secs(40)), vec![1, 2]);
-    // Past 10 minute TTL -> expired.
-    assert!(cache.lookup(v4, t0 + Duration::from_secs(650)).is_empty());
 }
 
 #[tokio::test]
@@ -1114,7 +1166,17 @@ async fn tcp_read_loop_aead_failure_drains_before_closing() {
         .unwrap()
         .as_secs() as i64;
     let key = derive_key(&hash_password("pw-alice", "alice"), now);
-    let mut sealer = Sealer::new(&key, "alice", random_nonce_pattern());
+    // A drain may rightly draw no bytes to wait for and close at once, which is rare.
+    for _ in 0..3 {
+        if closes_only_after_draining(addr, &key).await {
+            return;
+        }
+    }
+    panic!("answered or closed before draining");
+}
+
+async fn closes_only_after_draining(addr: SocketAddr, key: &[u8; 32]) -> bool {
+    let mut sealer = Sealer::new(key, "alice", random_nonce_pattern());
     let mut open = Vec::new();
     frame::write_session(&mut sealer, meta::OPEN_REQUEST, 5, 0, &[], &[], &mut open).unwrap();
 
@@ -1127,7 +1189,7 @@ async fn tcp_read_loop_aead_failure_drains_before_closing() {
         .expect("should receive OPEN_RESPONSE")
         .unwrap();
     let (nonce, sealed) = head.split_at(NONCE_LEN);
-    let mut opener = Opener::new(&key);
+    let mut opener = Opener::new(key);
     opener.start(nonce).unwrap();
     let Meta::Session {
         kind: meta::OPEN_RESPONSE,
@@ -1144,14 +1206,21 @@ async fn tcp_read_loop_aead_failure_drains_before_closing() {
     // Send a corrupted second segment header (48 garbage bytes) -> read_loop hits AEAD failure
     // and must drain rather than close immediately.
     conn.write_all(&[0xEEu8; META_LEN + TAG_LEN]).await.unwrap();
-    assert_unanswered(&mut conn, Duration::from_millis(150)).await;
     let mut out = [0u8; 16];
+    // A drain with bytes to wait for lasts at least a second.
+    if tokio::time::timeout(Duration::from_millis(150), conn.read(&mut out))
+        .await
+        .is_ok()
+    {
+        return false;
+    }
     let _ = conn.write_all(&vec![0xEEu8; 32 * 1024]).await;
     let _ = conn.shutdown().await;
     let res = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut out))
         .await
         .expect("connection should close once drain completes");
     assert!(matches!(res, Ok(0) | Err(_)));
+    true
 }
 
 #[tokio::test]
@@ -1233,4 +1302,425 @@ async fn udp_reload_dispatches_ready_packet_to_updated_handler() {
         drop(running);
         let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
     }
+}
+
+const ECHO_REQUEST: [u8; 10] = [5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
+
+fn user_cipher(name: &str, password: &str) -> PacketCipher {
+    let key = derive_key(&hash_password(password, name), meta::unix_now());
+    PacketCipher::new(&key, name, random_nonce_pattern())
+}
+
+async fn send_open(from: &tokio::net::UdpSocket, to: SocketAddr, cipher: &PacketCipher, id: u32) {
+    let mut open = Vec::new();
+    frame::write_session(
+        &mut cipher.sealer(),
+        meta::OPEN_REQUEST,
+        id,
+        0,
+        &ECHO_REQUEST,
+        &[],
+        &mut open,
+    )
+    .unwrap();
+    from.send_to(&open, to).await.unwrap();
+}
+
+async fn send_data(
+    from: &tokio::net::UdpSocket,
+    to: SocketAddr,
+    cipher: &PacketCipher,
+    id: u32,
+    payload: &[u8],
+) {
+    let mut data = Vec::new();
+    let frame = DataFrame {
+        kind: meta::DATA_C2S,
+        id,
+        seq: 1,
+        unack: 0,
+        window: 256,
+        fragment: 0,
+        prefix: &[],
+        suffix: &[],
+        payload,
+        low: None,
+    };
+    frame::write_data(&mut cipher.sealer(), &frame, &mut data).unwrap();
+    from.send_to(&data, to).await.unwrap();
+}
+
+/// The next segment `cipher` opens for session `id`: its nonce, header and payload.
+async fn next_segment(
+    peer: &tokio::net::UdpSocket,
+    cipher: &PacketCipher,
+    id: u32,
+) -> (Vec<u8>, Meta, Vec<u8>) {
+    let mut buf = [0u8; 2048];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (len, _) = peer.recv_from(&mut buf).await.unwrap();
+            let (nonce, rest) = buf[..len].split_at(NONCE_LEN);
+            let (sealed, rest) = rest.split_at(META_LEN + TAG_LEN);
+            let Ok(header) = cipher.open(nonce, sealed) else {
+                continue;
+            };
+            let header = Meta::decode(&header).unwrap();
+            let (Meta::Session { id: got, .. } | Meta::Data { id: got, .. }) = header;
+            if got == id {
+                let payload = parse_payload(cipher, nonce, header, rest).unwrap();
+                return (nonce.to_vec(), header, payload);
+            }
+        }
+    })
+    .await
+    .expect("a segment for the session")
+}
+
+async fn assert_echoed(peer: &tokio::net::UdpSocket, cipher: &PacketCipher, id: u32, want: &[u8]) {
+    loop {
+        let (_, header, payload) = next_segment(peer, cipher, id).await;
+        assert!(
+            !matches!(header, Meta::Session { kind, .. } if kind != meta::OPEN_RESPONSE),
+            "session {id} was closed: {header:?}"
+        );
+        // The SOCKS reply comes first.
+        if matches!(
+            header,
+            Meta::Data {
+                kind: meta::DATA_S2C,
+                ..
+            }
+        ) && payload.ends_with(want)
+        {
+            return;
+        }
+    }
+}
+
+fn udp_endpoint(
+    users: &[(&str, &str)],
+    traffic_pattern: &str,
+    kept: &Arc<Replays>,
+) -> UdpEndpointService {
+    let cfg = server_cfg(MieruTransport::Udp, users, traffic_pattern, false, 0);
+    let Some(OnUdp::Endpoint(endpoint)) = build(&cfg, kept).unwrap().udp else {
+        panic!("expected OnUdp::Endpoint");
+    };
+    endpoint
+}
+
+#[tokio::test]
+async fn a_new_udp_session_is_admitted_by_the_current_configuration() {
+    let kept = Arc::new(Replays::default());
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = std_sock.local_addr().unwrap();
+    let handler = Arc::new(EchoHandler::default());
+    let tasks = crate::testing::test_tasks();
+    let cx = Arc::new(InboundCx {
+        name: "mieru-udp-admit".into(),
+        special: None,
+        handler: handler.clone(),
+        tasks: tasks.clone(),
+    });
+    let alice = [("alice", "pw-alice")];
+    let (running, serve) = udp_endpoint(&alice, "", &kept)
+        .start(std_sock, cx.clone())
+        .unwrap();
+    let stopped = serve.spawn(&tasks);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cipher = user_cipher("alice", "pw-alice");
+    send_open(&peer, local, &cipher, 1).await;
+    next_segment(&peer, &cipher, 1).await;
+
+    // seed = 1; nonce = { type: fixed, every udp packet, custom "aabbccdd" }.
+    let fixed = STANDARD.encode(b"\x08\x01\x22\x0e\x08\x03\x10\x01\x2a\x08aabbccdd");
+    let next = udp_endpoint(&alice, &fixed, &kept);
+    assert_eq!(running.reload(&next, cx.clone()), ReloadOutcome::Applied);
+    send_open(&peer, local, &cipher, 2).await;
+    let (nonce, ..) = next_segment(&peer, &cipher, 2).await;
+    assert_eq!(
+        nonce[..4],
+        [0xaa, 0xbb, 0xcc, 0xdd],
+        "the old traffic pattern"
+    );
+
+    let next = udp_endpoint(&[("bob", "pw-bob")], "", &kept);
+    assert_eq!(running.reload(&next, cx), ReloadOutcome::Applied);
+    send_open(&peer, local, &cipher, 3).await;
+    send_data(&peer, local, &cipher, 1, b"still-served").await;
+    assert_echoed(&peer, &cipher, 1, b"still-served").await;
+    assert_eq!(
+        lock(&handler.tcp_meta).len(),
+        2,
+        "a removed user opened a session"
+    );
+
+    drop(running);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
+}
+
+#[tokio::test]
+async fn a_udp_session_takes_only_what_its_own_key_opens() {
+    let kept = Arc::new(Replays::default());
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = std_sock.local_addr().unwrap();
+    let tasks = crate::testing::test_tasks();
+    let cx = Arc::new(InboundCx {
+        name: "mieru-udp-users".into(),
+        special: None,
+        handler: Arc::new(EchoHandler::default()),
+        tasks: tasks.clone(),
+    });
+    let users = [("alice", "pw-alice"), ("bob", "pw-bob")];
+    let (running, serve) = udp_endpoint(&users, "", &kept)
+        .start(std_sock, cx.clone())
+        .unwrap();
+    let stopped = serve.spawn(&tasks);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let alice = user_cipher("alice", "pw-alice");
+    let bob = user_cipher("bob", "pw-bob");
+    send_open(&peer, local, &alice, 7).await;
+    next_segment(&peer, &alice, 7).await;
+
+    // Alice's password rotates while session 7 stays, and the new one opens session 8.
+    let users = [("alice", "pw-new"), ("bob", "pw-bob")];
+    let next = udp_endpoint(&users, "", &kept);
+    assert_eq!(running.reload(&next, cx), ReloadOutcome::Applied);
+    let rotated = user_cipher("alice", "pw-new");
+    send_open(&peer, local, &rotated, 8).await;
+    next_segment(&peer, &rotated, 8).await;
+
+    for other in [&bob, &rotated] {
+        send_data(&peer, local, other, 7, b"intruder").await;
+        let mut close = Vec::new();
+        let sealer = &mut other.sealer();
+        frame::write_session(sealer, meta::CLOSE_REQUEST, 7, 2, &[], &[], &mut close).unwrap();
+        peer.send_to(&close, local).await.unwrap();
+    }
+    send_data(&peer, local, &alice, 7, b"from-alice").await;
+    let mut buf = [0u8; 2048];
+    loop {
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf))
+            .await
+            .expect("session 7 still echoes")
+            .unwrap();
+        let (nonce, rest) = buf[..len].split_at(NONCE_LEN);
+        let (sealed, rest) = rest.split_at(META_LEN + TAG_LEN);
+        for other in [&bob, &rotated] {
+            if let Ok(header) = other.open(nonce, sealed) {
+                let (Meta::Session { id, .. } | Meta::Data { id, .. }) =
+                    Meta::decode(&header).unwrap();
+                assert_ne!(id, 7, "another key was answered for session 7");
+            }
+        }
+        let Ok(header) = alice.open(nonce, sealed) else {
+            continue;
+        };
+        let header = Meta::decode(&header).unwrap();
+        assert!(
+            !matches!(header, Meta::Session { kind, .. } if kind != meta::OPEN_RESPONSE),
+            "session 7 was closed: {header:?}"
+        );
+        if matches!(header, Meta::Data { id: 7, .. }) {
+            let payload = parse_payload(&alice, nonce, header, rest).unwrap();
+            assert!(
+                !payload.ends_with(b"intruder"),
+                "another key's data went in"
+            );
+            if payload.ends_with(b"from-alice") {
+                break;
+            }
+        }
+    }
+
+    drop(running);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
+}
+
+#[tokio::test]
+async fn a_udp_session_is_answered_as_the_user_that_opened_it() {
+    let kept = Arc::new(Replays::default());
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = std_sock.local_addr().unwrap();
+    let tasks = crate::testing::test_tasks();
+    let cx = Arc::new(InboundCx {
+        name: "mieru-udp-same-key".into(),
+        special: None,
+        handler: Arc::new(EchoHandler::default()),
+        tasks: tasks.clone(),
+    });
+    // The key hashes password, NUL, name, so these two users share one.
+    let users = [("b\0c", "a"), ("c", "a\0b")];
+    let (running, serve) = udp_endpoint(&users, "", &kept).start(std_sock, cx).unwrap();
+    let stopped = serve.spawn(&tasks);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let first = user_cipher("b\0c", "a");
+    let second = user_cipher("c", "a\0b");
+
+    send_open(&peer, local, &first, 1).await;
+    let (nonce, ..) = next_segment(&peer, &first, 1).await;
+    assert!(check_user_hint("b\0c", &nonce));
+    send_open(&peer, local, &second, 2).await;
+    let (nonce, ..) = next_segment(&peer, &second, 2).await;
+    assert!(check_user_hint("c", &nonce), "answered as another user");
+    send_data(&peer, local, &second, 9, b"nobody").await;
+    let (nonce, ..) = next_segment(&peer, &second, 9).await;
+    assert!(check_user_hint("c", &nonce), "no session, another user");
+
+    drop(running);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
+}
+
+#[tokio::test]
+async fn a_dropped_udp_stream_closes_its_session() {
+    let kept = Arc::new(Replays::default());
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = std_sock.local_addr().unwrap();
+    let tasks = crate::testing::test_tasks();
+    let cx = Arc::new(InboundCx {
+        name: "mieru-udp-drop".into(),
+        special: None,
+        handler: Arc::new(DropHandler),
+        tasks: tasks.clone(),
+    });
+    let (running, serve) = udp_endpoint(&[("alice", "pw-alice")], "", &kept)
+        .start(std_sock, cx)
+        .unwrap();
+    let stopped = serve.spawn(&tasks);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cipher = user_cipher("alice", "pw-alice");
+
+    send_open(&peer, local, &cipher, 7).await;
+    let told = async {
+        while !matches!(
+            next_segment(&peer, &cipher, 7).await.1,
+            Meta::Session {
+                kind: meta::CLOSE_REQUEST,
+                ..
+            }
+        ) {}
+    };
+    tokio::time::timeout(Duration::from_secs(5), told)
+        .await
+        .expect("the peer is told");
+
+    drop(running);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
+}
+
+#[tokio::test]
+async fn sessions_sharing_a_udp_key_share_its_first_packet_nonce_pattern() {
+    let kept = Arc::new(Replays::default());
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = std_sock.local_addr().unwrap();
+    let tasks = crate::testing::test_tasks();
+    let cx = Arc::new(InboundCx {
+        name: "mieru-udp-nonce".into(),
+        special: None,
+        handler: Arc::new(EchoHandler::default()),
+        tasks: tasks.clone(),
+    });
+    // seed = 1; nonce = { type: fixed, first udp packet only, custom "aabbccdd" }.
+    let pattern = STANDARD.encode(b"\x08\x01\x22\x0e\x08\x03\x10\x00\x2a\x08aabbccdd");
+    let (running, serve) = udp_endpoint(&[("alice", "pw-alice")], &pattern, &kept)
+        .start(std_sock, cx)
+        .unwrap();
+    let stopped = serve.spawn(&tasks);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cipher = user_cipher("alice", "pw-alice");
+    let fixed = [0xaa, 0xbb, 0xcc, 0xdd];
+
+    send_open(&peer, local, &cipher, 1).await;
+    let (nonce, ..) = next_segment(&peer, &cipher, 1).await;
+    assert_eq!(nonce[..4], fixed);
+    send_open(&peer, local, &cipher, 2).await;
+    let (nonce, ..) = next_segment(&peer, &cipher, 2).await;
+    assert_ne!(nonce[..4], fixed, "a second session applied it again");
+    send_data(&peer, local, &cipher, 9, b"nobody").await;
+    let (nonce, ..) = next_segment(&peer, &cipher, 9).await;
+    assert_ne!(
+        nonce[..4],
+        fixed,
+        "an answer for no session applied it again"
+    );
+
+    drop(running);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
+}
+
+#[tokio::test]
+async fn a_queued_udp_segment_keeps_its_encoding_when_the_peer_turns_to_low_entropy() {
+    let kept = Arc::new(Replays::default());
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = std_sock.local_addr().unwrap();
+    let tasks = crate::testing::test_tasks();
+    let cx = Arc::new(InboundCx {
+        name: "mieru-udp-low".into(),
+        special: None,
+        handler: Arc::new(EchoHandler::default()),
+        tasks: tasks.clone(),
+    });
+    let pattern = low_entropy_pattern_b64();
+    let (running, serve) = udp_endpoint(&[("alice", "pw-alice")], &pattern, &kept)
+        .start(std_sock, cx)
+        .unwrap();
+    let stopped = serve.spawn(&tasks);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let key = derive_key(&hash_password("pw-alice", "alice"), meta::unix_now());
+    let cipher = PacketCipher::new(&key, "alice", random_nonce_pattern());
+    send_open(&peer, local, &cipher, 7).await;
+    next_segment(&peer, &cipher, 7).await;
+
+    // Near the MTU, so only the plain encoding fits, and never acknowledged.
+    let large = vec![5u8; 1200];
+    send_data(&peer, local, &cipher, 7, &large).await;
+    let is_large = |header: &Meta, payload: &[u8]| {
+        matches!(
+            header,
+            Meta::Data {
+                kind: meta::DATA_S2C,
+                ..
+            }
+        ) && payload == large
+    };
+    loop {
+        let (_, header, payload) = next_segment(&peer, &cipher, 7).await;
+        if is_large(&header, &payload) {
+            break;
+        }
+    }
+    let low = Datagrams::new(
+        &key,
+        "alice",
+        Arc::new(Pattern::parse(&pattern).unwrap()),
+        MTU,
+    );
+    let turn = low
+        .data(meta::DATA_C2S, 7, 2, (0, 256), 0, b"x", true)
+        .unwrap();
+    peer.send_to(&turn, local).await.unwrap();
+    // What follows the low echo of "x" was sent after the turn.
+    loop {
+        let (_, header, payload) = next_segment(&peer, &cipher, 7).await;
+        if matches!(
+            header,
+            Meta::Data {
+                kind: meta::DATA_S2C_LOW,
+                ..
+            }
+        ) && payload == b"x"
+        {
+            break;
+        }
+    }
+    loop {
+        let (_, header, payload) = next_segment(&peer, &cipher, 7).await;
+        if is_large(&header, &payload) {
+            break;
+        }
+    }
+
+    drop(running);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
 }

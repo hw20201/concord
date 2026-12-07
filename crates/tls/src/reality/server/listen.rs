@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::{BoxStream, ClockOffset};
+use tokio::sync::oneshot;
 
 use super::auth::{RealityAuth, RealityReplays};
 use super::cert::RealityCert;
@@ -48,12 +49,14 @@ impl RealityServer {
         })
     }
 
-    /// Runs the handshake or relays to `dest` until that connection ends.
+    /// Runs the handshake or relays to `dest` until that connection ends. `decided` is dropped
+    /// as soon as the client is let in or turned to `dest`.
     pub async fn serve(
         &self,
         client: BoxStream,
         dest: BoxStream,
+        decided: oneshot::Sender<()>,
     ) -> io::Result<ServeOutcome<Tls13Stream>> {
-        serve(client, dest, self).await
+        serve(client, dest, self, decided).await
     }
 }

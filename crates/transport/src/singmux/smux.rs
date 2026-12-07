@@ -1,9 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, hash_map};
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
@@ -12,9 +12,8 @@ use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, Tasks};
 use futures_util::future::BoxFuture;
-use scopeguard::ScopeGuard;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 mod writer;
@@ -28,8 +27,11 @@ const VERSION: u8 = 1;
 const FIRST_STREAM_ID: u32 = 3;
 /// sagernet/smux numbers a server's own streams from 2; a sing-mux server never opens one.
 const FIRST_SERVER_STREAM_ID: u32 = 2;
-/// sagernet/smux's `defaultAcceptBacklog`: a SYN past it waits for the server to accept.
+/// sagernet/smux's `defaultAcceptBacklog`: how many streams a served session holds before
+/// their request is read; a SYN past it is refused.
 const ACCEPT_BACKLOG: usize = 1024;
+/// How many FINs may wait in tasks at once; one more ends the session.
+const MAX_FIN_TASKS: usize = 3072;
 const CMD_SYN: u8 = 0;
 const CMD_FIN: u8 = 1;
 const CMD_PSH: u8 = 2;
@@ -39,148 +41,115 @@ const MAX_FRAME: usize = 32768;
 const MAX_RECEIVE_BUFFER: i64 = 4 * 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn send_frame(writer: &Arc<FrameWriter>, cmd: u8, sid: u32) -> io::Result<()> {
+/// Sends `sid`'s FIN, waiting in line for the writer.
+async fn send_fin_frame(writer: &Arc<FrameWriter>, sid: u32) -> io::Result<()> {
     let mut turn = Turn::new(writer.clone());
-    poll_fn(|cx| turn.poll_send(cx, |out| put_frame(out, cmd, sid, &[]))).await
+    poll_fn(|cx| turn.poll_send(cx, |out| put_frame(out, CMD_FIN, sid, &[]))).await
 }
 
-struct Entry {
-    inbox: Inbox,
-    unclaimed: Mutex<Option<OwnedQuotaGuard>>,
+enum Mode {
+    /// Each stream sends its own FIN, and a dropped session closes the connection at once.
+    Shared,
+    /// A dropped session finishes the frame in progress and ends the one stream with a FIN
+    /// unless it already sent one.
+    Single { fin_sent: AtomicBool },
 }
 
-impl Entry {
-    fn new(unclaimed: Option<OwnedQuotaGuard>) -> Arc<Self> {
-        Arc::new(Entry {
-            inbox: Inbox::default(),
-            unclaimed: Mutex::new(unclaimed),
-        })
-    }
-
-    fn release_unclaimed(&self) {
-        drop(lock(&self.unclaimed).take());
-    }
-}
-
-struct ServerAccept {
-    queue: VecDeque<AcceptedSmux>,
+/// Where a served session puts the streams its peer opens.
+struct Accept {
+    queue: mpsc::Sender<SmuxStream>,
+    /// A permit for each stream held whose request is not read.
     unclaimed: Arc<Quota>,
 }
 
-impl ServerAccept {
-    fn remove(&mut self, sid: u32) -> Option<AcceptedSmux> {
-        let pos = self.queue.iter().position(|s| s.id() == sid)?;
-        self.queue.remove(pos)
-    }
-}
-
-enum Role {
-    /// Each stream sends its own FIN, and a dropped session closes the connection at once.
-    ClientShared,
-    /// A dropped session finishes the frame in progress and ends the one stream with a FIN
-    /// unless it already sent one.
-    ClientSingle { fin_sent: bool },
-    /// Accepts peer-opened streams with a bounded unclaimed backlog.
-    Server(ServerAccept),
-}
-
-enum SessionPhase {
-    Open(Role),
-    Closed,
-}
-
-struct SessionState {
-    phase: SessionPhase,
-    streams: HashMap<u32, Arc<Entry>>,
+struct Live {
+    streams: HashMap<u32, Arc<Inbox>>,
+    accept: Option<Accept>,
 }
 
 struct Core {
-    state: Mutex<SessionState>,
+    /// None once the session is closed.
+    live: Mutex<Option<Live>>,
     /// The id of the stream opened last, as sagernet/smux keeps it (`session.go:169-185`).
     last_id: AtomicU32,
     writer: Arc<FrameWriter>,
     bucket: AtomicI64,
     bucket_notify: Notify,
-    accept_notify: Notify,
+    mode: Mode,
+    fin_tasks: Arc<Quota>,
     tasks: Tasks,
 }
 
-enum CloseReason {
-    Error(io::Error),
-    Shutdown,
-    SessionDrop,
-}
-
-enum DropDrain {
-    Done,
-    DrainOnly,
-    SendFinThenDrain,
-}
-
 impl Core {
-    /// Transitions the session to `Closed` once, retiring `writer` (and recording any first
-    /// termination error in `FrameWriter`'s single error slot) atomically under the state lock
-    /// unless `SessionDrop` preserves a `ClientSingle` drain, and wakes waiters outside the lock.
-    fn close(&self, reason: CloseReason) -> DropDrain {
-        let (streams, accept, wakers, drain) = {
-            let mut state = lock(&self.state);
-            if matches!(state.phase, SessionPhase::Closed) {
-                return DropDrain::Done;
-            }
-            let prev = std::mem::replace(&mut state.phase, SessionPhase::Closed);
-            let (accept, drain) = match (prev, &reason) {
-                (SessionPhase::Open(Role::Server(a)), _) => (Some(a), DropDrain::Done),
-                (
-                    SessionPhase::Open(Role::ClientSingle { fin_sent: true }),
-                    CloseReason::SessionDrop,
-                ) => (None, DropDrain::DrainOnly),
-                (
-                    SessionPhase::Open(Role::ClientSingle { fin_sent: false }),
-                    CloseReason::SessionDrop,
-                ) => (None, DropDrain::SendFinThenDrain),
-                _ => (None, DropDrain::Done),
-            };
-            let err = match reason {
-                CloseReason::Error(err) => Some(err),
-                CloseReason::Shutdown | CloseReason::SessionDrop => None,
-            };
-            let wakers = match drain {
-                DropDrain::Done => self.writer.retire(err),
-                DropDrain::DrainOnly | DropDrain::SendFinThenDrain => Vec::new(),
-            };
-            (std::mem::take(&mut state.streams), accept, wakers, drain)
-        };
-        wakers.into_iter().for_each(Waker::wake);
-        for entry in streams.values() {
-            entry
-                .inbox
-                .fail(io::ErrorKind::BrokenPipe, "smux session closed");
-        }
-        drop(accept);
-        self.accept_notify.notify_waiters();
-        self.bucket_notify.notify_one();
-        drain
+    /// Fails every stream and takes no more; false if that was already done.
+    fn end(&self) -> bool {
+        self.end_locked(lock(&self.live))
     }
 
-    fn queue_rejection_fin(&self, sid: u32) -> io::Result<()> {
-        if matches!(self.writer.try_queue_fin(sid), Ok(false)) {
-            let err = || io::Error::new(io::ErrorKind::WouldBlock, "smux: FIN control queue full");
-            self.close(CloseReason::Error(err()));
-            return Err(err());
+    fn end_locked(&self, mut guard: MutexGuard<'_, Option<Live>>) -> bool {
+        let Some(live) = guard.take() else {
+            return false;
+        };
+        drop(guard);
+        for inbox in live.streams.values() {
+            inbox.fail(io::ErrorKind::BrokenPipe, "smux session closed");
         }
-        Ok(())
+        self.bucket_notify.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        let live = lock(&self.live);
+        // Retired before the close can be seen, so that no write succeeds after it.
+        if live.is_some() {
+            self.writer.close();
+        }
+        self.end_locked(live);
     }
 
     /// Closes the session before returning a failed write's error.
     fn close_on_err<T>(&self, result: io::Result<T>) -> io::Result<T> {
         if result.is_err() {
-            self.close(CloseReason::Shutdown);
+            self.close();
         }
         result
     }
 
+    /// Sends `sid`'s FIN without waiting: at once if the connection takes it, else from a
+    /// task, of which there are at most [`MAX_FIN_TASKS`]. `done` runs once the writer has
+    /// taken the FIN, or the session ends for want of a task; a task its owner stops only
+    /// drops what `done` captured.
+    fn send_fin(self: &Arc<Self>, sid: u32, done: impl FnOnce() + Send + 'static) {
+        let sent = Turn::new(self.writer.clone()).poll_send(
+            &mut Context::from_waker(Waker::noop()),
+            |out| {
+                put_frame(out, CMD_FIN, sid, &[]);
+            },
+        );
+        match sent {
+            Poll::Ready(sent) => {
+                let _ = self.close_on_err(sent);
+                done();
+            }
+            Poll::Pending => {
+                let Some(task) = self.fin_tasks.try_acquire_owned(1) else {
+                    self.close();
+                    done();
+                    return;
+                };
+                let core = self.clone();
+                self.tasks.spawn_detached(async move {
+                    let _task = task;
+                    let sent = send_fin_frame(&core.writer, sid).await;
+                    let _ = core.close_on_err(sent);
+                    done();
+                });
+            }
+        }
+    }
+
     fn is_closed(&self) -> bool {
-        matches!(lock(&self.state).phase, SessionPhase::Closed)
+        lock(&self.live).is_none()
     }
 
     fn return_tokens(&self, n: usize) {
@@ -194,146 +163,78 @@ impl Core {
 struct CloseOnDrop(Arc<Core>);
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        self.0.close(CloseReason::Shutdown);
-    }
-}
-
-/// An accepted smux stream holding an unclaimed-backlog slot until `claim()` succeeds.
-pub(super) struct AcceptedSmux(ScopeGuard<SmuxStream, fn(SmuxStream)>);
-
-fn reject(stream: SmuxStream) {
-    let shared = &stream.write.shared;
-    shared.closed.store(true, Ordering::Relaxed);
-    let _ = shared.core.queue_rejection_fin(shared.id);
-    shared.release();
-}
-
-impl AcceptedSmux {
-    fn new(stream: SmuxStream) -> Self {
-        AcceptedSmux(scopeguard::guard(stream, reject))
-    }
-
-    fn id(&self) -> u32 {
-        self.0.write.shared.id
-    }
-
-    /// Confirms dispatch once the stream request header is parsed, releasing the unclaimed
-    /// quota before returning `Some(stream)` or returning `None` if the session closed first.
-    pub(super) fn claim(self) -> Option<BoxStream> {
-        let shared = &self.0.write.shared;
-        if shared.core.is_closed() {
-            return None;
-        }
-        shared.entry.release_unclaimed();
-        Some(Box::new(ScopeGuard::into_inner(self.0)))
-    }
-}
-
-impl AsyncRead for AcceptedSmux {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.get_mut().0).poll_read(cx, buf)
+        self.0.close();
     }
 }
 
 pub(super) struct SmuxSession {
     core: Arc<Core>,
-    tasks: Option<[JoinHandle<()>; 2]>,
+    tasks: [JoinHandle<()>; 2],
 }
 
 impl SmuxSession {
     pub fn new(io: BoxStream, tasks: &Tasks) -> Self {
-        Self::start(io, Role::ClientShared, tasks)
+        Self::start(io, Mode::Shared, FIRST_STREAM_ID, None, tasks)
     }
 
-    /// A session that takes the streams its peer opens, as `smux.Server`, bounding
-    /// unclaimed streams to [`ACCEPT_BACKLOG`].
-    pub(super) fn server(io: BoxStream, tasks: &Tasks) -> Self {
-        let accept = ServerAccept {
-            queue: VecDeque::new(),
+    /// A session that takes the streams its peer opens, as `smux.Server`, holding at most
+    /// [`ACCEPT_BACKLOG`] of them [unclaimed](SmuxStream::claim).
+    pub(super) fn server(io: BoxStream, tasks: &Tasks) -> (Self, mpsc::Receiver<SmuxStream>) {
+        let (queue, accepted) = mpsc::channel(ACCEPT_BACKLOG);
+        let accept = Accept {
+            queue,
             unclaimed: Arc::new(Quota::new(ACCEPT_BACKLOG as u64)),
         };
-        Self::start(io, Role::Server(accept), tasks)
-    }
-
-    pub(super) async fn accept(&self) -> Option<AcceptedSmux> {
-        loop {
-            let notified = self.core.accept_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match &mut lock(&self.core.state).phase {
-                SessionPhase::Open(Role::Server(s)) => {
-                    if let Some(stream) = s.queue.pop_front() {
-                        return Some(stream);
-                    }
-                }
-                _ => return None,
-            }
-            notified.await;
-        }
+        let first_id = FIRST_SERVER_STREAM_ID;
+        let session = Self::start(io, Mode::Shared, first_id, Some(accept), tasks);
+        (session, accepted)
     }
 
     /// A session for one stream, which it ends itself when dropped.
     pub(super) fn single(io: BoxStream, tasks: &Tasks) -> Self {
-        Self::start(io, Role::ClientSingle { fin_sent: false }, tasks)
+        let mode = Mode::Single {
+            fin_sent: AtomicBool::new(false),
+        };
+        Self::start(io, mode, FIRST_STREAM_ID, None, tasks)
     }
 
-    fn start(io: BoxStream, role: Role, tasks: &Tasks) -> Self {
-        let first_id = match role {
-            Role::Server(_) => FIRST_SERVER_STREAM_ID,
-            Role::ClientShared | Role::ClientSingle { .. } => FIRST_STREAM_ID,
-        };
+    fn start(
+        io: BoxStream,
+        mode: Mode,
+        first_id: u32,
+        accept: Option<Accept>,
+        tasks: &Tasks,
+    ) -> Self {
         let (read, write) = Box::new(io).into_split();
         let core = Arc::new(Core {
-            state: Mutex::new(SessionState {
-                phase: SessionPhase::Open(role),
+            live: Mutex::new(Some(Live {
                 streams: HashMap::new(),
-            }),
+                accept,
+            })),
             last_id: AtomicU32::new(first_id - 2),
             writer: FrameWriter::new(write),
             bucket: AtomicI64::new(MAX_RECEIVE_BUFFER),
             bucket_notify: Notify::new(),
-            accept_notify: Notify::new(),
+            mode,
+            fin_tasks: Arc::new(Quota::new(MAX_FIN_TASKS as u64)),
             tasks: tasks.clone(),
         });
         let reader = {
             let guard = CloseOnDrop(core.clone());
-            let core = core.clone();
             tasks.spawn(async move {
-                let _guard = guard;
-                let res = read_loop(&core, read).await;
-                core.close(res.err().map_or(CloseReason::Shutdown, CloseReason::Error));
+                let _ = read_loop(&guard.0, read).await;
             })
         };
         let driver = {
             let guard = CloseOnDrop(core.clone());
-            let core = core.clone();
             tasks.spawn(async move {
-                let _guard = guard;
-                let _ = poll_fn(|cx| core.writer.poll_drive(cx)).await;
-                core.close(CloseReason::Shutdown);
+                poll_fn(|cx| guard.0.writer.poll_drive(cx)).await;
             })
         };
         SmuxSession {
             core,
-            tasks: Some([reader, driver]),
+            tasks: [reader, driver],
         }
-    }
-
-    /// Closes the session, joins its reader and driver tasks directly, and returns the first
-    /// protocol, transport, or control-queue overflow error recorded by the session.
-    pub(super) async fn shutdown(mut self) -> io::Result<()> {
-        self.core.close(CloseReason::Shutdown);
-        if let Some(tasks) = self.tasks.take() {
-            for task in tasks {
-                task.abort();
-                let _ = task.await;
-            }
-        }
-        self.core.writer.error().map_or(Ok(()), Err)
     }
 }
 
@@ -360,18 +261,10 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
         let sid = u32::from_le_bytes([s0, s1, s2, s3]);
         match cmd {
             CMD_NOP => {}
-            CMD_SYN => accept(core, sid)?,
+            CMD_SYN => accept(core, sid),
             CMD_FIN => {
-                let entry = lock(&core.state).streams.get(&sid).cloned();
-                if let Some(entry) = entry
-                    && entry.inbox.fin()
-                {
-                    let queued = match &mut lock(&core.state).phase {
-                        SessionPhase::Open(Role::Server(server)) => server.remove(sid),
-                        _ => None,
-                    };
-                    entry.release_unclaimed();
-                    drop(queued);
+                if let Some(inbox) = lock(&core.live).as_ref().and_then(|l| l.streams.get(&sid)) {
+                    inbox.fin();
                 }
             }
             CMD_PSH => {
@@ -382,11 +275,11 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
                 io.read_exact(&mut payload).await?;
                 // Held through the push: a close takes this lock before it fails the inboxes,
                 // so a frame whose stream was found is queued ahead of the close's error.
-                let state = lock(&core.state);
-                if let Some(entry) = state.streams.get(&sid) {
+                let live = lock(&core.live);
+                if let Some(inbox) = live.as_ref().and_then(|l| l.streams.get(&sid)) {
                     core.bucket
                         .fetch_sub(i64::try_from(len).unwrap_or(i64::MAX), Ordering::Relaxed);
-                    if !entry.inbox.push(Bytes::from(payload)) {
+                    if !inbox.push(Bytes::from(payload)) {
                         core.return_tokens(len);
                     }
                 }
@@ -401,54 +294,62 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
 }
 
 /// A SYN for a stream id already open is ignored, as sagernet/smux does (`session.go:429`).
-/// When the unclaimed-stream quota is full, rejects the SYN with a non-blocking FIN queued
-/// on the writer (aborting the session if the bounded control queue is full).
-fn accept(core: &Arc<Core>, sid: u32) -> io::Result<()> {
-    {
-        let mut state = lock(&core.state);
-        let SessionState { streams, phase } = &mut *state;
-        let SessionPhase::Open(Role::Server(server)) = phase else {
-            return Ok(());
-        };
-        match streams.entry(sid) {
-            std::collections::hash_map::Entry::Occupied(_) => return Ok(()),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let Some(guard) = server.unclaimed.try_acquire_owned(1) else {
-                    drop(state);
-                    return core.queue_rejection_fin(sid);
-                };
-                let entry = Entry::new(Some(guard));
-                let stream = SmuxStream::new(sid, core.clone(), entry.clone());
-                slot.insert(entry);
-                server.queue.push_back(AcceptedSmux::new(stream));
-            }
-        }
+/// One past the unclaimed bound is refused with a FIN, sent by [`Core::send_fin`] so that the
+/// read loop never waits for the connection to take it.
+fn accept(core: &Arc<Core>, sid: u32) {
+    let mut live = lock(&core.live);
+    let Some(Live {
+        streams,
+        accept: Some(accept),
+    }) = live.as_mut()
+    else {
+        return;
+    };
+    let hash_map::Entry::Vacant(slot) = streams.entry(sid) else {
+        return;
+    };
+    if let Some(permit) = accept.unclaimed.try_acquire_owned(1) {
+        let inbox = slot.insert(Arc::default()).clone();
+        // Every queued stream holds a permit, so the queue has room.
+        let sent = accept
+            .queue
+            .try_send(SmuxStream::new(sid, core.clone(), inbox, Some(permit)));
+        // A refused send drops the stream, which takes this lock.
+        drop(live);
+        drop(sent);
+        return;
     }
-    core.accept_notify.notify_one();
-    Ok(())
+    drop(live);
+    core.send_fin(sid, || {});
 }
 
 impl Drop for SmuxSession {
     fn drop(&mut self) {
-        let action = self.core.close(CloseReason::SessionDrop);
-        if let Some(tasks) = self.tasks.take() {
-            tasks.iter().for_each(JoinHandle::abort);
+        if matches!(self.core.mode, Mode::Shared) {
+            self.core.close();
         }
-        if matches!(action, DropDrain::Done) {
+        let ended = self.core.end();
+        for task in &self.tasks {
+            task.abort();
+        }
+        let Mode::Single { fin_sent } = &self.core.mode else {
+            return;
+        };
+        if !ended {
             return;
         }
+        let fin = !fin_sent.load(Ordering::Relaxed);
         let id = FIRST_STREAM_ID;
         let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
-        let writer = self.core.writer.clone();
+        let writer = scopeguard::guard(self.core.writer.clone(), |writer| writer.close());
         self.core.tasks.spawn_detached(async move {
             let _ = tokio::time::timeout_at(deadline, async {
-                if matches!(action, DropDrain::SendFinThenDrain) {
-                    send_frame(&writer, CMD_FIN, id).await?;
+                if fin {
+                    send_fin_frame(&writer, id).await?;
                 }
                 poll_fn(|cx| writer.poll_shutdown(cx)).await
             })
             .await;
-            writer.close();
         });
     }
 }
@@ -456,31 +357,42 @@ impl Drop for SmuxSession {
 impl MuxSession for SmuxSession {
     fn open(&self) -> BoxFuture<'_, io::Result<BoxStream>> {
         Box::pin(async move {
-            let (id, entry) = {
-                let mut state = lock(&self.core.state);
-                if matches!(state.phase, SessionPhase::Closed) {
-                    return Err(io::ErrorKind::BrokenPipe.into());
+            if self.core.is_closed() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let id = self
+                .core
+                .last_id
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, next_id)
+                .ok()
+                .and_then(next_id)
+                .ok_or_else(|| io::Error::other("smux: streams exhausted"))?;
+            let inbox = Arc::<Inbox>::default();
+            let mut turn = Turn::new(self.core.writer.clone());
+            // Listed in the step that takes the SYN, before the read loop can look for an
+            // answer; an open given up earlier has nothing to close.
+            let sent = poll_fn(|cx| {
+                let mut live = lock(&self.core.live);
+                let Some(live) = live.as_mut() else {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                };
+                let sent = turn.poll_send(cx, |out| put_frame(out, CMD_SYN, id, &[]));
+                if matches!(sent, Poll::Ready(Ok(()))) {
+                    live.streams.insert(id, inbox.clone());
                 }
-                let id = self
-                    .core
-                    .last_id
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, next_id)
-                    .ok()
-                    .and_then(next_id)
-                    .ok_or_else(|| io::Error::other("smux: streams exhausted"))?;
-                let entry = Entry::new(None);
-                state.streams.insert(id, entry.clone());
-                (id, entry)
-            };
-            let stream = SmuxStream::new(id, self.core.clone(), entry);
-            let sent = send_frame(&self.core.writer, CMD_SYN, id).await;
+                sent
+            })
+            .await;
             self.core.close_on_err(sent)?;
+            let stream = SmuxStream::new(id, self.core.clone(), inbox, None);
             Ok(Box::new(stream) as BoxStream)
         })
     }
 
     fn streams(&self) -> usize {
-        lock(&self.core.state).streams.len()
+        lock(&self.core.live)
+            .as_ref()
+            .map_or(0, |live| live.streams.len())
     }
 
     fn is_closed(&self) -> bool {
@@ -488,9 +400,9 @@ impl MuxSession for SmuxSession {
     }
 
     fn close(&self) {
-        self.core.close(CloseReason::Shutdown);
-        if let Some(tasks) = &self.tasks {
-            tasks.iter().for_each(JoinHandle::abort);
+        self.core.close();
+        for task in &self.tasks {
+            task.abort();
         }
     }
 
@@ -507,21 +419,22 @@ fn next_id(last: u32) -> Option<u32> {
 struct Shared {
     id: u32,
     core: Arc<Core>,
-    entry: Arc<Entry>,
+    inbox: Arc<Inbox>,
     closed: AtomicBool,
 }
 
 impl Shared {
     fn close_inbox(&self) {
-        let dropped = self.entry.inbox.close_read();
+        let dropped = self.inbox.close_read();
         if dropped > 0 {
             self.core.return_tokens(dropped);
         }
     }
 
     fn release(&self) {
-        lock(&self.core.state).streams.remove(&self.id);
-        self.entry.release_unclaimed();
+        if let Some(live) = lock(&self.core.live).as_mut() {
+            live.streams.remove(&self.id);
+        }
         self.close_inbox();
     }
 }
@@ -533,6 +446,8 @@ struct SmuxRead {
 struct SmuxWrite {
     shared: Arc<Shared>,
     turn: Turn,
+    /// A served stream's place in the unclaimed bound, until [`SmuxStream::claim`].
+    unclaimed: Option<OwnedQuotaGuard>,
 }
 
 pub(super) struct SmuxStream {
@@ -541,21 +456,37 @@ pub(super) struct SmuxStream {
 }
 
 impl SmuxStream {
-    fn new(id: u32, core: Arc<Core>, entry: Arc<Entry>) -> Self {
+    fn new(
+        id: u32,
+        core: Arc<Core>,
+        inbox: Arc<Inbox>,
+        unclaimed: Option<OwnedQuotaGuard>,
+    ) -> Self {
         let turn = Turn::new(core.writer.clone());
         let shared = Arc::new(Shared {
             id,
             core,
-            entry,
+            inbox,
             closed: AtomicBool::new(false),
         });
         SmuxStream {
             write: SmuxWrite {
                 shared: shared.clone(),
                 turn,
+                unclaimed,
             },
             read: SmuxRead { shared },
         }
+    }
+
+    /// Frees the stream's place in the unclaimed bound once its request has been read;
+    /// None if the session closed first.
+    pub(super) fn claim(mut self) -> Option<BoxStream> {
+        if self.write.shared.core.is_closed() {
+            return None;
+        }
+        self.write.unclaimed = None;
+        Some(Box::new(self))
     }
 }
 
@@ -569,7 +500,7 @@ impl AsyncRead for SmuxRead {
         if shared.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Ok(()));
         }
-        let n = ready!(shared.entry.inbox.poll_read(cx, buf))?;
+        let n = ready!(shared.inbox.poll_read(cx, buf))?;
         if n > 0 {
             shared.core.return_tokens(n);
         }
@@ -591,7 +522,7 @@ impl AsyncWrite for SmuxWrite {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let shared = &*this.shared;
-        if shared.closed.load(Ordering::Relaxed) || shared.entry.inbox.finned() {
+        if shared.closed.load(Ordering::Relaxed) || shared.inbox.finned() {
             this.turn.leave();
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
@@ -609,8 +540,9 @@ impl AsyncWrite for SmuxWrite {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let flushed = ready!(self.shared.core.writer.poll_flush(cx));
-        Poll::Ready(self.shared.core.close_on_err(flushed))
+        let this = self.get_mut();
+        let flushed = ready!(this.turn.poll_flush(cx));
+        Poll::Ready(this.shared.core.close_on_err(flushed))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -626,57 +558,34 @@ impl AsyncWrite for SmuxWrite {
         let shared = &*this.shared;
         shared.core.close_on_err(sent)?;
         shared.closed.store(true, Ordering::Relaxed);
-        if let SessionPhase::Open(Role::ClientSingle { fin_sent }) =
-            &mut lock(&shared.core.state).phase
-        {
-            *fin_sent = true;
+        if let Mode::Single { fin_sent } = &shared.core.mode {
+            fin_sent.store(true, Ordering::Relaxed);
         }
         shared.release();
         Poll::Ready(Ok(()))
     }
 }
 
-/// Smux has no half-close, so like `poll_shutdown` this ends the whole stream.
-/// Claimed server streams and shared client streams send FIN in order via the session writer;
-/// [`reject`] has already closed an unclaimed one.
+/// Smux has no half-close, so like `poll_shutdown` this ends the whole stream. A stream of
+/// a closed or single-stream session sends no FIN of its own.
 impl Drop for SmuxWrite {
     fn drop(&mut self) {
         self.turn.leave();
-        let shared = &*self.shared;
+        let shared = &self.shared;
         if shared.closed.swap(true, Ordering::Relaxed) {
             return;
         }
-        if !matches!(
-            lock(&shared.core.state).phase,
-            SessionPhase::Open(Role::ClientShared | Role::Server(_))
-        ) {
+        if !matches!(shared.core.mode, Mode::Shared) || shared.core.is_closed() {
             shared.release();
             return;
         }
         shared.close_inbox();
-        let mut ticket = None;
-        let sent = shared.core.writer.poll_send(
-            &mut Context::from_waker(Waker::noop()),
-            &mut ticket,
-            |out| put_frame(out, CMD_FIN, shared.id, &[]),
-        );
-        if let Some(ticket) = ticket {
-            shared.core.writer.leave(ticket);
-        }
-        match sent {
-            Poll::Ready(sent) => {
-                let _ = shared.core.close_on_err(sent);
-                shared.release();
-            }
-            Poll::Pending => {
-                let owned = self.shared.clone();
-                shared.core.tasks.spawn_detached(async move {
-                    let sent = send_frame(&owned.core.writer, CMD_FIN, owned.id).await;
-                    let _ = owned.core.close_on_err(sent);
-                    owned.release();
-                });
-            }
-        }
+        // A FIN still waiting keeps the stream's unclaimed place.
+        let (owned, place) = (shared.clone(), self.unclaimed.take());
+        shared.core.send_fin(shared.id, move || {
+            owned.release();
+            drop(place);
+        });
     }
 }
 
@@ -724,6 +633,8 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    use futures_util::FutureExt;
 
     use super::*;
 
@@ -934,9 +845,16 @@ mod tests {
                 .await
                 .unwrap();
         }
-        poll_fn(|cx| writer.poll_flush(cx)).await.unwrap();
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        // A flush that has to wait is the driver's to finish.
+        let drive = tokio::spawn({
+            let writer = writer.clone();
+            async move { poll_fn(|cx| writer.poll_drive(cx)).await }
+        });
+        tokio::task::yield_now().await;
+        poll_fn(|cx| turn.poll_flush(cx)).await.unwrap();
         writer.close();
+        drive.await.unwrap();
         assert_eq!(reader.await.unwrap(), 50 * 1008);
     }
 
@@ -1142,13 +1060,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_smux_dropped_before_poll_releases_quota_and_queues_fin() {
+    async fn accepted_smux_dropped_before_poll_releases_quota_and_sends_fin() {
         let (near, far) = duplex(1 << 20);
         let (mut far_read, mut far_write) = tokio::io::split(far);
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = tokio_util::sync::CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), stop.clone());
-        let session = SmuxSession::server(Box::new(near), &tasks);
+        let (session, mut accepted) = SmuxSession::server(Box::new(near), &tasks);
 
         let mut syns = Vec::with_capacity(ACCEPT_BACKLOG * 8);
         for i in 0..ACCEPT_BACKLOG {
@@ -1157,9 +1075,7 @@ mod tests {
         }
         far_write.write_all(&syns).await.unwrap();
 
-        let first = session.accept().await.unwrap();
-        // Drop before polling any read/write on the stream: must queue FIN non-blockingly and
-        // release the unclaimed slot immediately.
+        let first = accepted.recv().await.unwrap();
         drop(first);
         assert_eq!(next_frame(&mut far_read).await, (CMD_FIN, 3));
 
@@ -1175,126 +1091,20 @@ mod tests {
             .unwrap();
         assert_eq!(next_frame(&mut far_read).await, (CMD_FIN, excess_sid));
 
-        session.shutdown().await.unwrap();
-        assert!(tracker.is_empty());
-    }
-
-    #[test]
-    fn cancelled_flush_mid_fin_and_pending_fin_flush_still_wake_driver() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-        let gate = Arc::new(AtomicUsize::new(4));
-        let flush_ready = Arc::new(AtomicBool::new(true));
-        let stored_waker: Arc<Mutex<Option<std::task::Waker>>> = Arc::default();
-        struct PartialIo {
-            gate: Arc<AtomicUsize>,
-            flush_ready: Arc<AtomicBool>,
-            waker: Arc<Mutex<Option<std::task::Waker>>>,
-            written: Vec<u8>,
-        }
-        impl AsyncWrite for PartialIo {
-            fn poll_write(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                let left = self.gate.load(Ordering::Acquire);
-                if left == 0 {
-                    *lock(&self.waker) = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                let n = buf.len().min(left);
-                self.written.extend_from_slice(&buf[..n]);
-                self.gate.fetch_sub(n, Ordering::AcqRel);
-                Poll::Ready(Ok(n))
-            }
-            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                if !self.flush_ready.load(Ordering::Acquire) {
-                    *lock(&self.waker) = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        let writer = FrameWriter::new(Box::new(PartialIo {
-            gate: gate.clone(),
-            flush_ready: flush_ready.clone(),
-            waker: stored_waker.clone(),
-            written: Vec::new(),
-        }));
-        let driver_wakes = Arc::new(Wakes::default());
-        let driver_waker = std::task::Waker::from(driver_wakes.clone());
-        assert!(
-            writer
-                .poll_drive(&mut Context::from_waker(&driver_waker))
-                .is_pending()
-        );
-        // 1. Mid-FIN write Pending: queue FIN(3) and FIN(5), drive 4 bytes of FIN(3).
-        assert!(writer.try_queue_fin(3).unwrap());
-        assert!(writer.try_queue_fin(5).unwrap());
-        assert!(
-            writer
-                .poll_drive(&mut Context::from_waker(&driver_waker))
-                .is_pending()
-        );
-        // Allow 8 more bytes: temporary poll_flush finishes FIN(3) and half-writes FIN(5) (4 B).
-        gate.store(8, Ordering::Release);
-        let flush_wakes = Arc::new(Wakes::default());
-        let flush_waker = std::task::Waker::from(flush_wakes.clone());
-        assert!(
-            writer
-                .poll_flush(&mut Context::from_waker(&flush_waker))
-                .is_pending()
-        );
-        let before = driver_wakes.0.load(Ordering::Relaxed);
-        lock(&stored_waker).take().unwrap().wake();
-        assert!(
-            driver_wakes.0.load(Ordering::Relaxed) > before,
-            "cancelled poll_flush lost driver wakeup mid-FIN"
-        );
-
-        // 2. Last FIN write Ready but underlying poll_flush Pending: temporary poll_flush
-        //    overwrites underlying flush waker and is cancelled; driver MUST still wake!
-        flush_ready.store(false, Ordering::Release);
-        gate.store(usize::MAX, Ordering::Release);
-        assert!(
-            writer
-                .poll_drive(&mut Context::from_waker(&driver_waker))
-                .is_pending()
-        );
-        assert!(
-            writer
-                .poll_flush(&mut Context::from_waker(&flush_waker))
-                .is_pending()
-        );
-        let before_flush = driver_wakes.0.load(Ordering::Relaxed);
-        lock(&stored_waker).take().unwrap().wake();
-        assert!(
-            driver_wakes.0.load(Ordering::Relaxed) > before_flush,
-            "cancelled poll_flush lost driver wakeup while last FIN flush was Pending"
-        );
-        // Completing the flush clears fin_unflushed cleanly.
-        flush_ready.store(true, Ordering::Release);
-        assert!(
-            writer
-                .poll_drive(&mut Context::from_waker(&driver_waker))
-                .is_pending()
-        );
+        drop((session, accepted));
+        tracker.close();
+        tracker.wait().await;
     }
 
     #[tokio::test]
     async fn data_after_peer_fin_is_dropped_and_its_tokens_returned() {
         let (near, mut far) = duplex(1 << 10);
-        let session = SmuxSession::server(
+        let (session, mut accepted) = SmuxSession::server(
             Box::new(near),
             &Tasks::current(Default::default(), Default::default()),
         );
         far.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-        let mut stream = session.accept().await.unwrap().claim().unwrap();
+        let mut stream = accepted.recv().await.unwrap().claim().unwrap();
         for wire in [
             frame(CMD_PSH, 3, b"a"),
             frame(CMD_FIN, 3, &[]),
@@ -1303,7 +1113,7 @@ mod tests {
         ] {
             far.write_all(&wire).await.unwrap();
         }
-        session.accept().await.unwrap();
+        accepted.recv().await.unwrap();
 
         let mut got = Vec::new();
         stream.read_to_end(&mut got).await.unwrap();
@@ -1335,26 +1145,26 @@ mod tests {
         }
 
         let (near, mut far) = duplex(1 << 10);
-        let session = SmuxSession::server(
+        let (session, mut accepted) = SmuxSession::server(
             Box::new(near),
             &Tasks::current(Default::default(), Default::default()),
         );
         far.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-        let mut stream = session.accept().await.unwrap().claim().unwrap();
-        let entry = lock(&session.core.state).streams.get(&3).cloned().unwrap();
+        let mut stream = accepted.recv().await.unwrap().claim().unwrap();
+        let inbox = lock(&session.core.live).as_ref().unwrap().streams[&3].clone();
 
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
-        assert!(entry.inbox.push(Bytes::from_owner(Held {
+        assert!(inbox.push(Bytes::from_owner(Held {
             entered: entered_tx,
             release: release_rx,
         })));
         let holder = std::thread::spawn({
-            let entry = entry.clone();
+            let inbox = inbox.clone();
             move || {
                 let mut byte = [0u8; 1];
                 let mut cx = Context::from_waker(Waker::noop());
-                let _ = entry.inbox.poll_read(&mut cx, &mut ReadBuf::new(&mut byte));
+                let _ = inbox.poll_read(&mut cx, &mut ReadBuf::new(&mut byte));
             }
         });
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1365,7 +1175,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert!(session.core.state.try_lock().is_err());
+        assert!(session.core.live.try_lock().is_err());
         let closer = std::thread::spawn({
             let core = session.core.clone();
             move || core.close_on_err::<()>(Err(io::ErrorKind::BrokenPipe.into()))
@@ -1382,255 +1192,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paused_receiver_peer_fin_frees_accept_slot_for_new_syn() {
-        let (near, far) = duplex(1 << 20);
-        let (mut far_read, mut far_write) = tokio::io::split(far);
-        let tracker = tokio_util::task::TaskTracker::new();
-        let stop = tokio_util::sync::CancellationToken::new();
-        let tasks = Tasks::current(tracker.clone(), stop.clone());
-        let session = SmuxSession::server(Box::new(near), &tasks);
-
-        // Receiver stays paused while 1024 SYNs fill the accept queue, peer FINs sid=5,
-        // then sends new SYN(2051) + excess probe SYN(2053).
-        let mut wire = Vec::with_capacity((ACCEPT_BACKLOG + 3) * 8);
-        for i in 0..ACCEPT_BACKLOG {
-            let sid = 3 + 2 * u32::try_from(i).unwrap();
-            wire.extend_from_slice(&frame(CMD_SYN, sid, &[]));
-        }
-        let new_sid = 3 + 2 * u32::try_from(ACCEPT_BACKLOG).unwrap();
-        let excess_sid = new_sid + 2;
-        wire.extend_from_slice(&frame(CMD_FIN, 5, &[]));
-        wire.extend_from_slice(&frame(CMD_SYN, new_sid, &[]));
-        wire.extend_from_slice(&frame(CMD_SYN, excess_sid, &[]));
-        far_write.write_all(&wire).await.unwrap();
-
-        let mut fins = tokio::time::timeout(Duration::from_secs(2), async {
-            [
-                next_frame(&mut far_read).await,
-                next_frame(&mut far_read).await,
-            ]
-        })
-        .await
-        .expect("timed out waiting for peer-FIN dequeue FIN and excess rejection FIN");
-        fins.sort_by_key(|f| f.1);
-        assert_eq!(fins, [(CMD_FIN, 5), (CMD_FIN, excess_sid)]);
-
-        let mut received = Vec::with_capacity(ACCEPT_BACKLOG);
-        for _ in 0..ACCEPT_BACKLOG {
-            let s = session.accept().await.unwrap();
-            received.push(s.id());
-            drop(s);
-        }
-        assert!(!received.contains(&5));
-        assert!(
-            received.contains(&new_sid),
-            "valid SYN {new_sid} after peer FIN was dropped while receiver was paused"
-        );
-
-        session.shutdown().await.unwrap();
-        assert!(tracker.is_empty());
-    }
-
-    #[tokio::test]
-    async fn closed_session_drops_send_no_fin_and_driver_error_propagates() {
-        use std::sync::atomic::AtomicUsize;
-
-        struct CountingFailWrite {
-            fail_on_write: bool,
-            writes_after_fail: Arc<AtomicUsize>,
-        }
-        impl AsyncRead for CountingFailWrite {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                _buf: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                Poll::Pending
-            }
-        }
-        impl AsyncWrite for CountingFailWrite {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                if self.fail_on_write {
-                    self.writes_after_fail.fetch_add(1, Ordering::SeqCst);
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "boom",
-                    )));
-                }
-                Poll::Ready(Ok(buf.len()))
-            }
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-        impl Stream for CountingFailWrite {
-            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
-        }
-
-        // Part A: driver write error is recorded and returned by shutdown().
-        let writes = Arc::new(AtomicUsize::new(0));
-        let tracker = tokio_util::task::TaskTracker::new();
-        let stop = tokio_util::sync::CancellationToken::new();
-        let tasks = Tasks::current(tracker.clone(), stop.clone());
-        let session = SmuxSession::server(
-            Box::new(CountingFailWrite {
-                fail_on_write: true,
-                writes_after_fail: writes.clone(),
-            }),
-            &tasks,
-        );
-        // Queue a FIN so the driver attempts a write and hits ConnectionReset.
-        assert!(session.core.writer.try_queue_fin(99).unwrap());
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !session.is_closed() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("driver error did not close session");
-        let err = session.shutdown().await.expect_err("driver error was lost");
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-        assert!(tracker.is_empty());
-
-        // Part B: dropping unclaimed/claimed streams OR claiming a stream whose full header was
-        // already cached AFTER peer EOF returns None and writes 0 stray FIN bytes.
+    async fn closed_session_drops_send_no_fin() {
         let (near, far) = duplex(1 << 16);
         let (mut far_read, mut far_write) = tokio::io::split(far);
-        let session = SmuxSession::server(Box::new(near), &tasks);
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), Default::default());
+        let (session, mut accepted) = SmuxSession::server(Box::new(near), &tasks);
         far_write.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
         far_write.write_all(&frame(CMD_SYN, 5, &[])).await.unwrap();
-        far_write.write_all(&frame(CMD_SYN, 7, &[])).await.unwrap();
-        far_write
-            .write_all(&frame(CMD_PSH, 7, &[0, 0, 1, 1, 2, 3, 4, 0, 80]))
-            .await
-            .unwrap();
-        let unclaimed = session.accept().await.unwrap();
-        let claimed = session.accept().await.unwrap().claim().unwrap();
-        let mut cached = session.accept().await.unwrap();
-        // Read the complete stream request header before Core closes.
-        let mut hdr = [0u8; 9];
-        cached.read_exact(&mut hdr).await.unwrap();
-        // Close peer write half -> read_loop exits with EOF and closes Core + writer atomically.
+        let unclaimed = accepted.recv().await.unwrap();
+        let claimed = accepted.recv().await.unwrap().claim().unwrap();
         far_write.shutdown().await.unwrap();
-        assert!(session.accept().await.is_none());
-        assert!(cached.claim().is_none());
-        drop(unclaimed);
-        drop(claimed);
-        assert!(
-            session.core.writer.try_queue_fin(99).is_err(),
-            "writer must reject FIN queueing once Core is closed"
-        );
-        tokio::task::yield_now().await;
-        session.shutdown().await.unwrap();
+        assert!(accepted.recv().await.is_none());
+        assert!(unclaimed.claim().is_none());
+        drop((claimed, session));
+        tracker.close();
+        tracker.wait().await;
         let mut stray = Vec::new();
         far_read.read_to_end(&mut stray).await.unwrap();
-        assert!(
-            stray.is_empty(),
-            "dropping streams after Core closed wrote stray FIN bytes: {stray:?}"
-        );
-        assert!(tracker.is_empty());
-    }
-
-    #[tokio::test]
-    async fn claimed_stream_drop_does_not_abort_session_when_rejection_queue_full() {
-        let (near, far) = duplex(1 << 20);
-        let (near_read, near_write) = tokio::io::split(near);
-        let (mut far_read, mut far_write) = tokio::io::split(far);
-        let gate = Arc::new(std::sync::atomic::AtomicUsize::new(4));
-        let waiter: Arc<Mutex<Option<Waker>>> = Arc::default();
-        struct GatedWrite {
-            read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
-            write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
-            gate: Arc<std::sync::atomic::AtomicUsize>,
-            waiter: Arc<Mutex<Option<Waker>>>,
-        }
-        impl AsyncRead for GatedWrite {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-                buf: &mut ReadBuf<'_>,
-            ) -> Poll<io::Result<()>> {
-                Pin::new(&mut self.get_mut().read).poll_read(cx, buf)
-            }
-        }
-        impl AsyncWrite for GatedWrite {
-            fn poll_write(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                let left = self.gate.load(Ordering::Acquire);
-                if left == 0 {
-                    *lock(&self.waiter) = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                let take = buf.len().min(left);
-                let n = ready!(Pin::new(&mut self.write).poll_write(cx, &buf[..take]))?;
-                self.gate.fetch_sub(n, Ordering::AcqRel);
-                Poll::Ready(Ok(n))
-            }
-            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Pin::new(&mut self.get_mut().write).poll_flush(cx)
-            }
-            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Pin::new(&mut self.get_mut().write).poll_shutdown(cx)
-            }
-        }
-        impl Stream for GatedWrite {
-            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
-        }
-
-        let tracker = tokio_util::task::TaskTracker::new();
-        let stop = tokio_util::sync::CancellationToken::new();
-        let tasks = Tasks::current(tracker.clone(), stop.clone());
-        let session = SmuxSession::server(
-            Box::new(GatedWrite {
-                read: near_read,
-                write: near_write,
-                gate: gate.clone(),
-                waiter: waiter.clone(),
-            }),
-            &tasks,
-        );
-        far_write.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-        let mut claimed = session.accept().await.unwrap().claim().unwrap();
-        // Half-write a frame on sid=3 so FrameWriter is occupied.
-        claimed.write_all(b"hi").await.unwrap();
-        let mut partial = [0u8; 4];
-        far_read.read_exact(&mut partial).await.unwrap();
-        // Fill all 1024 rejection FIN slots directly.
-        for i in 0..ACCEPT_BACKLOG {
-            assert!(
-                session
-                    .core
-                    .writer
-                    .try_queue_fin(1001 + 2 * u32::try_from(i).unwrap())
-                    .unwrap()
-            );
-        }
-        // Dropping the claimed stream while rejection queue is full must NOT abort the session!
-        drop(claimed);
-        tokio::task::yield_now().await;
-        assert!(
-            !session.is_closed(),
-            "dropping a claimed stream aborted the session when rejection FIN queue was full"
-        );
-        // Unblock writer and verify session completes cleanly without error.
-        gate.store(usize::MAX, Ordering::Release);
-        if let Some(w) = lock(&waiter).take() {
-            w.wake();
-        }
-        far_write.shutdown().await.unwrap();
-        assert!(session.accept().await.is_none());
-        session.shutdown().await.unwrap();
-        assert!(tracker.is_empty());
+        assert!(stray.is_empty(), "stray FIN bytes: {stray:?}");
     }
 
     #[tokio::test]
@@ -1640,7 +1220,7 @@ mod tests {
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = tokio_util::sync::CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), stop.clone());
-        let session = SmuxSession::server(Box::new(near), &tasks);
+        let (session, mut accepted) = SmuxSession::server(Box::new(near), &tasks);
 
         // Receiver stays paused while 1024 short streams each send SYN + PSH("ok") + FIN,
         // followed by excess SYN(2051). Non-empty FINed streams must stay queued (bounded at 1024),
@@ -1667,11 +1247,11 @@ mod tests {
 
         for i in 0..ACCEPT_BACKLOG {
             let expected_sid = 3 + 2 * u32::try_from(i).unwrap();
-            let mut s = tokio::time::timeout(Duration::from_secs(2), session.accept())
+            let mut s = tokio::time::timeout(Duration::from_secs(2), accepted.recv())
                 .await
                 .expect("accept timed out draining buffered FINed streams")
                 .expect("session ended before delivering all 1024 buffered streams");
-            assert_eq!(s.id(), expected_sid);
+            assert_eq!(s.write.shared.id, expected_sid);
             let mut buf = Vec::new();
             s.read_to_end(&mut buf).await.unwrap();
             assert_eq!(
@@ -1681,12 +1261,13 @@ mod tests {
             drop(s);
         }
 
-        session.shutdown().await.unwrap();
-        assert!(tracker.is_empty());
+        drop((session, accepted));
+        tracker.close();
+        tracker.wait().await;
     }
 
     #[tokio::test]
-    async fn claimed_stream_drop_write_error_propagates_as_session_error() {
+    async fn claimed_stream_drop_write_error_closes_the_session() {
         use std::sync::atomic::AtomicBool;
 
         struct FailDropWrite {
@@ -1736,7 +1317,7 @@ mod tests {
 
         // Case 1: synchronous SmuxWrite::drop hits ConnectionReset directly in poll_send.
         // Case 2: blocked first frame finishes (1 allowed write), then async fallback FIN hits
-        //         ConnectionReset directly so the fallback task is the sole error discoverer.
+        //         ConnectionReset, so the task alone sees the error.
         for async_fallback in [false, true] {
             let (near, far) = duplex(1 << 16);
             let (near_read, _near_write) = tokio::io::split(near);
@@ -1749,7 +1330,7 @@ mod tests {
             let tracker = tokio_util::task::TaskTracker::new();
             let stop = tokio_util::sync::CancellationToken::new();
             let tasks = Tasks::current(tracker.clone(), stop.clone());
-            let session = SmuxSession::server(
+            let (session, mut accepted) = SmuxSession::server(
                 Box::new(FailDropWrite {
                     read: near_read,
                     allow_writes,
@@ -1759,7 +1340,7 @@ mod tests {
                 &tasks,
             );
             far_write.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
-            let mut claimed = session.accept().await.unwrap().claim().unwrap();
+            let mut claimed = accepted.recv().await.unwrap().claim().unwrap();
             if async_fallback {
                 // Park a half-written frame in FrameWriter so Drop takes the async fallback path.
                 let mut write_fut = std::pin::pin!(claimed.write_all(b"x"));
@@ -1785,12 +1366,357 @@ mod tests {
             })
             .await
             .expect("write error on claimed Drop did not close session");
-            let err = session
-                .shutdown()
-                .await
-                .expect_err("write error discovered by claimed stream Drop was reported as Ok");
-            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-            assert!(tracker.is_empty());
+            drop((session, accepted));
+            tracker.close();
+            tracker.wait().await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_owner_stop_during_the_drain_closes_the_connection() {
+        let (near, mut far) = duplex(8);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), stop.clone());
+        let session = SmuxSession::single(Box::new(near), &tasks);
+        let stream = session.open().await.unwrap();
+        // The far side reads nothing, so the drain cannot send its FIN.
+        drop(session);
+        tokio::task::yield_now().await;
+        stop.cancel();
+        tracker.close();
+        tracker.wait().await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), far.read_to_end(&mut rest))
+            .await
+            .expect("the write half outlived its owner")
+            .unwrap();
+        drop(stream);
+    }
+
+    /// A connection that takes `budget` bytes, flushes once `flushes` is set, and keeps the
+    /// waker of whoever polled it last.
+    #[derive(Default)]
+    struct Gate {
+        budget: usize,
+        flushes: bool,
+        flushed: bool,
+        waker: Option<Waker>,
+    }
+
+    struct Gated(Arc<Mutex<Gate>>);
+
+    impl AsyncWrite for Gated {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut gate = lock(&self.0);
+            let n = data.len().min(gate.budget);
+            if n == 0 {
+                gate.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            gate.budget -= n;
+            gate.flushed = false;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut gate = lock(&self.0);
+            if !gate.flushes {
+                gate.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            gate.flushed = true;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct Task {
+        wakes: Arc<Wakes>,
+        waker: Waker,
+    }
+
+    impl Task {
+        fn new() -> Self {
+            let wakes = Arc::new(Wakes::default());
+            Task {
+                waker: Waker::from(wakes.clone()),
+                wakes,
+            }
+        }
+
+        fn cx(&self) -> Context<'_> {
+            Context::from_waker(&self.waker)
+        }
+
+        fn woken(&self) -> usize {
+            self.wakes.0.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A writer whose one frame is half written, its driver having polled first.
+    fn stalled() -> (Arc<FrameWriter>, Arc<Mutex<Gate>>, Task) {
+        let gate = Arc::new(Mutex::new(Gate {
+            budget: 4,
+            flushes: true,
+            ..Gate::default()
+        }));
+        let writer = FrameWriter::new(Box::new(Gated(gate.clone())));
+        let driver = Task::new();
+        assert!(writer.poll_drive(&mut driver.cx()).is_pending());
+        let sent = Turn::new(writer.clone())
+            .poll_send(&mut Context::from_waker(Waker::noop()), |out| {
+                put_frame(out, CMD_PSH, 3, b"last")
+            });
+        assert!(matches!(sent, Poll::Ready(Ok(()))));
+        (writer, gate, driver)
+    }
+
+    #[test]
+    fn a_frame_the_driver_finishes_is_flushed_in_the_same_drive() {
+        let (writer, gate, driver) = stalled();
+        lock(&gate).budget = usize::MAX;
+        assert!(writer.poll_drive(&mut driver.cx()).is_pending());
+        assert!(lock(&gate).flushed);
+    }
+
+    #[test]
+    fn a_flush_given_up_leaves_the_driver_to_be_woken() {
+        let (writer, gate, driver) = stalled();
+        let mut half = Turn::new(writer.clone());
+        let stream = Task::new();
+        assert!(half.poll_flush(&mut stream.cx()).is_pending());
+        let before = driver.woken();
+        lock(&gate).waker.take().unwrap().wake();
+        assert!(driver.woken() > before);
+    }
+
+    #[test]
+    fn a_waiting_flush_is_woken_when_the_driver_completes_it() {
+        let (writer, gate, driver) = stalled();
+        lock(&gate).budget = usize::MAX;
+        lock(&gate).flushes = false;
+        let mut half = Turn::new(writer.clone());
+        let stream = Task::new();
+        assert!(half.poll_flush(&mut stream.cx()).is_pending());
+        lock(&gate).flushes = true;
+        assert!(writer.poll_drive(&mut driver.cx()).is_pending());
+        assert!(stream.woken() > 0);
+    }
+
+    #[test]
+    fn closing_the_writer_wakes_a_waiting_flush() {
+        let (writer, _gate, _driver) = stalled();
+        let mut half = Turn::new(writer.clone());
+        let stream = Task::new();
+        assert!(half.poll_flush(&mut stream.cx()).is_pending());
+        writer.close();
+        assert!(stream.woken() > 0);
+    }
+
+    #[test]
+    fn the_head_is_woken_though_the_connections_last_poller_is_gone() {
+        let (writer, gate, _driver) = stalled();
+        let (head, last) = (Task::new(), Task::new());
+        let mut first = Turn::new(writer.clone());
+        assert!(first.poll_send(&mut head.cx(), |_| {}).is_pending());
+        let mut second = Turn::new(writer);
+        assert!(second.poll_send(&mut last.cx(), |_| {}).is_pending());
+        drop(second);
+        let before = head.woken();
+        lock(&gate).waker.take().unwrap().wake();
+        assert!(head.woken() > before);
+    }
+
+    #[tokio::test]
+    async fn fin_tasks_are_bounded_and_one_more_ends_the_session() {
+        let (near, far) = duplex(8);
+        let (_far_read, mut far_write) = tokio::io::split(far);
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), Default::default());
+        let (session, mut accepted) = SmuxSession::server(Box::new(near), &tasks);
+        // The far side reads nothing: one FIN fills it, the writer holds a second, and every
+        // later one waits in a task.
+        for i in 0..MAX_FIN_TASKS + 3 {
+            assert!(!session.is_closed(), "ended at stream {i}");
+            let sid = 3 + 2 * u32::try_from(i).unwrap();
+            far_write
+                .write_all(&frame(CMD_SYN, sid, &[]))
+                .await
+                .unwrap();
+            drop(accepted.recv().await.unwrap().claim().unwrap());
+            assert!(tracker.len() <= 2 + MAX_FIN_TASKS, "at stream {i}");
+        }
+        assert!(session.is_closed());
+        drop((session, accepted));
+        tracker.close();
+        tracker.wait().await;
+    }
+
+    #[test]
+    fn a_fin_is_flushed_though_a_cancelled_writer_waits_behind_it() {
+        for flushes_at_once in [true, false] {
+            let (writer, gate, driver) = stalled();
+            let fin = |out: &mut Vec<u8>| put_frame(out, CMD_FIN, 3, &[]);
+            let task = Task::new();
+            let mut closing = Turn::new(writer.clone());
+            let mut cancelled = Turn::new(writer.clone());
+            assert!(closing.poll_send(&mut task.cx(), fin).is_pending());
+            assert!(cancelled.poll_send(&mut task.cx(), |_| {}).is_pending());
+            lock(&gate).budget = usize::MAX;
+            lock(&gate).flushes = flushes_at_once;
+            let sent = closing.poll_send(&mut task.cx(), fin);
+            assert!(matches!(sent, Poll::Ready(Ok(()))));
+            if !flushes_at_once {
+                assert!(cancelled.poll_send(&mut task.cx(), |_| {}).is_pending());
+                lock(&gate).flushes = true;
+                let before = driver.woken();
+                lock(&gate).waker.take().unwrap().wake();
+                assert!(driver.woken() > before);
+                assert!(writer.poll_drive(&mut driver.cx()).is_pending());
+            }
+            assert!(lock(&gate).flushed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_gave_up_holds_fins_up_to_the_task_bound() {
+        let (near, far) = duplex(8);
+        let (mut far_read, mut far_write) = tokio::io::split(far);
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), Default::default());
+        let (session, mut accepted) = SmuxSession::server(Box::new(near), &tasks);
+        let mut streams = Vec::new();
+        for sid in [3, 5] {
+            far_write
+                .write_all(&frame(CMD_SYN, sid, &[]))
+                .await
+                .unwrap();
+            streams.push(accepted.recv().await.unwrap().claim().unwrap());
+        }
+        // The second write is given up while it waits and keeps the head of the line.
+        streams[0].write_all(&[1; 100]).await.unwrap();
+        let queued = Pin::new(&mut streams[1]).poll_write(&mut Task::new().cx(), b"never");
+        assert!(queued.is_pending());
+        let waiting = tracker.len();
+        // Streams dropped unclaimed until they fill the unclaimed bound, then refused ones.
+        for i in 0..MAX_FIN_TASKS {
+            let sid = 7 + 2 * u32::try_from(i).unwrap();
+            far_write
+                .write_all(&frame(CMD_SYN, sid, &[]))
+                .await
+                .unwrap();
+            if i < ACCEPT_BACKLOG {
+                drop(accepted.recv().await.unwrap());
+            }
+            while tracker.len() < waiting + i + 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+        // The connection takes the frame in progress and then nothing.
+        assert_eq!(read_frame(&mut far_read).await, (CMD_PSH, 3, vec![1; 100]));
+        let next = tokio::time::timeout(Duration::from_millis(50), far_read.read_u8());
+        assert!(next.await.is_err(), "a FIN passed the writer at the head");
+        assert!(!session.is_closed());
+        let past = 7 + 2 * u32::try_from(MAX_FIN_TASKS).unwrap();
+        far_write
+            .write_all(&frame(CMD_SYN, past, &[]))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !session.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("one FIN past the bound did not end the session");
+        drop((streams, session, accepted));
+        tracker.close();
+        tracker.wait().await;
+    }
+
+    /// Writes on its stream the moment the stream's reader is woken.
+    struct WriteOnWake {
+        stream: Mutex<SmuxWrite>,
+        wrote: Mutex<Option<bool>>,
+    }
+
+    impl Wake for WriteOnWake {
+        fn wake(self: Arc<Self>) {
+            let mut cx = Context::from_waker(Waker::noop());
+            let wrote = Pin::new(&mut *lock(&self.stream)).poll_write(&mut cx, b"late");
+            *lock(&self.wrote) = Some(matches!(wrote, Poll::Ready(Ok(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_write_succeeds_once_a_reader_has_seen_the_session_close() {
+        for dropped in [false, true] {
+            let (near, mut far) = duplex(1 << 16);
+            let tasks = Tasks::current(Default::default(), Default::default());
+            let (session, mut accepted) = SmuxSession::server(Box::new(near), &tasks);
+            far.write_all(&frame(CMD_SYN, 3, &[])).await.unwrap();
+            let SmuxStream { mut read, write } = accepted.recv().await.unwrap();
+            let woken = Arc::new(WriteOnWake {
+                stream: Mutex::new(write),
+                wrote: Mutex::new(None),
+            });
+            let waker = Waker::from(woken.clone());
+            let mut buf = [0; 1];
+            let pending = Pin::new(&mut read).poll_read(
+                &mut Context::from_waker(&waker),
+                &mut ReadBuf::new(&mut buf),
+            );
+            assert!(pending.is_pending());
+            if dropped {
+                drop(session);
+            } else {
+                session.close();
+            }
+            assert_eq!(*lock(&woken.wrote), Some(false), "dropped: {dropped}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_given_up_before_its_syn_is_taken_sends_nothing() {
+        let (near, mut far) = duplex(8);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let session = SmuxSession::new(Box::new(near), &tasks);
+        let mut first = session.open().await.unwrap();
+        // The far side reads nothing yet, so this frame stays half written.
+        first.write_all(&[1; 100]).await.unwrap();
+        let waker = Task::new();
+        assert!(session.open().poll_unpin(&mut waker.cx()).is_pending());
+        assert_eq!(session.streams(), 1);
+        for want in [(CMD_SYN, 3, vec![]), (CMD_PSH, 3, vec![1; 100])] {
+            assert_eq!(read_frame(&mut far).await, want);
+        }
+        let _third = session.open().await.unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut far));
+        assert_eq!(next.await.unwrap(), (CMD_SYN, 7, vec![]));
+    }
+
+    #[test]
+    fn a_write_half_waits_for_its_flush_with_only_its_last_task() {
+        let (writer, _gate, _driver) = stalled();
+        let mut half = Turn::new(writer.clone());
+        let tasks = [Task::new(), Task::new(), Task::new()];
+        for task in &tasks {
+            assert!(half.poll_flush(&mut task.cx()).is_pending());
+        }
+        let mut gone = Turn::new(writer.clone());
+        let left = Task::new();
+        assert!(gone.poll_flush(&mut left.cx()).is_pending());
+        drop(gone);
+        writer.close();
+        let woken = tasks.each_ref().map(Task::woken);
+        assert_eq!((woken, left.woken()), ([0, 0, 1], 0));
     }
 }

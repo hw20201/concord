@@ -4433,20 +4433,27 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
         "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
+    // An entry the next profile, which lists no module, would drop from the index.
+    let index = dir.path().join("mitm/module-resources.json");
+    let name = concord_config::mitm::modules::stored_name("https://stale-mesh.test/m.js", b"m");
+    let managed = dir.path().join(concord_config::mitm::modules::MANAGED_DIR);
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(managed.join(&name), b"m").unwrap();
+    std::fs::write(
+        &index,
+        format!(r#"{{"version":2,"urls":{{"https://stale-mesh.test/m.js":{{"file":"{name}"}}}}}}"#),
+    )
+    .unwrap();
     let engine = Engine::new(quiet_config());
     engine.init(dir.path().to_str().unwrap(), 0).unwrap();
     engine.setup(setup_request()).await.unwrap();
     let runtime = engine.runtime().unwrap();
     let seq = *engine.intent.lock().await;
-    let index = dir.path().join("mitm/module-resources.json");
-    let index_bytes = std::fs::read(&index).ok();
+    let index_bytes = std::fs::read(&index).unwrap();
     let watchdog_config = engine.watchdog_config();
-    let url = "https://stale-mesh.test/m.js";
-    std::fs::create_dir_all(dir.path().join("mitm/resources")).unwrap();
-    std::fs::write(dir.path().join("mitm/resources/m.js"), "$done({});").unwrap();
     std::fs::write(
         dir.path().join("config.yaml"),
-        format!("mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nmitm:\n  enable: true\n  modules:\n    - name: m\n      adopt-resources:\n        '{url}': m.js\n      text: \"[Script]\\nM = type=generic, script-path={url}\\n\"\nrules:\n  - MATCH,DIRECT\n"),
+        "mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-a\nmitm:\n  enable: true\n  modules: []\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
 
@@ -4474,9 +4481,9 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
         "the runtime in force is untouched"
     );
     assert_eq!(
-        std::fs::read(&index).ok(),
+        std::fs::read(&index).unwrap(),
         index_bytes,
-        "the module's resources were not persisted"
+        "the index was not written"
     );
     assert_eq!(
         engine.watchdog_config(),

@@ -49,15 +49,14 @@ pub use clock::{local_utc_offset, set_system_time};
 pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
 pub use home::{
-    CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, framed,
-    is_setuid_elevated, is_setuid_elevated_for,
+    CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, is_setuid_elevated,
+    is_setuid_elevated_for,
 };
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
 pub use mem::{
-    AvailableSupport, available_memory, available_memory_support, disable_thp,
-    process_memory_footprint, release_free_memory, resident_memory,
+    available_memory, disable_thp, process_memory_footprint, release_free_memory, resident_memory,
 };
 pub use native::NativePlatform;
 pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};

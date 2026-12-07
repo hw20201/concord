@@ -8,10 +8,10 @@ use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use super::commit::{Claim, Stage};
 use super::lifecycle_tests::wait_for_clone;
 use super::tests::{running, setup_request};
 use super::*;
-use crate::oom::PhaseKind;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -52,7 +52,7 @@ pub(crate) async fn init_behind_commit(
 /// Returns once a teardown has begun; the caller holds the TUN slot, so it goes no further.
 async fn tearing_down(engine: &Arc<Engine>) {
     until("the teardown did not begin", || {
-        engine.pressure.phase_kind() == PhaseKind::TearingDown
+        engine.lifetime.stage() == Stage::Ending && engine.state.try_lock().is_err()
     })
     .await;
 }
@@ -172,9 +172,11 @@ async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
     drop(held);
     timeout(PATIENCE, setup).await.unwrap().unwrap().unwrap();
     timeout(PATIENCE, init).await.unwrap().unwrap().unwrap();
-    timeout(PATIENCE, engine.pressure.wait_closed())
-        .await
-        .expect("the dropped shutdown ended the lifetime once the init settled");
+    until(
+        "the dropped shutdown did not end the lifetime once the init settled",
+        || engine.lifetime.stage() == Stage::Closed,
+    )
+    .await;
     drop(std::net::TcpListener::bind(("127.0.0.1", port)).expect("the listener was closed"));
 }
 
@@ -191,14 +193,14 @@ async fn a_shutdown_whose_caller_goes_away_still_tears_down() {
     caller.abort();
     let _ = caller.await;
     assert_eq!(
-        engine.pressure.phase_kind(),
-        PhaseKind::TearingDown,
+        engine.lifetime.stage(),
+        Stage::Ending,
         "the teardown went with its caller"
     );
 
     drop(held);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    assert_eq!(engine.pressure.phase_kind(), PhaseKind::Closed);
+    assert_eq!(engine.lifetime.stage(), Stage::Closed);
     assert_eq!(teardowns.load(Ordering::SeqCst), 1);
     assert!(!engine.is_initialized());
     drop(std::net::TcpListener::bind(("127.0.0.1", port)).expect("the listener was closed"));
@@ -330,7 +332,8 @@ async fn a_shutdown_that_joined_a_teardown_leaves_the_lifetime_after_it_open() {
     });
     tearing_down(&engine).await;
 
-    let joined = engine.pressure.request_shutdown();
+    let mut joined = Box::pin(engine.shutdown());
+    assert!(joined.as_mut().now_or_never().is_none());
     drop(held);
     timeout(PATIENCE, first).await.unwrap().unwrap();
     engine
@@ -338,15 +341,80 @@ async fn a_shutdown_that_joined_a_teardown_leaves_the_lifetime_after_it_open() {
         .await
         .unwrap();
 
+    timeout(PATIENCE, joined).await.unwrap();
     assert!(
-        timeout(PATIENCE, engine.pressure.shutdown_of(joined))
-            .await
-            .unwrap()
-            .is_none(),
+        engine.is_initialized() && engine.life_ticket().is_ok(),
         "the joined shutdown ended the next lifetime"
     );
-    assert!(engine.is_initialized());
     engine.shutdown().await;
+}
+
+/// Records the stage at the instant the config lock wakes its next holder.
+struct StageAtWake {
+    lifetime: Arc<Lifetime>,
+    seen: std::sync::Mutex<Option<Stage>>,
+}
+
+impl std::task::Wake for StageAtWake {
+    fn wake(self: Arc<Self>) {
+        *lock(&self.seen) = Some(self.lifetime.stage());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_teardown_is_owed_before_the_config_is_free_and_can_be_run_again() {
+    let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let held = engine.tun.lock().await;
+    let Some(Claim::Ours(teardown)) = engine.lifetime.claim() else {
+        panic!("nothing else is ending this engine");
+    };
+    let mut run = Box::pin(engine.teardown(teardown));
+    assert!(timeout(Duration::from_millis(200), &mut run).await.is_err());
+
+    let woken = Arc::new(StageAtWake {
+        lifetime: engine.lifetime.clone(),
+        seen: Default::default(),
+    });
+    let waker = std::task::Waker::from(woken.clone());
+    let mut next = Box::pin(engine.state.clone().lock_owned());
+    let polled =
+        std::future::Future::poll(next.as_mut(), &mut std::task::Context::from_waker(&waker));
+    assert!(polled.is_pending());
+    drop(run);
+    assert_eq!(*lock(&woken.seen), Some(Stage::Owed));
+    drop(next);
+    drop(held);
+
+    let path = home.path().to_str().unwrap();
+    assert!(matches!(
+        engine.life_ticket(),
+        Err(Failure::EngineBusy("teardown_owed"))
+    ));
+    assert!(matches!(
+        engine.init_async(path, 0).await,
+        Err(Failure::TeardownOwed)
+    ));
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+    assert_eq!(engine.lifetime.stage(), Stage::Closed);
+    assert!(!engine.is_initialized());
+}
+
+#[tokio::test]
+async fn a_shutdown_that_joined_an_owed_teardown_leaves_it_to_the_next() {
+    let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let Some(Claim::Ours(first)) = engine.lifetime.claim() else {
+        panic!("nothing else is ending this engine");
+    };
+    let mut joined = Box::pin(engine.shutdown());
+    assert!(joined.as_mut().now_or_never().is_none());
+    drop(first);
+    timeout(PATIENCE, joined).await.unwrap();
+    assert_eq!(engine.lifetime.stage(), Stage::Owed);
+    assert!(engine.is_initialized());
+
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+    assert_eq!(engine.lifetime.stage(), Stage::Closed);
+    assert!(!engine.is_initialized());
 }
 
 /// No platform opens a device with a `/` in its name.

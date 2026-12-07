@@ -7,8 +7,8 @@ struct BlockedSample {
 }
 
 impl MemorySource for BlockedSample {
-    fn available_support(&self) -> AvailableSupport {
-        AvailableSupport::Supported
+    fn available_supported(&self) -> bool {
+        true
     }
 
     fn sample(&self) -> MemorySample {
@@ -35,22 +35,16 @@ async fn late_sample_after_stop_or_reload_cannot_overwrite_or_close() {
             sampled_again: tokio::sync::Notify::new(),
         });
         let (watchdog, tracker) = fx.watchdog(source);
-        watchdog.configure(limit(100 * MIB));
+        watchdog.apply(Some(limit(100 * MIB)));
         tokio::time::timeout(PATIENCE, entered_rx)
             .await
             .unwrap()
             .unwrap();
 
         if reload {
-            watchdog.reload_handover(
-                watchdog.prepare_reload(None),
-                CommitSteps {
-                    mesh: || {},
-                    install: || {},
-                },
-            );
+            watchdog.apply(None);
         } else {
-            watchdog.stop_for_listeners();
+            watchdog.stop();
         }
         let (record, _registration) = fx.register_conn();
         let closing = fx.engine.table.closing();
@@ -68,7 +62,7 @@ async fn late_sample_after_stop_or_reload_cannot_overwrite_or_close() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_seal_rejects_a_late_sample_before_the_token_is_cancelled() {
+async fn a_claimed_lifetime_rejects_a_late_sample_before_the_token_is_cancelled() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new_async().await;
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -79,15 +73,15 @@ async fn shutdown_seal_rejects_a_late_sample_before_the_token_is_cancelled() {
         sampled_again: tokio::sync::Notify::new(),
     });
     let (watchdog, tracker) = fx.watchdog(source.clone());
-    watchdog.configure(limit(100 * MIB));
+    watchdog.apply(Some(limit(100 * MIB)));
     tokio::time::timeout(PATIENCE, entered_rx)
         .await
         .unwrap()
         .unwrap();
 
-    let pressure = &fx.engine.pressure;
-    let shutdown = pressure.request_shutdown();
-    let teardown = pressure.shutdown_of(shutdown).await.unwrap();
+    let held = fx.engine.lock_state_for_test().await;
+    let mut shutdown = Box::pin(fx.engine.shutdown());
+    assert!(poll_once(&mut shutdown).await.is_pending());
     let (record, _registration) = fx.register_conn();
     let closing = fx.engine.table.closing();
     release_tx.send(()).unwrap();
@@ -104,42 +98,43 @@ async fn shutdown_seal_rejects_a_late_sample_before_the_token_is_cancelled() {
     assert!(!closing.is_cancelled());
     assert!(!record.is_closed());
 
-    watchdog.stop_for_listeners();
+    watchdog.stop();
     finish_tasks(tracker).await;
-    teardown.finish();
+    drop(held);
+    tokio::time::timeout(PATIENCE, shutdown).await.unwrap();
 }
 
 #[tokio::test]
-async fn open_reload_clears_pressure_before_installing_the_replacement() {
+async fn a_reload_keeps_a_watchdog_of_the_same_config_and_withdraws_a_replaced_one() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let fx = EngineFixture::new_async().await;
-    let source = ControllableSource::new(AvailableSupport::Unsupported, sample(91 * MIB, None));
+    let source = ControllableSource::new(false, sample(91 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
-    watchdog.configure(limit(100 * MIB));
+    watchdog.apply(Some(limit(100 * MIB)));
     wait_for_pressure(MemoryPressure::Warning).await;
 
-    let replacement = limit(200 * MIB);
-    assert!(
-        watchdog
-            .reload_handover(
-                watchdog.prepare_reload(Some(replacement)),
-                CommitSteps {
-                    mesh: || {},
-                    install: || {
-                        assert_eq!(
-                            concord_common::pressure::memory_pressure(),
-                            MemoryPressure::None
-                        );
-                    },
-                },
-            )
-            .is_none()
+    let same = watchdog.prepare(Some(limit(100 * MIB)));
+    watchdog.retire(&same);
+    assert_eq!(
+        concord_common::pressure::memory_pressure(),
+        MemoryPressure::Warning
     );
+    watchdog.start(same);
+
+    let replacement = limit(200 * MIB);
+    let plan = watchdog.prepare(Some(replacement));
+    watchdog.retire(&plan);
+    assert_eq!(watchdog.active_config(), None);
+    assert_eq!(
+        concord_common::pressure::memory_pressure(),
+        MemoryPressure::None
+    );
+    watchdog.start(plan);
     assert_eq!(watchdog.active_config(), Some(replacement));
     *lock(&source.current) = sample(197 * MIB, None);
     watchdog.notify_external_pressure();
     wait_for_pressure(MemoryPressure::Critical).await;
-    watchdog.stop_for_listeners();
+    watchdog.stop();
     finish_tasks(tracker).await;
     fx.engine.shutdown().await;
 }

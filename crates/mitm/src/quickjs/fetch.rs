@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use concord_common::Tasks;
-use concord_common::redirect::{HeaderScope, RedirectOrigin, is_redirect_status};
+use concord_common::redirect::{RedirectOrigin, is_redirect_status, strip_cross_origin};
 use concord_config::mitm::text::canonical_header;
 use concord_tls::TrustStore;
 use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HOST};
@@ -48,68 +48,25 @@ pub(crate) struct Client {
     pub tasks: Tasks,
 }
 
-enum TargetError {
-    Scheme,
-    Host,
+/// Whether `url` is HTTPS, and the host and port to dial for it.
+fn endpoint(url: &Url) -> Option<(bool, &str, u16)> {
+    let tls = match url.scheme() {
+        "http" => false,
+        "https" => true,
+        _ => return None,
+    };
+    let host = url.host_str()?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Some((tls, host, url.port_or_known_default()?))
 }
 
-impl TargetError {
-    fn message(self, url: &Url) -> String {
-        match self {
-            Self::Scheme => format!("{:?} is not an http or https URL", url.as_str()),
-            Self::Host => format!("{:?} has no host", url.as_str()),
-        }
-    }
+fn origin(url: &Url) -> Option<RedirectOrigin> {
+    let (_, host, port) = endpoint(url)?;
+    Some(RedirectOrigin::new(url.scheme(), host, port))
 }
 
-#[derive(Clone, Copy)]
-enum Scheme {
-    Http,
-    Https,
-}
-
-impl Scheme {
-    fn as_str(self) -> &'static str {
-        match self {
-            Scheme::Http => "http",
-            Scheme::Https => "https",
-        }
-    }
-}
-
-struct RequestTarget {
-    url: Url,
-    scheme: Scheme,
-    host: String,
-    port: u16,
-}
-
-impl RequestTarget {
-    fn from_url(url: Url) -> Result<Self, TargetError> {
-        let (scheme, default_port) = match url.scheme() {
-            "http" => (Scheme::Http, 80),
-            "https" => (Scheme::Https, 443),
-            _ => return Err(TargetError::Scheme),
-        };
-        let host = url
-            .host_str()
-            .ok_or(TargetError::Host)?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let port = url.port().unwrap_or(default_port);
-        Ok(RequestTarget {
-            url,
-            scheme,
-            host,
-            port,
-        })
-    }
-
-    fn origin(&self) -> RedirectOrigin {
-        RedirectOrigin::new(self.scheme.as_str(), &self.host, self.port)
-    }
-}
+// The errors of a request name no URL: it may carry credentials.
+const UNFIT: &str = "not an http or https URL";
 
 impl Client {
     pub async fn fetch(&self, request: Fetch) -> Result<Fetched, String> {
@@ -123,20 +80,14 @@ impl Client {
     async fn follow(&self, request: Fetch) -> Result<Fetched, String> {
         let mut method =
             Method::from_bytes(request.method.as_bytes()).map_err(|err| err.to_string())?;
-        let url = Url::parse(&request.url).map_err(|err| format!("{:?}: {err}", request.url))?;
-        let mut target = RequestTarget::from_url(url.clone()).map_err(|err| err.message(&url))?;
+        let mut url = Url::parse(&request.url).map_err(|err| format!("invalid URL: {err}"))?;
         let mut body = request.body.clone();
-        let mut scope = HeaderScope::new(target.origin(), request.headers.clone());
+        let mut from = origin(&url).ok_or(UNFIT)?;
+        let mut headers = request.headers.clone();
         let mut redirects = 0;
         loop {
             let fetched = self
-                .once(
-                    &method,
-                    &target,
-                    scope.headers(),
-                    body.as_deref(),
-                    request.insecure,
-                )
+                .once(&method, &url, &headers, body.as_deref(), request.insecure)
                 .await?;
             let moved = is_redirect_status(fetched.status);
             let location = fetched
@@ -151,10 +102,9 @@ impl Client {
                 return Err(format!("stopped after {MAX_REDIRECTS} redirects"));
             }
             redirects += 1;
-            let next = target
-                .url
+            let next = url
                 .join(&location)
-                .map_err(|err| format!("{location:?}: {err}"))?;
+                .map_err(|err| format!("invalid redirect location: {err}"))?;
             let to_get = match fetched.status {
                 301 | 302 => method == Method::POST,
                 303 => method != Method::GET && method != Method::HEAD,
@@ -163,50 +113,46 @@ impl Client {
             if to_get {
                 method = Method::GET;
                 body = None;
-                scope.retain_headers(|name| !name.starts_with("Content-"));
+                headers.retain(|(name, _)| !name.starts_with("Content-"));
             }
-            let next_target =
-                RequestTarget::from_url(next.clone()).map_err(|err| err.message(&next))?;
-            scope.advance(&next_target.origin());
-            target = next_target;
+            let to = origin(&next).ok_or(UNFIT)?;
+            strip_cross_origin(&mut headers, &from, &to);
+            (from, url) = (to, next);
         }
     }
 
     async fn once(
         &self,
         method: &Method,
-        target: &RequestTarget,
+        url: &Url,
         headers: &[(String, Vec<String>)],
         body: Option<&[u8]>,
         insecure: bool,
     ) -> Result<Fetched, String> {
+        let (tls, host, port) = endpoint(url).ok_or(UNFIT)?;
         let stream = self
             .dial
-            .dial(&target.host, target.port)
+            .dial(host, port)
             .await
             .map_err(|err| err.to_string())?;
-        match target.scheme {
-            Scheme::Https => {
-                let config =
-                    concord_tls::http_client_config(self.trust.clone(), insecure, &["http/1.1"])
-                        .map_err(|err| err.to_string())?;
-                let name =
-                    ServerName::try_from(target.host.clone()).map_err(|err| err.to_string())?;
-                let tls = TlsConnector::from(config)
-                    .connect(name, stream)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                self.talk(tls, method, target, headers, body).await
-            }
-            Scheme::Http => self.talk(stream, method, target, headers, body).await,
+        if !tls {
+            return self.talk(stream, method, url, headers, body).await;
         }
+        let config = concord_tls::http_client_config(self.trust.clone(), insecure, &["http/1.1"])
+            .map_err(|err| err.to_string())?;
+        let name = ServerName::try_from(host.to_string()).map_err(|err| err.to_string())?;
+        let secured = TlsConnector::from(config)
+            .connect(name, stream)
+            .await
+            .map_err(|err| err.to_string())?;
+        self.talk(secured, method, url, headers, body).await
     }
 
     async fn talk<S>(
         &self,
         io: S,
         method: &Method,
-        target: &RequestTarget,
+        url: &Url,
         headers: &[(String, Vec<String>)],
         body: Option<&[u8]>,
     ) -> Result<Fetched, String>
@@ -219,9 +165,7 @@ impl Client {
         let driver = self.tasks.spawn(async move {
             let _ = conn.await;
         });
-        let outcome = self
-            .exchange(&mut sender, method, target, headers, body)
-            .await;
+        let outcome = self.exchange(&mut sender, method, url, headers, body).await;
         driver.abort();
         outcome
     }
@@ -230,11 +174,10 @@ impl Client {
         &self,
         sender: &mut http1::SendRequest<Full<Bytes>>,
         method: &Method,
-        target: &RequestTarget,
+        url: &Url,
         headers: &[(String, Vec<String>)],
         body: Option<&[u8]>,
     ) -> Result<Fetched, String> {
-        let url = &target.url;
         let mut path = url.path().to_string();
         if let Some(query) = url.query() {
             path.push('?');

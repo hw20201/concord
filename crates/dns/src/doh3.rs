@@ -5,13 +5,13 @@ use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use concord_common::sync::lock;
 use concord_quic::TrackedRuntime;
-use concord_tls::TlsOptions;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
 use crate::client::{Client, ClientRef, Params, by_deadline, checked_with_id, decode, encode};
 use crate::dialer::{Connector, Cx};
 use crate::doh::DohTarget;
+use crate::dot::tls_options;
 use crate::msg::MAX_MESSAGE_BYTES;
 use crate::shared_dial::SharedDial;
 
@@ -39,13 +39,8 @@ impl Doh3Client {
         connector: Arc<Connector>,
         params: &Params<'_>,
     ) -> io::Result<Self> {
-        let options = TlsOptions {
-            skip_cert_verify: params.is_true("skip-cert-verify"),
-            name_cert_verify: params.get("name-cert-verify").map(str::to_string),
-            ..TlsOptions::default()
-        };
         let tls = concord_tls::quic_client_config(
-            &options,
+            &tls_options(params),
             Arc::clone(&connector.shared().trust),
             &[ALPN],
         )
@@ -140,7 +135,7 @@ impl Client for Doh3Client {
     }
 
     fn address(&self) -> String {
-        format!("https://{}{}", self.target.host_port(), self.target.path())
+        self.target.origin()
     }
 
     fn reset(&self) {

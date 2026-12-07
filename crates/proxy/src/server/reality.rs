@@ -5,12 +5,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx};
+use concord_common::serve::{HANDSHAKE_TIMEOUT, InboundCx, ServeFuture};
 use concord_common::{Address, ClockOffset, addr::split_inner_host_port};
 use concord_config::listener::{RealityLimit, RealityServer as RealityDef};
 use concord_tls::Tls13Stream;
 use concord_tls::server::{FallbackLimit, RealityReplays, RealityServer, RealityServerOptions};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 use super::front::authenticated;
 use super::{ServerError, certs, inner};
@@ -47,19 +48,22 @@ impl RealityFront {
         }))
     }
 
-    /// Dials `dest` as the connection comes (`reality.go:351-355`) and runs the handshake
-    /// past the listener's bound, since a stranger's relay to `dest` lasts as long as the
-    /// stranger likes; a client past it goes to `then` under a bound of its own.
+    /// Dials `dest` as the connection comes (`reality.go:351-355`) and serves the connection
+    /// on `cx.tasks`, since a stranger's relay to `dest` lasts as long as the stranger likes.
+    /// The returned future, which holds the listener's handshake permit, ends once the client
+    /// is let in or turned to `dest`; the listener's timeout ends only the wait.
     pub(super) fn serve<F, Fut>(
         self: Arc<Self>,
         stream: TcpStream,
         src: SocketAddr,
         cx: Arc<InboundCx>,
         then: F,
-    ) where
+    ) -> ServeFuture
+    where
         F: FnOnce(Tls13Stream, Arc<InboundCx>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        let (decided, settled) = oneshot::channel();
         let tasks = cx.tasks.clone();
         tasks.spawn(async move {
             let Some(dst) = self.dest.clone() else {
@@ -67,11 +71,14 @@ impl RealityFront {
                 return;
             };
             let dest = inner::dial(&cx, dst, self.proxy.clone(), Some(src));
-            let outcome = self.server.serve(Box::new(stream), dest).await;
+            let outcome = self.server.serve(Box::new(stream), dest, decided).await;
             if let Some(stream) = authenticated(outcome, "reality") {
                 let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, then(stream, cx)).await;
             }
         });
+        Box::pin(async move {
+            let _ = settled.await;
+        })
     }
 }
 
@@ -97,6 +104,7 @@ mod tests {
     use super::super::quic_testing::{Flows, inbound_cx};
     use super::super::{Carried, Keep, ServerEnv, build};
     use super::*;
+    use concord_common::serve::Peer;
 
     fn def(dest: String) -> RealityDef {
         RealityDef {
@@ -111,6 +119,20 @@ mod tests {
         }
     }
 
+    fn vless(def: RealityDef) -> ListenerKind {
+        ListenerKind::Vless(VlessServer {
+            users: vec![VlessUser {
+                username: String::new(),
+                uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
+                flow: String::new(),
+            }],
+            decryption: None,
+            security: TcpSecurity::Wrapped(Security::Reality(def)),
+            carriers: Default::default(),
+            mux: Default::default(),
+        })
+    }
+
     /// `listener/reality/reality.go:76-78`: dest is dialed through the tunnel, as an inner flow.
     #[tokio::test]
     async fn a_stranger_reaches_dest_through_an_inner_flow() {
@@ -122,11 +144,14 @@ mod tests {
         let front = RealityFront::new(&def, Arc::default(), Arc::default()).unwrap();
         let (mut client, served) = tcp_pair().await;
         let src = served.peer_addr().unwrap();
-        front.serve(served, src, cx, |_, _| async {
+        let admission = front.serve(served, src, cx, |_, _| async {
             panic!("a stranger got past")
         });
         let (mut far, _) = dest.accept().await.unwrap();
         far.write_all(b"220 dest\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), admission)
+            .await
+            .expect("the relay of a dest that spoke first held the permit");
         let mut banner = [0; 10];
         client.read_exact(&mut banner).await.unwrap();
         assert_eq!(&banner, b"220 dest\r\n");
@@ -150,13 +175,77 @@ mod tests {
         for _ in 0..2 {
             let (mut client, served) = tcp_pair().await;
             let src = served.peer_addr().unwrap();
-            front.clone().serve(served, src, cx.clone(), |_, _| async {
-                panic!("bad dest reached the authenticated handler")
-            });
+            front
+                .clone()
+                .serve(served, src, cx.clone(), |_, _| async {
+                    panic!("bad dest reached the authenticated handler")
+                })
+                .await;
             let mut byte = [0];
             assert_eq!(client.read(&mut byte).await.unwrap(), 0);
         }
         assert!(flows.opened().is_empty());
+    }
+
+    /// The listener holds its handshake permit while `serve` is pending, up to
+    /// `HANDSHAKE_TIMEOUT`.
+    #[tokio::test(start_paused = true)]
+    async fn an_undecided_client_holds_its_permit_to_the_timeout_and_stays_connected() {
+        let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flows = Arc::new(Flows::default());
+        flows.forward();
+        let home = tempfile::tempdir().unwrap();
+        let carried = Carried::default();
+        let env = ServerEnv {
+            home: &Arc::new(concord_platform::HomeDir::new(home.path())),
+            tasks: &crate::testing::test_tasks(),
+            keep: &Keep::Named("in".into()),
+            carried: &carried,
+            clock: &Arc::new(ClockOffset::default()),
+            resolver: None,
+            trust: None,
+        };
+        let kind = vless(def(dest.local_addr().unwrap().to_string()));
+        let service = build(&kind, &env).unwrap().unwrap().stream.unwrap();
+        let (mut client, served) = tcp_pair().await;
+        let peer = Peer {
+            src: served.peer_addr().unwrap(),
+            local: served.local_addr().unwrap(),
+        };
+        let handshake = service.serve(served, peer, inbound_cx(flows.clone()));
+        assert!(
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+                .await
+                .is_err()
+        );
+        let (mut far, _) = dest.accept().await.unwrap();
+        client.write_all(b"HELO\r\n").await.unwrap();
+        let mut sent = [0; 6];
+        far.read_exact(&mut sent).await.unwrap();
+        assert_eq!(&sent, b"HELO\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_client_turned_to_dest_by_what_it_sent_gives_the_permit_back() {
+        let not_tls: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
+        let unkeyed_hello: &[u8] = &[22, 3, 1, 0, 4, 1, 0, 0, 0];
+        let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flows = Arc::new(Flows::default());
+        flows.forward();
+        let cx = inbound_cx(flows);
+        let def = def(dest.local_addr().unwrap().to_string());
+        let front = RealityFront::new(&def, Arc::default(), Arc::default()).unwrap();
+        for sent in [not_tls, unkeyed_hello] {
+            let (mut client, served) = tcp_pair().await;
+            let src = served.peer_addr().unwrap();
+            let admission = front.clone().serve(served, src, cx.clone(), |_, _| async {
+                panic!("a stranger got past")
+            });
+            client.write_all(sent).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), admission)
+                .await
+                .expect("the fallback relay held the permit");
+        }
     }
 
     /// `reference-choices` `REALITY replay filter`: a reload keeps what the last server let in.
@@ -174,17 +263,7 @@ mod tests {
             resolver: None,
             trust: None,
         };
-        let kind = ListenerKind::Vless(VlessServer {
-            users: vec![VlessUser {
-                username: String::new(),
-                uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
-                flow: String::new(),
-            }],
-            decryption: None,
-            security: TcpSecurity::Wrapped(Security::Reality(def("a.test:443".into()))),
-            carriers: Default::default(),
-            mux: Default::default(),
-        });
+        let kind = vless(def("a.test:443".into()));
         let first = build(&kind, &env).unwrap();
         let again = build(&kind, &env).unwrap();
         assert!(first.is_some() && again.is_some());

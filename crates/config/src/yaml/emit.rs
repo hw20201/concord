@@ -193,6 +193,7 @@ pub fn write_rules(out: &mut String, key: &str, rules: &RuleLines) {
     write_sequence(out, rules.iter(), 0, MappingValue, write_text);
 }
 
+#[cfg(test)]
 pub fn to_yaml(value: &Value) -> String {
     let mut out = String::new();
     write_value(&mut out, value, 0, Root);

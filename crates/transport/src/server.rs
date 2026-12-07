@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, Sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use crate::gun::gun_framed;
+use crate::gun::{gun_framed, service_path};
 use crate::h2io::{H2Body, Incoming};
 use crate::http1::{HeadReader, RequestPath, SimpleResponse, invalid, percent_decode};
 use crate::ws::WsStream;
@@ -59,17 +59,17 @@ pub(crate) const GOAWAY_GRACE: Duration = Duration::from_secs(1);
 #[derive(Clone, Default)]
 pub struct HttpCarriers {
     pub ws_path: Option<String>,
-    pub grpc_path: Option<String>,
+    pub grpc_service_name: Option<String>,
     pub xhttp: Option<Arc<XhttpServer>>,
 }
 
 impl HttpCarriers {
     pub fn is_empty(&self) -> bool {
-        self.ws_path.is_none() && self.grpc_path.is_none() && self.xhttp.is_none()
+        self.ws_path.is_none() && self.grpc_service_name.is_none() && self.xhttp.is_none()
     }
 
     fn serves_h2(&self) -> bool {
-        self.grpc_path.is_some() || self.xhttp.is_some()
+        self.grpc_service_name.is_some() || self.xhttp.is_some()
     }
 
     fn serves_h1(&self) -> bool {
@@ -120,11 +120,11 @@ impl HttpCarriers {
         {
             return Carrier::Xhttp(xhttp, rest.to_vec());
         }
-        if let (Version::Http2 { content_type }, Some(path)) =
-            (&target.version, &self.grpc_path)
+        if let (Version::Http2 { content_type }, Some(name)) =
+            (&target.version, &self.grpc_service_name)
             // mihomo `transport/gun/server.go:31-33`.
             && target.method == "POST"
-            && target.path.decoded() == path.as_bytes()
+            && target.path.decoded() == service_path(name).as_bytes()
             && content_type.is_some_and(|value| value.starts_with(b"application/grpc"))
         {
             return Carrier::Stream;
@@ -535,7 +535,7 @@ async fn serve_h2(
             let request = match H2Request::new(request) {
                 Ok(request) => request,
                 Err((method, refusal)) => {
-                    send_h2_simple(&mut respond, method.as_str(), refusal);
+                    send_h2_simple(&mut respond, method == http::Method::HEAD, refusal);
                     return;
                 }
             };
@@ -554,7 +554,7 @@ async fn serve_h2(
                     return;
                 }
                 Carrier::Reply(reply) => {
-                    send_h2_simple(&mut respond, request.method(), reply);
+                    send_h2_simple(&mut respond, request.head_only(), reply);
                     return;
                 }
                 Carrier::Stream => {}
@@ -577,7 +577,6 @@ async fn serve_h2(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gun::service_path;
     use crate::xhttp::server::parse::parse_h1_head;
     use tokio::io::DuplexStream;
 
@@ -623,7 +622,7 @@ mod tests {
         });
         HttpCarriers {
             ws_path: ws.map(str::to_owned),
-            grpc_path: gun.map(service_path),
+            grpc_service_name: gun.map(str::to_owned),
             xhttp,
         }
     }
@@ -838,7 +837,7 @@ mod tests {
     fn grpc(name: &str) -> HttpCarriers {
         HttpCarriers {
             ws_path: None,
-            grpc_path: Some(service_path(name)),
+            grpc_service_name: Some(name.to_owned()),
             xhttp: None,
         }
     }
@@ -1072,7 +1071,7 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(4096);
         let carriers = HttpCarriers {
             ws_path: Some("/ws".to_owned()),
-            grpc_path: None,
+            grpc_service_name: None,
             xhttp: None,
         };
         let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out upgrade must not open stream"));
@@ -1132,7 +1131,7 @@ mod tests {
         });
         let carriers = HttpCarriers {
             ws_path: Some("/ws".to_owned()),
-            grpc_path: None,
+            grpc_service_name: None,
             xhttp: Some(xhttp),
         };
         let tracker = TaskTracker::new();
@@ -1184,7 +1183,7 @@ mod tests {
         // Case 1: 1.5 s before 9-byte SETTINGS header + stalled server SETTINGS flush -> closes at 2 s.
         let carriers = HttpCarriers {
             ws_path: None,
-            grpc_path: Some(service_path("grpc")),
+            grpc_service_name: Some("grpc".to_owned()),
             xhttp: None,
         };
         let tracker = TaskTracker::new();

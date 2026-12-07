@@ -2194,11 +2194,13 @@ async fn a_connection_names_the_dns_queries_that_gave_out_its_address() {
         let mut named = delta.opened[0].dns_queries.clone();
         named.sort_unstable();
         see_queries(&mut queries.events, &mut seen, &named).await;
-        let ids: Vec<u64> = seen
+        let mut ids: Vec<u64> = seen
             .iter()
             .filter(|entry| entry.domain == asked)
             .map(|entry| entry.id)
             .collect();
+        // Concurrent queries can be published out of id order.
+        ids.sort_unstable();
         assert!(ids.iter().all(|id| *id > 0), "{seen:?}");
         assert_eq!(named, ids, "{target}: {seen:?}");
         held.push(stream);

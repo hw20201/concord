@@ -37,7 +37,11 @@ async fn apply_off_runtime(
     )
     .await
     .unwrap();
-    body.into_body().collect().await.unwrap().to_bytes()
+    body.into_body(&HeaderMap::new())
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
 }
 
 fn rules(lines: &[&str]) -> Vec<Arc<BodyRewrite>> {
@@ -134,19 +138,18 @@ async fn a_rewrite_past_its_budget_keeps_the_body() {
 fn a_request_adapts_to_http1_and_http2() {
     let mut out = http::Request::new(empty());
     *out.method_mut() = http::Method::GET;
-    adapt(&mut out, true, true, "example.test:8443", "/p?q=1", false).unwrap();
+    adapt(&mut out, true, true, "example.test:8443", "/p?q=1").unwrap();
     assert_eq!(out.uri().to_string(), "https://example.test:8443/p?q=1");
     assert!(out.headers().get(HOST).is_none());
-    adapt(&mut out, false, true, "example.test:8443", "/p?q=1", false).unwrap();
+    adapt(&mut out, false, true, "example.test:8443", "/p?q=1").unwrap();
     assert_eq!(out.uri().to_string(), "/p?q=1");
     assert_eq!(out.headers().get(HOST).unwrap(), "example.test:8443");
     assert_eq!(out.version(), Version::HTTP_11);
 }
 
 #[tokio::test]
-async fn zero_hit_body_rewrite_reuses_input_bytes() {
+async fn zero_hit_body_rewrite_leaves_the_bytes_as_they_were() {
     let input = Bytes::from("plain text without any token".repeat(64));
-    let ptr = input.as_ptr();
     let out = apply_off_runtime(
         input.clone(),
         rules(&[
@@ -158,7 +161,6 @@ async fn zero_hit_body_rewrite_reuses_input_bytes() {
     )
     .await;
     assert_eq!(out, input);
-    assert_eq!(out.as_ptr(), ptr);
 
     let chained = apply_off_runtime(
         Bytes::from_static(b"alpha beta"),
@@ -303,6 +305,41 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
 }
 
 #[tokio::test]
+async fn a_body_too_large_once_inflated_declares_no_trailer_that_never_came() {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, &[b'a'; 4096]).unwrap();
+    let wire = gz.finish().unwrap();
+    let length = wire.len() as u64;
+    let lease = crate::body_pool::BodyLease::empty(crate::body_pool::BodyPool::new(8192));
+    let mut body = ExchangeBody::open(crate::body::full(wire), Some(length), lease);
+    body.read_whole(Coding::Gzip, 128).await.unwrap();
+    assert!(matches!(body.state, BodyState::Open(_)));
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::TRAILER, HeaderValue::from_static("x-sum"));
+    crate::rewrite::finalize_outbound_headers(&mut headers, &body);
+    assert!(!headers.contains_key(http::header::TRAILER));
+    assert_eq!(headers[http::header::CONTENT_LENGTH], length.to_string());
+}
+
+#[test]
+fn a_failed_rewrite_declares_no_trailer_that_never_came() {
+    let pool = crate::body_pool::BodyPool::new(64);
+    let mut body = ExchangeBody::open(empty(), None, BodyLease::empty(pool.clone()));
+    body.state = BodyState::Sealed(crate::body::ResumedBody::from_buffered(
+        Bytes::from_static(b"as it came"),
+        BodyLease::empty(pool),
+        None,
+        Some(10),
+    ));
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::TRAILER, "x-sum".parse().unwrap());
+    headers.insert(http::header::CONTENT_LENGTH, "10".parse().unwrap());
+    crate::rewrite::finalize_outbound_headers(&mut headers, &body);
+    assert!(!headers.contains_key(http::header::TRAILER));
+    assert_eq!(headers[http::header::CONTENT_LENGTH], "10");
+}
+
+#[tokio::test]
 async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_drop() {
     use http_body_util::BodyExt;
     use hyper::body::Body as _;
@@ -338,13 +375,13 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
     .await
     .unwrap();
     assert!(!rewritten);
-    assert!(matches!(body.state, BodyState::Sealed { .. }));
+    assert!(matches!(body.state, BodyState::Sealed(_)));
     assert_eq!(
         pool.used(),
         raw_bytes.len(),
         "overflow must retain raw-frame permit until exchange finishes sending"
     );
-    let mut sent = body.into_body();
+    let mut sent = body.into_body(&HeaderMap::new());
     assert_eq!(sent.size_hint().exact(), Some(raw_bytes.len() as u64));
     let frame = sent.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(frame, raw_bytes);
@@ -379,7 +416,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
     .await
     .unwrap();
     assert!(!rewritten);
-    assert!(matches!(tbody.state, BodyState::Sealed { .. }));
+    assert!(matches!(tbody.state, BodyState::Sealed(_)));
     tokio::time::timeout(Duration::from_secs(10), async {
         while jq_slots.active_count() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -392,7 +429,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
         128,
         "raw-frame permit must stay accounted after worker exit while the body is held"
     );
-    let mut sent = tbody.into_body();
+    let mut sent = tbody.into_body(&HeaderMap::new());
     let frame = sent.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(&frame[..], b"{}");
     assert_eq!(tpool.used(), 128, "held with the last frame out");
@@ -557,7 +594,12 @@ async fn body_lease_accounting_and_multiframe_rewritten_without_precopy() {
     let data = data.clone();
     assert_eq!(&data[..], b"alpha BETA gamma");
     assert_eq!(pool.used(), 32, "the joined input and the output");
-    let collected = exchange.into_body().collect().await.unwrap().to_bytes();
+    let collected = exchange
+        .into_body(&HeaderMap::new())
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"alpha BETA gamma");
     assert_eq!(
         collected.as_ptr(),
@@ -609,7 +651,11 @@ async fn an_unmatched_multiframe_body_gives_the_script_the_bytes_the_wire_carrie
         panic!("expected a whole plain body");
     };
     let (data, ended) = (data.clone(), ended.clone());
-    let sent = exchange.into_body().collect().await.unwrap();
+    let sent = exchange
+        .into_body(&HeaderMap::new())
+        .collect()
+        .await
+        .unwrap();
     assert_eq!(sent.trailers(), Some(&trailers));
     assert_eq!(ended.as_ref(), Some(&trailers));
     let sent = sent.to_bytes();

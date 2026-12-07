@@ -25,6 +25,7 @@ use concord_common::sync::lock;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 
 use super::support::{Ca, ServerSpec, server_config};
@@ -221,7 +222,10 @@ async fn concord(keys: &Keys, dest: SocketAddr, limit: FallbackLimit) -> SocketA
                 let Ok(dest) = TcpStream::connect(dest).await else {
                     return;
                 };
-                match server.serve(Box::new(client), Box::new(dest)).await {
+                match server
+                    .serve(Box::new(client), Box::new(dest), oneshot::channel().0)
+                    .await
+                {
                     Ok(ServeOutcome::Established(mut stream)) => {
                         let mut buf = [0; 4096];
                         while let Ok(read @ 1..) = stream.read(&mut buf).await {

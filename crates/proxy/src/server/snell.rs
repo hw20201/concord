@@ -74,10 +74,9 @@ impl StreamService for Snell {
     fn serve(self: Arc<Self>, stream: TcpStream, peer: Peer, cx: Arc<InboundCx>) -> ServeFuture {
         if let Some(front) = &self.front {
             let snell = self.clone();
-            front.serve(stream, peer.src, cx, move |stream, signed, cx| {
+            return front.serve(stream, peer.src, cx, move |stream, signed, cx| {
                 snell.serve_stream(stream, signed, peer, cx)
             });
-            return Box::pin(async {});
         }
         Box::pin(async move {
             self.serve_stream(Box::new(stream), None, peer, cx).await;

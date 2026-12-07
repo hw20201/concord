@@ -34,15 +34,16 @@ pub use deps::{
 };
 pub use error::{FetchError, FetchErrorKind, GroupError, ProviderError};
 pub use fetch::{
-    CacheGate, CacheGuard, CacheSync, FetchBudget, FetchHead, FetchRequest, Fetcher, LocalMiss,
-    PayloadRef, PayloadSource, PreparedPayload, Spilled, SpilledReader, download_spilled, is_stale,
-    with_cache_gate,
+    CacheGate, CacheGuard, FetchHead, FetchRequest, Fetcher, Payload, Spilled, SpilledReader,
+    commit_cache, download_spilled, is_stale, warn_unusable_cache, with_cache_gate,
 };
 pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
 pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
 pub use node::{Ghost, Item, Leaf, Node};
 pub use outbounds::{Outbounds, Resolved, SelectError, Staged, load_balancer_exit, node_exit};
-pub use provider::{ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType};
+pub use provider::{
+    Claim, ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType,
+};
 pub use public_suffix::registrable_domain;
 pub use selection::SelectionStore;
 pub use smart::{FlowEnd, SmartFlow};

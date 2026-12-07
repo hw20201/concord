@@ -10,8 +10,8 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::testing::{
-    Client, Handler, Reply, Rig, Service, Wire, client_config, decrypting, echo, flow, flow_of,
-    full_body, leave_free, offer_on, rig_for, start_server, start_service,
+    Client, Diagnostics, Handler, Reply, Rig, Service, Wire, client_config, decrypting, echo, flow,
+    flow_of, full_body, leave_free, offer_on, rig_for, start_server, start_service,
 };
 use concord_test_support::eventually;
 
@@ -451,8 +451,72 @@ async fn request_body_mock_exceeding_rewrite_cap_preserves_mock_content_length()
 }
 
 #[tokio::test]
-async fn a_map_local_file_larger_than_a_piece_is_read_from_disk_at_each_answer() {
+async fn diagnostics_say_nothing_a_url_or_a_head_carries() {
+    let said = Diagnostics::installed();
     let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let errors = rig
+        .config(decrypting(json!({
+            "header-rewrite": [
+                r"http-request ^https://example\.test/ header-add X-A 1",
+                r#"http-request ^https://example\.test/head header-text-replace "Host: " "Host ""#,
+                r#"http-request ^https://example\.test/line header-text-replace "^GET /line" "GET line""#,
+                r#"http-request ^https://\S*example\.test/host header-text-replace "Host: [^\r]*" "Host: k9mark.test""#,
+                r"http-response ^https://example\.test/ header-add X-B 1",
+                r#"http-response ^https://example\.test/head header-text-replace "^HTTP" "nothing""#,
+            ],
+            "url-rewrite": [
+                r"^https://example\.test/moved https://example.test/to?token=k9mark 302",
+                r"^https://example\.test/kept(.*) https://example.test/p$1 header",
+                r"^https://example\.test/bad(.*) nowhere$1 header",
+                r"^https://example\.test/no _ reject",
+            ],
+            "map-local": [r#"^https://example\.test/local data-type=text data="x""#],
+            "request-body-mock": [r#"^https://example\.test/mock data-type=text data="x""#],
+            "body-rewrite": [
+                r"http-request ^https://example\.test/body a b",
+                r"http-response ^https://example\.test/body a b",
+            ],
+        })))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut client = rig.client().await;
+    for path in [
+        "head", "line", "host", "moved", "kept", "bad", "no", "local", "mock", "body",
+    ] {
+        let path = format!("/{path}?token=k9mark");
+        let mut request = client.request("GET", &path, &[("Authorization", "k9mark")], "");
+        if path.starts_with("/host") {
+            let authority = "k9mark@example.test".parse().unwrap();
+            request.headers_mut().insert("host", authority);
+        }
+        client.send(request).await.unwrap();
+    }
+    let said = said.text();
+    assert!(said.contains("[MITM] map local example.test"), "{said}");
+    assert!(said.contains("named another host"), "{said}");
+    assert!(!said.contains("k9mark"), "{said}");
+}
+
+#[tokio::test]
+async fn a_local_answer_is_framed_by_its_body_whatever_its_rule_says() {
+    let (_server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    let errors = rig
+        .config(decrypting(json!({
+            "map-local": [r#"^https://example\.test/m data-type=text data="mocked" header="Transfer-Encoding:chunked|Trailer:x-sum|X-Kept:1""#],
+        })))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let answer = rig.client().await.get("/m").await;
+    assert_eq!(answer.text(), "mocked");
+    assert_eq!(answer.header("content-length"), "6");
+    assert_eq!(answer.header("x-kept"), "1");
+    assert!(!answer.headers.contains_key("transfer-encoding"));
+    assert!(!answer.headers.contains_key("trailer"));
+}
+
+#[tokio::test]
+async fn a_map_local_file_larger_than_a_piece_is_read_from_disk_at_each_answer() {
+    let (server, rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
     let resources = rig.resources();
     std::fs::create_dir_all(&resources).unwrap();
     let large: Vec<u8> = (0..crate::rules::LOCAL_PIECE * 3 + 7)
@@ -470,7 +534,7 @@ async fn a_map_local_file_larger_than_a_piece_is_read_from_disk_at_each_answer()
 
     let answer = client.get("/large").await;
     assert_eq!(answer.status.as_u16(), 200);
-    assert_eq!(answer.header("content-length"), large.len().to_string());
+    assert!(!answer.headers.contains_key("content-length"));
     assert!(answer.body == large);
     let request = client.request("POST", "/mock", &[], "original");
     let echoed = client.send(request).await.unwrap().text();
@@ -480,6 +544,8 @@ async fn a_map_local_file_larger_than_a_piece_is_read_from_disk_at_each_answer()
             .map(str::as_bytes),
         Some(large.as_slice())
     );
+    let sent = lock(&server.seen).last().unwrap().headers.clone();
+    assert!(!sent.contains_key("content-length"), "{sent:?}");
 
     std::fs::remove_file(resources.join("large.txt")).unwrap();
     assert_eq!(client.get("/large").await.status.as_u16(), 502);
@@ -1841,7 +1907,7 @@ async fn a_finished_session_ends_the_tasks_that_still_hold_it() {
     drop(client);
     let retired = tokio_util::sync::CancellationToken::new();
     retired.cancel();
-    session.serve(server, false, Some(retired)).await;
+    session.serve_until_retired(server, false, &retired).await;
     drop(session);
 
     tracker.close();
@@ -1889,7 +1955,7 @@ fn a_request_accepted_as_the_session_goes_idle_is_still_answered() {
         flow("example.test", 80),
     );
     let (client, server) = tokio::io::duplex(1 << 16);
-    let mut serving = std::pin::pin!(session.serve(server, true, None));
+    let mut serving = std::pin::pin!(session.serve(server, true));
     // The sender is kept: dropping it would close the connection from the client's side.
     let (_sender, answer) = main.block_on(async {
         let (mut sender, connection) = hyper::client::conn::http2::handshake(

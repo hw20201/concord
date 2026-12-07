@@ -148,7 +148,6 @@ impl MockReality {
             };
             auth.authenticate(&parsed, unix_now)
                 .ok_or_else(|| bad("unknown client"))?
-                .auth_key
         };
 
         let group = if self.hybrid && parsed.share(GROUP_X25519_MLKEM768).is_some() {

@@ -7,13 +7,13 @@ use concord_common::stream_buffer::{self, BufferRequirements, ReadBufferOptions,
 use concord_common::{BoxRead, BoxWrite, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
-use tokio_util::sync::PollSender;
 
 use super::frame::{CMD_PSH, HEADER, MAX_FRAME, frame, header};
 use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
 #[cfg(feature = "server")]
 use super::writer::ControlEnd;
 use super::writer::OwnedWriteTry;
+#[cfg(feature = "server")]
 use crate::util::lock;
 
 struct Closer {
@@ -114,7 +114,6 @@ impl Inbox {
 }
 
 struct Outbox {
-    sink: PollSender<Out>,
     wrote_since_read: bool,
 }
 
@@ -125,30 +124,20 @@ impl Outbox {
         closer: &Closer,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if closer.flow.is_closed() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
         if data.is_empty() {
-            return Poll::Ready(Ok(0));
+            return Poll::Ready(if closer.flow.is_closed() {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(0)
+            });
         }
-        ready!(self.sink.poll_reserve(cx))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        let Some(queued) =
-            lock(&closer.session.streams).reserve_write(closer.sid, &closer.flow, &closer.session)
-        else {
-            self.sink.abort_send();
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
+        ready!(closer.flow.poll_place(cx, || closer.session.sender()))?;
         closer.flow.wrote();
         self.wrote_since_read = false;
         let take = data.len().min(MAX_FRAME);
         let body = data.get(..take).unwrap_or_default();
-        self.sink
-            .send_item(Out::Payload(Payload::Data(
-                frame(CMD_PSH, closer.sid, body),
-                queued,
-            )))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let framed = Out::Payload(Payload::Data(frame(CMD_PSH, closer.sid, body)));
+        closer.flow.send(|| framed)?;
         Poll::Ready(Ok(take))
     }
 
@@ -158,11 +147,7 @@ impl Outbox {
         closer: &Closer,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        if closer.flow.is_closed() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        ready!(self.sink.poll_reserve(cx))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        ready!(closer.flow.poll_place(cx, || closer.session.sender()))?;
         let length = buffer.len();
         buffer
             .prepend(HEADER)?
@@ -173,9 +158,7 @@ impl Outbox {
             OwnedWrite::First
         };
         let inline = match kind {
-            OwnedWrite::First => Ok(lock(&closer.session.streams)
-                .reserve_write(closer.sid, &closer.flow, &closer.session)
-                .map_or(OwnedWriteTry::Stale, OwnedWriteTry::Queue)),
+            OwnedWrite::First => Ok(OwnedWriteTry::Queue),
             OwnedWrite::Continued => {
                 closer
                     .session
@@ -183,25 +166,25 @@ impl Outbox {
             }
         };
         match inline {
-            Ok(OwnedWriteTry::Done) => {
-                self.sink.abort_send();
-            }
+            Ok(OwnedWriteTry::Done) => closer.flow.give_up_place(),
             Ok(OwnedWriteTry::Stale) => {
                 let _ = buffer.consume(HEADER);
-                self.sink.abort_send();
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
-            Ok(OwnedWriteTry::Queue(queued)) => self
-                .sink
-                .send_item(Out::Payload(Payload::OwnedFrame {
-                    frame: buffer.take_owned(),
-                    kind,
-                    queued,
-                }))
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?,
+            Ok(OwnedWriteTry::Queue) => {
+                let sent = closer.flow.send(|| {
+                    Out::Payload(Payload::OwnedFrame {
+                        frame: buffer.take_owned(),
+                        kind,
+                    })
+                });
+                if let Err(err) = sent {
+                    let _ = buffer.consume(HEADER);
+                    return Poll::Ready(Err(err));
+                }
+            }
             Err(err) => {
                 closer.session.close();
-                self.sink.abort_send();
                 return Poll::Ready(Err(err));
             }
         }
@@ -227,17 +210,14 @@ impl AnyTlsStream {
         if session.peer_version() < 2 {
             return Ok(());
         }
-        let Some(queued) =
-            lock(&session.streams).reserve_write(self.closer.sid, &self.closer.flow, session)
-        else {
+        if !lock(&session.streams).holds(self.closer.sid, &self.closer.flow) {
             return Err(io::ErrorKind::BrokenPipe.into());
-        };
+        }
         let deadline = tokio::time::Instant::now() + super::session::CONTROL_WRITE_TIMEOUT;
         if session
             .send_control(
                 frame(super::frame::CMD_SYNACK, self.closer.sid, &[]),
                 ControlEnd::KeepOpen,
-                queued,
                 deadline,
             )
             .await
@@ -261,7 +241,6 @@ impl AnyTlsStream {
         chunks: mpsc::Receiver<Chunk>,
         flow: Arc<Flow>,
     ) -> Self {
-        let sink = PollSender::new(session.sender());
         AnyTlsStream {
             inbox: Inbox {
                 chunks,
@@ -269,7 +248,6 @@ impl AnyTlsStream {
                 ended: false,
             },
             outbox: Outbox {
-                sink,
                 wrote_since_read: false,
             },
             closer: Arc::new(Closer { sid, session, flow }),
@@ -339,6 +317,12 @@ impl Drop for ReadHalf {
 struct WriteHalf {
     outbox: Outbox,
     closer: Arc<Closer>,
+}
+
+impl Drop for WriteHalf {
+    fn drop(&mut self) {
+        self.closer.flow.drop_write_side();
+    }
 }
 
 impl AsyncWrite for WriteHalf {

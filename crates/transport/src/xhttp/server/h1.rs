@@ -10,23 +10,16 @@ use tokio_util::task::AbortOnDropHandle;
 use super::super::h1::{Chunked, H1Body, RequestFraming};
 use super::SessionId;
 use super::dispatch::{
-    Classified, PacketBody, PacketUpData, Route, classify, headers_bytes, prepare_download,
-    prepare_stream_up, process_packet_up, push_date_if_absent, stream_one_headers, write_keepalive,
+    Classified, PacketBody, PacketUpData, Route, admit_packet_up, classify, headers_bytes,
+    prepare_download, prepare_stream_up, push_date_if_absent, stream_one_headers, write_keepalive,
 };
-use super::parse::{HeadError, Headers, ParsedHead, parse_h1_head};
+use super::parse::{HeadError, Headers, parse_h1_head};
 use super::{HttpSession, XhttpServer, XhttpServerStream};
 use crate::http1::{HeadReader, READ_CHUNK, SimpleResponse, invalid};
 use crate::server::{
     AuthHandle, Carrier, GOAWAY_GRACE, HttpCarriers, IDLE, MAX_REQUEST_HEAD, OnStream, Target,
     Version, upgrade_parsed, write_all_timed,
 };
-
-struct H1Meta {
-    method: String,
-    framing: RequestFraming,
-    expect_continue: bool,
-    keep_alive: bool,
-}
 
 /// A request head, what was read past it, and when its upgrade must be answered by.
 pub(crate) struct HeadRead {
@@ -35,45 +28,13 @@ pub(crate) struct HeadRead {
     pub deadline: Instant,
 }
 
-enum HeadDecision<'a> {
-    Xhttp(
-        &'a Arc<XhttpServer>,
-        Result<Classified, SimpleResponse>,
-        H1Meta,
-    ),
-    Upgrade(ParsedHead),
-    /// An answer the carriers give without a handler.
-    Reply(SimpleResponse, H1Meta),
-    Refuse(HeadError),
-}
-
-fn classify_h1<'a>(raw_head: &[u8], carriers: &'a HttpCarriers) -> HeadDecision<'a> {
-    let head = match parse_h1_head(raw_head) {
-        Ok(head) => head,
-        Err(err) => return HeadDecision::Refuse(err),
-    };
-    let meta = H1Meta {
-        method: head.method.clone(),
-        framing: head.framing,
-        expect_continue: head.expect_continue,
-        keep_alive: head.keep_alive,
-    };
-    match carriers.route(Target {
-        version: Version::Http1,
-        method: &head.method,
-        path: &head.path,
-    }) {
-        Carrier::Xhttp(server, rest) => {
-            let content_length = match head.framing {
-                RequestFraming::Length(size) => Some(size),
-                _ => None,
-            };
-            let classified = classify(&head.view(&rest), server, content_length);
-            HeadDecision::Xhttp(server, classified, meta)
-        }
-        Carrier::Stream => HeadDecision::Upgrade(head),
-        Carrier::Reply(reply) => HeadDecision::Reply(reply, meta),
-    }
+/// What a handler gets of a request head.
+#[derive(Clone, Copy)]
+struct H1Meta {
+    framing: RequestFraming,
+    head_only: bool,
+    expect_continue: bool,
+    keep_alive: bool,
 }
 
 struct H1Conn {
@@ -82,58 +43,68 @@ struct H1Conn {
     meta: H1Meta,
 }
 
+enum Next<'a> {
+    /// With the headers, which the upgrade reads.
+    Upgrade(Headers),
+    Reply(SimpleResponse),
+    Xhttp(&'a Arc<XhttpServer>, Result<Classified, SimpleResponse>),
+}
+
+/// Takes the head by value: what it holds is charged to no budget, so none of it may wait
+/// along with a handler.
+fn classify_h1(
+    raw_head: Vec<u8>,
+    carriers: &HttpCarriers,
+) -> Result<(H1Meta, Next<'_>), HeadError> {
+    let head = parse_h1_head(&raw_head)?;
+    let meta = H1Meta {
+        framing: head.framing,
+        head_only: head.method == "HEAD",
+        expect_continue: head.expect_continue,
+        keep_alive: head.keep_alive,
+    };
+    let target = Target {
+        version: Version::Http1,
+        method: &head.method,
+        path: &head.path,
+    };
+    let next = match carriers.route(target) {
+        Carrier::Stream => Next::Upgrade(head.headers),
+        Carrier::Reply(resp) => Next::Reply(resp),
+        Carrier::Xhttp(server, path) => {
+            let content_length = match head.framing {
+                RequestFraming::Empty => Some(0),
+                RequestFraming::Length(size) => Some(size),
+                RequestFraming::Chunked => None,
+            };
+            Next::Xhttp(server, classify(&head.view(&path), server, content_length))
+        }
+    };
+    Ok((meta, next))
+}
+
 async fn dispatch_h1_route(
-    mut conn: H1Conn,
+    conn: H1Conn,
     classified: Classified,
     server: &Arc<XhttpServer>,
     tasks: &Tasks,
     on_stream: &OnStream,
 ) -> Option<(BoxStream, Vec<u8>)> {
-    if conn.meta.expect_continue
-        && classified.route.reads_body()
-        && write_all_timed(&mut conn.stream, b"HTTP/1.1 100 Continue\r\n\r\n")
-            .await
-            .is_err()
-    {
-        return None;
-    }
+    let headers = classified.resp_headers;
     match classified.route {
-        Route::StreamOne => {
-            serve_h1_stream_one(conn, classified.resp_headers, on_stream.clone()).await;
-            None
-        }
+        Route::StreamOne => serve_h1_stream_one(conn, headers, on_stream).await,
         Route::Download { session_id } => {
-            serve_h1_download(
-                conn.stream,
-                conn.meta.method,
-                session_id,
-                classified.resp_headers,
-                server.clone(),
-                tasks.clone(),
-                on_stream.clone(),
-            )
-            .await;
-            None
+            serve_h1_download(conn, session_id, headers, server, tasks, on_stream).await;
         }
         Route::StreamUp {
             session_id,
             keepalive,
-        } => {
-            serve_h1_stream_up(
-                conn,
-                session_id,
-                keepalive,
-                classified.resp_headers,
-                server.clone(),
-                tasks.clone(),
-            )
-            .await;
-            None
-        }
+        } => serve_h1_stream_up(conn, session_id, keepalive, headers, server, tasks).await,
         Route::PacketUp(data) => {
-            serve_h1_packet_up(conn, data, classified.resp_headers, server, tasks).await
+            return serve_h1_packet_up(conn, data, headers, server, tasks).await;
         }
     }
+    None
 }
 
 /// Serves one connection until it is upgraded or closed. The error says why a websocket
@@ -147,41 +118,35 @@ pub(crate) async fn serve_h1(
 ) -> io::Result<()> {
     let closed = || invalid("no stream on this HTTP/1 connection");
     loop {
-        let deadline = read.deadline;
-        let kept = match classify_h1(&read.head, &carriers) {
-            HeadDecision::Upgrade(head) => {
-                let upgrade = upgrade_parsed(stream, &head.headers, read.rest);
-                on_stream(answered(deadline, upgrade).await??, AuthHandle::noop());
-                return Ok(());
-            }
-            HeadDecision::Refuse(err) => {
+        let HeadRead {
+            head,
+            rest,
+            deadline,
+        } = read;
+        let (meta, next) = match classify_h1(head, &carriers) {
+            Ok(classified) => classified,
+            Err(err) => {
                 let refusal = err.response();
                 answered(deadline, write_all_timed(&mut stream, refusal.as_bytes())).await??;
                 return Err(invalid("not an HTTP request"));
             }
-            HeadDecision::Reply(resp, mut meta) => {
+        };
+        let mut conn = H1Conn { stream, rest, meta };
+        let kept = match next {
+            Next::Upgrade(headers) => {
+                let upgrade = upgrade_parsed(conn.stream, &headers, conn.rest);
+                on_stream(answered(deadline, upgrade).await??, AuthHandle::noop());
+                return Ok(());
+            }
+            Next::Reply(resp) => {
                 // A websocket listener closes after its one request.
-                meta.keep_alive &= carriers.xhttp.is_some();
-                let conn = H1Conn {
-                    stream,
-                    rest: read.rest,
-                    meta,
-                };
+                conn.meta.keep_alive &= carriers.xhttp.is_some();
                 answered(deadline, reply(conn, resp)).await?
             }
-            HeadDecision::Xhttp(server, classified, meta) => {
-                let conn = H1Conn {
-                    stream,
-                    rest: read.rest,
-                    meta,
-                };
-                match classified {
-                    Ok(classified) => {
-                        dispatch_h1_route(conn, classified, server, &tasks, &on_stream).await
-                    }
-                    Err(resp) => reply(conn, resp).await,
-                }
+            Next::Xhttp(server, Ok(classified)) => {
+                dispatch_h1_route(conn, classified, server, &tasks, &on_stream).await
             }
+            Next::Xhttp(_, Err(resp)) => reply(conn, resp).await,
         };
         let (next, rest) = kept.ok_or_else(closed)?;
         let (next, next_read) = read_next_h1_head(next, rest).await.ok_or_else(closed)?;
@@ -211,7 +176,20 @@ async fn read_next_h1_head(mut stream: BoxStream, rest: Vec<u8>) -> Option<(BoxS
     Some((stream, read))
 }
 
-async fn serve_h1_stream_one(mut conn: H1Conn, resp_headers: Headers, on_stream: OnStream) {
+async fn write_continue(writer: &mut (impl AsyncWrite + Unpin), due: bool) -> io::Result<()> {
+    if due {
+        write_all_timed(writer, b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
+    Ok(())
+}
+
+async fn serve_h1_stream_one(mut conn: H1Conn, resp_headers: Headers, on_stream: &OnStream) {
+    if write_continue(&mut conn.stream, conn.meta.expect_continue)
+        .await
+        .is_err()
+    {
+        return;
+    }
     let head = encode_h1_stream_head(&stream_one_headers(resp_headers));
     if write_all_timed(&mut conn.stream, &head).await.is_err() {
         return;
@@ -226,22 +204,22 @@ async fn serve_h1_stream_one(mut conn: H1Conn, resp_headers: Headers, on_stream:
 }
 
 async fn serve_h1_download(
-    mut stream: BoxStream,
-    method: String,
+    conn: H1Conn,
     session_id: SessionId,
     resp_headers: Headers,
-    server: Arc<XhttpServer>,
-    tasks: Tasks,
-    on_stream: OnStream,
+    server: &Arc<XhttpServer>,
+    tasks: &Tasks,
+    on_stream: &OnStream,
 ) {
-    let (session, headers) = match prepare_download(session_id, resp_headers, &server) {
+    let mut stream = conn.stream;
+    let (session, headers) = match prepare_download(session_id, resp_headers, server) {
         Ok(ready) => ready,
         Err(rejection) => {
-            let _ = write_h1_simple(&mut stream, &method, rejection, false).await;
+            let _ = write_h1_simple(&mut stream, conn.meta.head_only, rejection, false).await;
             return;
         }
     };
-    if !write_session_head(&mut stream, &headers, &server, &session).await {
+    if !write_session_head(&mut stream, false, &headers, server, &session).await {
         return;
     }
     let (mut read_half, write_half) = stream.into_split();
@@ -271,20 +249,21 @@ async fn serve_h1_stream_up(
     session_id: SessionId,
     keepalive: bool,
     resp_headers: Headers,
-    server: Arc<XhttpServer>,
-    tasks: Tasks,
+    server: &Arc<XhttpServer>,
+    tasks: &Tasks,
 ) {
     let (read_half, mut writer) = conn.stream.into_split();
     let body = Box::new(H1Body::for_request(read_half, conn.rest, conn.meta.framing));
-    let (session, headers) =
-        match prepare_stream_up(session_id, body, resp_headers, &server, &tasks) {
-            Ok(ready) => ready,
-            Err(rejection) => {
-                let _ = write_h1_simple(&mut writer, &conn.meta.method, rejection, false).await;
-                return;
-            }
-        };
-    if !write_session_head(&mut writer, &headers, &server, &session).await {
+    let (session, headers) = match prepare_stream_up(session_id, body, resp_headers, server, tasks)
+    {
+        Ok(ready) => ready,
+        Err(rejection) => {
+            let _ = write_h1_simple(&mut writer, conn.meta.head_only, rejection, false).await;
+            return;
+        }
+    };
+    let expect_continue = conn.meta.expect_continue;
+    if !write_session_head(&mut writer, expect_continue, &headers, server, &session).await {
         return;
     }
     let stop = session.queue.closed_token();
@@ -305,6 +284,7 @@ async fn serve_h1_stream_up(
 
 async fn write_session_head(
     writer: &mut (impl AsyncWrite + Unpin),
+    expect_continue: bool,
     headers: &[(String, Vec<u8>)],
     server: &XhttpServer,
     session: &Arc<HttpSession>,
@@ -313,7 +293,10 @@ async fn write_session_head(
     let written = tokio::select! {
         biased;
         () = session.queue.closed_token().cancelled() => false,
-        res = write_all_timed(writer, &head) => res.is_ok(),
+        res = async {
+            write_continue(writer, expect_continue).await?;
+            write_all_timed(writer, &head).await
+        } => res.is_ok(),
     };
     if !written {
         server.store.delete_if_same(session);
@@ -323,26 +306,39 @@ async fn write_session_head(
 
 async fn reply(mut conn: H1Conn, resp: SimpleResponse) -> Option<(BoxStream, Vec<u8>)> {
     let can_keep = conn.meta.keep_alive && is_empty_body(conn.meta.framing);
-    write_h1_simple(&mut conn.stream, &conn.meta.method, resp, can_keep)
+    write_h1_simple(&mut conn.stream, conn.meta.head_only, resp, can_keep)
         .await
         .ok()?;
     can_keep.then_some((conn.stream, conn.rest))
 }
 
 async fn serve_h1_packet_up(
-    conn: H1Conn,
+    mut conn: H1Conn,
     data: PacketUpData,
     resp_headers: Headers,
     server: &XhttpServer,
     tasks: &Tasks,
 ) -> Option<(BoxStream, Vec<u8>)> {
+    let upload = match admit_packet_up(data, resp_headers, server, tasks) {
+        Ok(upload) => upload,
+        Err(refusal) => {
+            let _ = write_h1_simple(&mut conn.stream, conn.meta.head_only, refusal, false).await;
+            return None;
+        }
+    };
+    let expect_continue = conn.meta.expect_continue && upload.reads_body();
+    tokio::select! {
+        biased;
+        () = upload.cancelled() => return None,
+        written = write_continue(&mut conn.stream, expect_continue) => written.ok()?,
+    }
     let mut body = H1Body::for_request(conn.stream, conn.rest, conn.meta.framing);
     let mut buffer = [0; READ_CHUNK];
     let source = PacketBody::H1(&mut body, &mut buffer);
-    let resp = process_packet_up(data, resp_headers, server, tasks, source).await?;
+    let resp = upload.complete(source).await?;
     let (mut stream, rest) = body.into_parts();
     let rest = rest.filter(|_| conn.meta.keep_alive && resp.status == 200);
-    write_h1_simple(&mut stream, &conn.meta.method, resp, rest.is_some())
+    write_h1_simple(&mut stream, conn.meta.head_only, resp, rest.is_some())
         .await
         .ok()?;
     rest.map(|rest| (stream, rest))
@@ -368,7 +364,7 @@ fn format_h1_headers(out: &mut Vec<u8>, headers: &[(String, Vec<u8>)]) {
 
 async fn write_h1_simple<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    method: &str,
+    head_only: bool,
     mut resp: SimpleResponse,
     keep_alive: bool,
 ) -> io::Result<()> {
@@ -381,7 +377,7 @@ async fn write_h1_simple<W: AsyncWrite + Unpin>(
         out.extend_from_slice(b"Connection: close\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(resp.wire_body(method));
+    out.extend_from_slice(resp.wire_body(head_only));
     write_all_timed(writer, &out).await
 }
 

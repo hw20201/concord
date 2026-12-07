@@ -225,6 +225,9 @@ impl Tcb {
         match self.state {
             State::Closed => return true,
             State::SynSent | State::SynReceived => {
+                if self.state == State::SynReceived && !self.syn_pending && self.ack_now {
+                    return self.emit(egress, state, self.snd_nxt, 0, FLAG_ACK, now);
+                }
                 if self.syn_pending || self.ack_now {
                     let flags = if self.state == State::SynSent {
                         FLAG_SYN

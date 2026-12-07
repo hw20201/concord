@@ -1686,6 +1686,29 @@ async fn early_final_response_during_pending_upload_writes_connection_close_and_
 }
 
 #[tokio::test]
+async fn a_malformed_upload_is_a_502_while_the_origin_stays_silent() {
+    let fake = Fake::new(|_, mut stream| {
+        tokio::spawn(async move {
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink).await;
+        });
+    });
+    let run = start(http_only(), fake).await;
+    let mut stream = connect(run.addr(ListenerKind::Http).await).await;
+    stream
+        .write_all(
+            format!(
+                "POST http://a.test/up HTTP/1.1\r\nHost: a.test\r\n{KEEP}Transfer-Encoding: chunked\r\n\r\nnot-a-size\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let wire = String::from_utf8(read_to_close(&mut stream).await).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 502 "), "{wire}");
+}
+
+#[tokio::test]
 async fn zero_content_length_request_reuses_keep_alive_and_upstream_without_upload_race() {
     let (fake, _) = origin(|_, _| ok("done"));
     let run = start(http_only(), fake).await;

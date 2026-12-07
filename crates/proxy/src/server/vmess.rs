@@ -17,7 +17,7 @@ use crate::util::{lock, unix_secs};
 use crate::v2ray::{PACKET_ADDR_MAGIC, user_id};
 use crate::vmess::crypto::{OVERHEAD, command_key};
 use crate::vmess::header::{
-    AuthIdCipher, Request, RequestHeaderOpener, RequestTarget, SEALED_LENGTH, seal_response_header,
+    AuthIdCipher, HeaderAead, Request, RequestTarget, SEALED_LENGTH, seal_response_header,
 };
 use crate::vmess::stream::VmessStream;
 use crate::vmess::{VmessPacketMode, VmessPackets};
@@ -129,7 +129,7 @@ impl Vmess {
         buffered.read_exact(&mut sealed_length).await.ok()?;
         let mut nonce = [0u8; 8];
         buffered.read_exact(&mut nonce).await.ok()?;
-        let opener = RequestHeaderOpener::new(&account.cmd_key, &auth_id, &nonce);
+        let opener = HeaderAead::request(&account.cmd_key, &auth_id, &nonce);
         let length = opener.open_length(&mut sealed_length)?;
         let mut header = vec![0u8; usize::from(length) + OVERHEAD];
         buffered.read_exact(&mut header).await.ok()?;
@@ -201,9 +201,7 @@ mod tests {
     use super::*;
     use crate::server::quic_testing::{Flows, inbound_cx};
     use crate::vmess::crypto::{Security, VERSION, kdf};
-    use crate::vmess::header::{
-        OutboundRequest, RequestOptions, ResponseOpener, VmessCfg, test_rng::SeqRng,
-    };
+    use crate::vmess::header::{OutboundRequest, RequestOptions, VmessCfg, test_rng::SeqRng};
 
     async fn replay(wire: &[u8]) -> BoxStream {
         let (mut near, far) = tokio::io::duplex(wire.len() + 1);
@@ -414,7 +412,7 @@ mod tests {
         assert_eq!(head, decode_hex(EXPECTED_HEX));
         assert_eq!(head.len(), SEALED_LENGTH + 4 + OVERHEAD);
 
-        let opener = ResponseOpener::new(key, iv);
+        let opener = HeaderAead::response(&key, &iv);
         let mut len_part = head[..SEALED_LENGTH].to_vec();
         let mut hdr_part = head[SEALED_LENGTH..].to_vec();
         assert_eq!(opener.open_length(&mut len_part).unwrap(), 4);

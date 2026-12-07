@@ -205,9 +205,6 @@ func (n *node) attachDNSConfigHook(manager *dns.Manager) {
 // digestChanged asks for the tailnet to be read again. One request waits at most, so a burst
 // of notifications costs one reading after the one in progress.
 func (n *node) digestChanged() {
-	if !n.cfg.Netmap {
-		return
-	}
 	select {
 	case n.digestDue <- struct{}{}:
 	default:
@@ -222,16 +219,21 @@ func (b serverBackend) status(ctx context.Context) (*ipnstate.Status, error) {
 	return lc.Status(ctx)
 }
 
-func (b serverBackend) statusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+func (b serverBackend) prefs(ctx context.Context) (*ipn.Prefs, error) {
 	lc, err := b.n.server.LocalClient()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	status, err := lc.Status(ctx)
+	return lc.GetPrefs(ctx)
+}
+
+// statusAndPrefs reads what a digest is built from.
+func (n *node) statusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	status, err := n.backend.status(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	prefs, err := lc.GetPrefs(ctx)
+	prefs, err := n.backend.prefs(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -290,9 +292,9 @@ func (n *node) digestLoop(startExit func() bool) {
 			return
 		case <-n.digestDue:
 		}
-		status, prefs, err := n.backend.statusAndPrefs(n.ctx)
+		status, prefs, err := n.statusAndPrefs(n.ctx)
 		if err == nil && status.BackendState == ipn.Running.String() && n.effectiveDNS.Load() != nil && startExit() {
-			if s2, p2, err2 := n.backend.statusAndPrefs(n.ctx); err2 == nil {
+			if s2, p2, err2 := n.statusAndPrefs(n.ctx); err2 == nil {
 				status, prefs = s2, p2
 			}
 		}

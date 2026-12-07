@@ -60,15 +60,11 @@ pub(super) fn checked_rules(
 }
 
 fn cond_types(cond: &Cond, out: &mut Vec<&'static str>) {
-    if let Cond::Flagged { cond: inner, .. } = cond {
-        return cond_types(inner, out);
-    }
-    out.push(cond.type_name());
-    match cond {
-        Cond::And(items) | Cond::Or(items) => items.iter().for_each(|c| cond_types(c, out)),
-        Cond::Not(inner) | Cond::SubRule(inner) => cond_types(inner, out),
-        _ => {}
-    }
+    cond.walk(&mut |cond| {
+        if !matches!(cond, Cond::Flagged { .. }) {
+            out.push(cond.type_name());
+        }
+    });
 }
 
 #[derive(Clone, Copy)]

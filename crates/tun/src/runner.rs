@@ -12,7 +12,7 @@ use crate::device::{Device, Keeper, TunDevice};
 use crate::dns::{DnsHijack, DnsMatcher};
 use crate::options::TunOptions;
 use crate::route::{
-    self, IfaceInfo, Op, Os, Plan, RouteBackend, RouteError, RouteSession, RuleRange, Step, Swept,
+    self, IfaceInfo, Op, Os, Plan, RouteBackend, RouteSession, RuleRange, Step, Swept,
 };
 use crate::stack::{Congestion, DnsConfig, FlowSink, NetStack, StackOptions, StackStats};
 
@@ -34,14 +34,13 @@ impl fmt::Display for StartStep {
 }
 
 /// Which step of `start` failed. By the time this is returned everything done before the
-/// failing step has been undone; `undo_failures` counts the parts that could not be.
+/// failing step has been undone, and what could not be is logged.
 #[derive(Debug, thiserror::Error)]
 #[error("tun start failed at {step}: {detail}")]
 pub struct StartError {
     pub step: StartStep,
     pub kind: io::ErrorKind,
     pub detail: String,
-    pub undo_failures: usize,
 }
 
 pub enum DeviceSource {
@@ -67,11 +66,6 @@ pub trait SelfExclusion: Send + Sync {
 
     /// The device is closed, or never had routes.
     fn release(&self);
-}
-
-pub struct StopReport {
-    pub route_failures: Vec<RouteError>,
-    pub stack: io::Result<()>,
 }
 
 pub(crate) type BoxedBackend = Box<dyn RouteBackend>;
@@ -159,7 +153,8 @@ pub struct TunRunner {
     stats: Arc<StackStats>,
     notes: Vec<String>,
     stack_ended: CancellationToken,
-    report: oneshot::Receiver<StopReport>,
+    /// Resolves once the generation is undone, or its task is gone.
+    closing: oneshot::Receiver<()>,
     /// The only sender: dropping it is the request to close.
     close: oneshot::Sender<()>,
 }
@@ -169,7 +164,6 @@ fn failed(step: StartStep, err: &io::Error) -> StartError {
         step,
         kind: err.kind(),
         detail: err.to_string(),
-        undo_failures: 0,
     }
 }
 
@@ -262,8 +256,8 @@ struct Generation {
 
 impl Generation {
     /// sing-box's order (`lifecycle.go:128-142`). On Linux and macOS the device closes last; a
-    /// Windows adapter goes with the stack.
-    async fn close(&mut self) -> StopReport {
+    /// Windows adapter goes with the stack. Returns how the stack ended.
+    async fn close(&mut self) -> io::Result<()> {
         self.stop.cancel();
         let stack = match self.stack.take() {
             Some(task) => match task.await {
@@ -272,19 +266,20 @@ impl Generation {
             },
             None => Ok(()),
         };
-        let route_failures = match self.session.take() {
-            Some(session) => session.teardown().await,
-            None => Vec::new(),
-        };
+        if let Err(err) = &stack {
+            tracing::warn!("tun stack stopped: {err}");
+        }
+        if let Some(session) = self.session.take() {
+            for failure in session.teardown().await {
+                tracing::error!(%failure, "route teardown failed");
+            }
+        }
         drop(std::mem::take(&mut self.keeper));
         // A route that could not be deleted leads to the device until it closes.
         if let Some(exclusion) = self.exclusion.take() {
             exclusion.release();
         }
-        StopReport {
-            route_failures,
-            stack,
-        }
+        stack
     }
 }
 
@@ -294,22 +289,13 @@ impl Drop for Generation {
     }
 }
 
-/// The generation's task logs its teardown itself, whether or not anyone reads the report.
-fn log_failures(report: &StopReport) {
-    for failure in &report.route_failures {
-        tracing::error!(%failure, "route teardown failed");
-    }
-    if let Err(err) = &report.stack {
-        tracing::warn!("tun stack stopped: {err}");
-    }
-}
-
 /// A generation that started, with what its task keeps to close it.
 struct Live {
     runner: TunRunner,
     generation: Generation,
     closed: oneshot::Receiver<()>,
-    reported: oneshot::Sender<StopReport>,
+    /// Held until the generation is undone.
+    undone: oneshot::Sender<()>,
 }
 
 /// `starting` owns whatever a start takes, so a failed one has let go of it before the
@@ -319,7 +305,7 @@ async fn run(handoff: Handoff, starting: impl Future<Output = Result<Live, Start
         runner,
         mut generation,
         closed,
-        reported,
+        undone,
     } = match starting.await {
         Ok(live) => live,
         Err(err) => return handoff.fail(err),
@@ -327,9 +313,8 @@ async fn run(handoff: Handoff, starting: impl Future<Output = Result<Live, Start
     // A runner nobody reads still closes: dropping it drops `close`.
     let _ = handoff.0.send(Ok(runner));
     let _ = closed.await;
-    let report = generation.close().await;
-    log_failures(&report);
-    let _ = reported.send(report);
+    let _ = generation.close().await;
+    drop(undone);
 }
 
 async fn bring_up<D: Device>(
@@ -378,7 +363,7 @@ async fn bring_up<D: Device>(
         work.await
     }));
     if let Err(error) = ready.await {
-        let failure = generation.close().await.stack.err().unwrap_or(error);
+        let failure = generation.close().await.err().unwrap_or(error);
         return Err(failed(StartStep::Device, &failure));
     }
 
@@ -395,33 +380,30 @@ async fn bring_up<D: Device>(
     let notes = match session.install().await {
         Ok(notes) => notes,
         Err(err) => {
-            let report = generation.close().await;
-            let undo_failures = report.route_failures.len();
-            log_failures(&report);
+            let _ = generation.close().await;
             return Err(StartError {
                 step: StartStep::Routes,
                 kind: io::ErrorKind::Other,
                 detail: err.to_string(),
-                undo_failures,
             });
         }
     };
 
     let (close, closed) = oneshot::channel::<()>();
-    let (reported, report) = oneshot::channel();
+    let (undone, closing) = oneshot::channel();
     let runner = TunRunner {
         device_name,
         stats,
         notes,
         stack_ended,
-        report,
+        closing,
         close,
     };
     Ok(Live {
         runner,
         generation,
         closed,
-        reported,
+        undone,
     })
 }
 
@@ -482,17 +464,10 @@ impl TunRunner {
         self.stack_ended.is_cancelled()
     }
 
-    pub async fn stop(self) -> StopReport {
-        let TunRunner { report, close, .. } = self;
+    pub async fn stop(self) {
+        let TunRunner { closing, close, .. } = self;
         drop(close);
-        report.await.unwrap_or_else(|_| {
-            let report = StopReport {
-                route_failures: Vec::new(),
-                stack: Err(io::Error::other("the tun task ended without a report")),
-            };
-            log_failures(&report);
-            report
-        })
+        let _ = closing.await;
     }
 }
 
@@ -505,7 +480,6 @@ fn dns_config(options: &TunOptions, deps: &TunDeps) -> Result<Option<Arc<DnsConf
             step: StartStep::DnsRules,
             kind: io::ErrorKind::InvalidInput,
             detail: err.to_string(),
-            undo_failures: 0,
         })?
         .with_interface_addresses(&options.inet4_address)
         .with_interface_addresses(&options.inet6_address);
@@ -617,9 +591,7 @@ mod tests {
         let runner = starting.wait().await.unwrap();
         assert!(count(&recorder, Op::Add) > 5);
         assert!(!runner.is_finished());
-        let report = runner.stop().await;
-        assert!(report.route_failures.is_empty());
-        assert!(report.stack.is_ok());
+        runner.stop().await;
         assert!(done(&finished));
         assert_eq!(undone(&recorder), WHOLE_PLAN_UNDONE);
     }
@@ -638,7 +610,6 @@ mod tests {
         };
         assert!(done(&finished), "the failure comes after the undo");
         assert_eq!(err.step, StartStep::Routes);
-        assert_eq!(err.undo_failures, 0);
         assert_eq!(count(&recorder, Op::Add), 4);
         let deletes: Vec<_> = lock(&recorder.log)
             .iter()
@@ -791,7 +762,7 @@ mod tests {
             if dropped {
                 drop(runner);
             } else {
-                assert!(runner.stop().await.route_failures.is_empty());
+                runner.stop().await;
             }
             ended(finished).await;
             assert_eq!(undone(&recorder), WHOLE_PLAN_UNDONE);
@@ -848,199 +819,8 @@ mod tests {
         assert!(!done(&finished));
         assert_eq!(lock(&recorder.log).len(), installed, "nothing undone yet");
         assert_eq!(*lock(&probe.device_closed), None);
-        let report = runner.stop().await;
-        assert!(report.stack.is_err());
+        runner.stop().await;
         assert_eq!(undone(&recorder), WHOLE_PLAN_UNDONE);
-    }
-
-    #[derive(Default)]
-    struct WarningCounts {
-        total: AtomicUsize,
-        route: AtomicUsize,
-        stack: AtomicUsize,
-    }
-
-    #[derive(Clone, Default)]
-    struct Warnings(Arc<WarningCounts>);
-
-    impl tracing::Subscriber for Warnings {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            *metadata.level() <= tracing::Level::WARN
-        }
-
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Message(String);
-            impl tracing::field::Visit for Message {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" {
-                        self.0 = format!("{value:?}");
-                    }
-                }
-            }
-
-            let metadata = event.metadata();
-            self.0.total.fetch_add(1, Ordering::Relaxed);
-            if metadata.target() != module_path!().trim_end_matches("::tests") {
-                return;
-            }
-            let mut message = Message(String::new());
-            event.record(&mut message);
-            match (*metadata.level(), message.0.trim_matches('"')) {
-                (tracing::Level::ERROR, "route teardown failed") => {
-                    self.0.route.fetch_add(1, Ordering::Relaxed);
-                }
-                (
-                    tracing::Level::WARN,
-                    "tun stack stopped: the tun task ended without a report",
-                ) => {
-                    self.0.stack.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
-            }
-        }
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
-
-    fn capture_warnings() -> Warnings {
-        let capture = Warnings::default();
-        tracing::subscriber::set_global_default(capture.clone()).unwrap();
-        capture
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_teardown_failure_is_logged_once_however_the_report_ends() {
-        concord_test_support::in_test_process(
-            "runner::tests::a_teardown_failure_is_logged_once_however_the_report_ends",
-            exercise_teardown_warnings(),
-        )
-        .await;
-    }
-
-    async fn exercise_teardown_warnings() {
-        let warnings = capture_warnings();
-        let counts = || {
-            (
-                warnings.0.route.load(Ordering::Relaxed),
-                warnings.0.stack.load(Ordering::Relaxed),
-                warnings.0.total.load(Ordering::Relaxed),
-            )
-        };
-        let starting = start(&options(), Recorder::default());
-        let finished = starting.finished();
-        drop(starting.wait().await.unwrap());
-        ended(finished).await;
-        assert_eq!(counts(), (0, 0, 0));
-
-        enum ReportEnd {
-            Dropped,
-            SentButUnread(Arc<Gate>),
-            Read,
-        }
-
-        for ending in [
-            ReportEnd::Dropped,
-            ReportEnd::SentButUnread(Gate::new(Op::Delete, 1)),
-            ReportEnd::Read,
-        ] {
-            let gate = if let ReportEnd::SentButUnread(gate) = &ending {
-                Some(gate.clone())
-            } else {
-                None
-            };
-            let recorder = Recorder {
-                fail_delete_of: Some(1),
-                gate,
-                ..Recorder::default()
-            };
-            let starting = start(&options(), recorder);
-            let finished = starting.finished();
-            let runner = starting.wait().await.unwrap();
-            let (route_before, stack_before, total_before) = counts();
-            let label = match ending {
-                ReportEnd::Dropped => {
-                    drop(runner);
-                    "dropped"
-                }
-                ReportEnd::SentButUnread(gate) => {
-                    let mut stop = std::pin::pin!(runner.stop());
-                    assert!(futures_util::poll!(stop.as_mut()).is_pending());
-                    tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
-                        .await
-                        .expect("polling stop must release the generation into route teardown");
-                    gate.release.notify_one();
-                    ended(finished.clone()).await;
-                    // The result has been sent, but stop is never polled again.
-                    "sent but not read"
-                }
-                ReportEnd::Read => {
-                    assert_eq!(runner.stop().await.route_failures.len(), 1);
-                    "read"
-                }
-            };
-            ended(finished).await;
-            assert_eq!(
-                counts(),
-                (route_before + 1, stack_before, total_before + 1),
-                "{label}"
-            );
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_generation_gone_without_a_report_is_logged_where_its_stop_reads_it() {
-        concord_test_support::in_test_process(
-            "runner::tests::a_generation_gone_without_a_report_is_logged_where_its_stop_reads_it",
-            exercise_missing_report_warning(),
-        )
-        .await;
-    }
-
-    async fn exercise_missing_report_warning() {
-        struct UndoPanics;
-
-        #[async_trait]
-        impl RouteBackend for UndoPanics {
-            async fn apply(&mut self, op: Op, _step: &Step) -> io::Result<()> {
-                assert_eq!(op, Op::Add, "the undo panics");
-                Ok(())
-            }
-        }
-
-        let warnings = capture_warnings();
-        let (device, _net) = fake_device(8, 2048);
-        let platform = Platform {
-            backend: Box::new(UndoPanics),
-            ..platform(Os::MacOs, &options(), Recorder::default())
-        };
-        let starting = TunRunner::start_with(
-            &options(),
-            device,
-            Keeper::default(),
-            platform,
-            deps(None),
-            None,
-        );
-        let runner = starting.wait().await.unwrap();
-        let report = runner.stop().await;
-        assert!(report.stack.is_err());
-        assert_eq!(warnings.0.route.load(Ordering::Relaxed), 0);
-        assert_eq!(warnings.0.stack.load(Ordering::Relaxed), 1);
-        assert_eq!(warnings.0.total.load(Ordering::Relaxed), 1);
     }
 
     struct Held(Arc<AtomicUsize>);
@@ -1136,7 +916,7 @@ mod tests {
         let (starting, probe) = probed(recorder.clone(), os);
         let runner = starting.wait().await.unwrap();
         assert!(lock(&recorder.log).is_empty());
-        assert!(runner.stop().await.route_failures.is_empty());
+        runner.stop().await;
         assert!(lock(&recorder.log).is_empty());
         probe.closed_in_order(0);
     }
@@ -1210,7 +990,7 @@ mod tests {
     async fn restarting_with_changed_options_installs_the_new_plan() {
         let recorder = Recorder::default();
         let first = start(&options(), recorder.clone()).wait().await.unwrap();
-        assert!(first.stop().await.route_failures.is_empty());
+        first.stop().await;
         let mut changed = options();
         changed.auto_route = false;
         let before = lock(&recorder.log).len();
@@ -1222,7 +1002,7 @@ mod tests {
             .map(|(_, step)| step.clone())
             .collect();
         assert_eq!(added, ["rp_filter on tun0"]);
-        assert!(second.stop().await.stack.is_ok());
+        second.stop().await;
     }
 
     #[tokio::test]
@@ -1241,6 +1021,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count(&recorder, Op::Add), 0);
-        assert!(runner.stop().await.stack.is_ok());
+        runner.stop().await;
     }
 }

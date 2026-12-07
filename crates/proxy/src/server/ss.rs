@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -33,7 +33,6 @@ use super::{ServerError, bounded, flows, obfs_mode, user};
 use crate::ss::crypto::{SsKey, parse_method};
 use crate::ss::udp::wire::{
     self as udp, Cipher2022, EcbKey, Header2022, Legacy, Open2022, PacketIds, Scheme, Seal2022,
-    ServerSeal2022,
 };
 use crate::ss::window::SlidingWindow;
 use crate::util::{invalid_data, lock, unix_secs};
@@ -291,8 +290,7 @@ impl StreamService for Shadowed {
         self.0
             .serve(stream, peer.src, cx, move |stream, signed, cx| {
                 ss.serve_stream(stream, signed, peer, cx, mux)
-            });
-        Box::pin(async {})
+            })
     }
 }
 
@@ -331,18 +329,12 @@ impl Stream for SsStream {
     concord_common::stream_policy!(default: all);
 }
 
-enum OpenedKey {
-    Aes(Arc<Cipher2022>),
-    Chacha,
-}
-
 /// A client's AEAD-2022 session as the server answers it: the server's own session id and
 /// packet counter, its cached directional ciphers under the key the client's packets opened
 /// with, and the client's packet ids it accepted, each once (SIP022;
 /// metacubex/sing-shadowsocks `v0.2.14` `shadowaead_2022/service.go:449`, `:463`).
 struct Session {
     conn: u64,
-    tag: usize,
     client_session_id: u64,
     server_session_id: u64,
     packet_id: AtomicU64,
@@ -453,6 +445,23 @@ impl DatagramSeal for Stateless {
     }
 }
 
+/// Takes a client packet's identity header out, leaving the header block ahead of the body, and
+/// returns the hash of the user whose key seals that body.
+fn take_identity(ecb: &EcbKey, pkt: &mut PacketBuf) -> Option<[u8; 16]> {
+    let lead = pkt.as_mut_slice().get_mut(..32)?;
+    let (head, identity) = lead.split_at_mut(16);
+    let mut ids: [u8; 16] = (&*head).try_into().ok()?;
+    ecb.decrypt(&mut ids).ok()?;
+    ecb.decrypt(identity).ok()?;
+    let mut hash: [u8; 16] = (&*identity).try_into().ok()?;
+    for (byte, id) in hash.iter_mut().zip(ids) {
+        *byte ^= id;
+    }
+    lead.copy_within(..16, 16);
+    pkt.consume(16);
+    Some(hash)
+}
+
 fn normalize_dst(dst: Address) -> Address {
     match dst {
         Address::Domain(host, port) => Address::new(&host, port),
@@ -462,15 +471,19 @@ fn normalize_dst(dst: Address) -> Address {
 
 impl DatagramSeal for Session {
     fn seal(&self, payload: &[u8], from: &Address) -> io::Result<PacketBuf> {
-        let seal = ServerSeal2022 {
-            tag: self.tag,
-            server_session_id: self.server_session_id,
-            packet_id: &self.packet_id,
-            client_session_id: self.client_session_id,
-            seal: &self.server_seal,
-            now: unix_secs(self.clock.now()),
+        let ids = PacketIds {
+            session: self.server_session_id,
+            packet: self.packet_id.fetch_add(1, Ordering::Relaxed),
         };
-        udp::seal_server_2022(&seal, payload, from)
+        let now = unix_secs(self.clock.now());
+        udp::seal_server_2022(
+            &self.server_seal,
+            ids,
+            self.client_session_id,
+            now,
+            payload,
+            from,
+        )
     }
 }
 
@@ -538,10 +551,11 @@ impl SsDatagrams {
                 udp: OneUdp::Aes(ecb),
             } => {
                 let (now, idle_now) = times();
-                let cached = |ids| self.cached_cipher(ids, key, idle_now);
-                let (opened, cipher) =
-                    udp::open_2022_aes(&params(now), ecb, key, packet, cached).ok()?;
-                (opened, OpenedKey::Aes(cipher), key.clone(), None, idle_now)
+                let (opened, cipher, key) = udp::open_2022_aes(&params(now), ecb, packet, |ids| {
+                    Ok((key.clone(), self.cached_cipher(ids, key, idle_now)?))
+                })
+                .ok()?;
+                (opened, Some(cipher), key, None, idle_now)
             }
             Keys::One {
                 key,
@@ -549,29 +563,23 @@ impl SsDatagrams {
             } => {
                 let (now, idle_now) = times();
                 let opened = udp::open_2022_chacha(&params(now), cipher, packet).ok()?;
-                (opened, OpenedKey::Chacha, key.clone(), None, idle_now)
+                (opened, None, key.clone(), None, idle_now)
             }
             Keys::Identified { ecb, manager, .. } => {
                 let (now, idle_now) = times();
-                let (opened, cipher, found, key) = udp::open_2022_aes_identified(
-                    &params(now),
-                    ecb,
-                    packet,
-                    |hash| {
-                        let found = manager.clone_user_by_hash(hash)?;
-                        let user_key = Bytes::copy_from_slice(found.key());
-                        Some((found, user_key))
-                    },
-                    |ids, key| self.cached_cipher(ids, key, idle_now),
-                )
+                let hash = take_identity(ecb, packet)?;
+                let mut name = None;
+                let (opened, cipher, key) = udp::open_2022_aes(&params(now), ecb, packet, |ids| {
+                    let found = manager
+                        .clone_user_by_hash(&hash)
+                        .ok_or_else(|| invalid_data("invalid user"))?;
+                    let key = Bytes::copy_from_slice(found.key());
+                    let cached = self.cached_cipher(ids, &key, idle_now)?;
+                    name = user(found.name());
+                    Ok((key, cached))
+                })
                 .ok()?;
-                (
-                    opened,
-                    OpenedKey::Aes(cipher),
-                    key,
-                    user(found.name()),
-                    idle_now,
-                )
+                (opened, Some(cipher), key, name, idle_now)
             }
         };
         let Some(session) = self.session(opened.ids.session, key, client, idle_now) else {
@@ -613,29 +621,23 @@ impl SsDatagrams {
         &self,
         client_session_id: u64,
         key: Bytes,
-        client: OpenedKey,
+        client_cipher: Option<Arc<Cipher2022>>,
         now: Instant,
     ) -> Option<Arc<Session>> {
         let ss = &self.0;
         let id = (client_session_id, ss.kind, key.clone());
         lock(&ss.kept.sessions).touch(id, now, || {
             let server_session_id = rand::random();
-            let (client_cipher, server_seal) = match client {
-                OpenedKey::Aes(cipher) => (
-                    Some(cipher),
-                    Seal2022::aes(ss.kind, &key, server_session_id, &[]).ok()?,
-                ),
-                OpenedKey::Chacha => (
-                    None,
-                    Seal2022::chacha(ss.kind, &key, server_session_id).ok()?,
-                ),
-            };
+            let server_seal = match &client_cipher {
+                Some(_) => Seal2022::aes(ss.kind, &key, server_session_id, &[]),
+                None => Seal2022::chacha(ss.kind, &key, server_session_id),
+            }
+            .ok()?;
             Some(Arc::new(Session {
                 conn: concord_common::next_conn(),
-                tag: ss.kind.tag_len(),
                 client_session_id,
                 server_session_id,
-                packet_id: AtomicU64::new(0),
+                packet_id: AtomicU64::new(1),
                 client_cipher,
                 server_seal,
                 clock: ss.clock.clone(),
@@ -850,7 +852,6 @@ mod tests {
             move || {
                 Some(Arc::new(Session {
                     conn: id,
-                    tag: kind.tag_len(),
                     client_session_id: id,
                     server_session_id: 0,
                     packet_id: AtomicU64::new(0),
@@ -1087,6 +1088,55 @@ mod tests {
             );
         }
         assert_eq!(lock(&kept.sessions).by_id.len(), 1);
+    }
+
+    #[test]
+    fn a_datagram_cut_anywhere_is_refused_and_the_whole_one_still_opens() {
+        use crate::dgram::{Encoder, Opener};
+        use crate::ss::udp::SsUdp;
+
+        let clock: crate::ctx::Clock = Arc::new(std::time::SystemTime::now);
+        let dst = Address::new("example.test", 443);
+        let one_key: [(&str, &str); 3] = [
+            (CIPHER, IPSK),
+            ("2022-blake3-chacha8-poly1305", WIDE),
+            ("aes-128-gcm", "secret"),
+        ];
+        let mut cases: Vec<_> = one_key
+            .iter()
+            .map(|&(cipher, password)| {
+                let ss = server_of(cipher, password, &[], &Arc::default());
+                (cipher, ss, key_of(cipher, password), Vec::new())
+            })
+            .collect();
+        cases.push((
+            CIPHER,
+            server(&[("alice", ALICE)], &Arc::default()),
+            key(ALICE),
+            vec![key(IPSK)],
+        ));
+
+        for (cipher, ss, user_key, identities) in cases {
+            let kind = parse_method(cipher).unwrap();
+            let codec = SsUdp::new(kind, &user_key, &identities, clock.clone()).unwrap();
+            let mut pkt = PacketBuf::with_headroom(codec.headroom());
+            pkt.extend_from_slice(b"ping");
+            codec.encode(&mut pkt, &dst).unwrap();
+            let request = pkt.as_slice().to_vec();
+            for len in 0..request.len() {
+                let mut cut = PacketBuf::from_slice(&request[..len]);
+                assert!(ss.open(&mut cut, client()).is_none(), "{cipher} {len}");
+            }
+            let opened = ss.open(&mut pkt, client()).expect(cipher);
+
+            let reply = opened.seal.seal(b"pong", &dst).unwrap().as_slice().to_vec();
+            for len in 0..reply.len() {
+                let mut cut = PacketBuf::from_slice(&reply[..len]);
+                assert!(codec.open(&mut cut).is_err(), "{cipher} {len}");
+            }
+            let mut whole = PacketBuf::from_slice(&reply);
+            assert_eq!(codec.open(&mut whole).expect(cipher), dst);
+        }
     }
 
     #[test]

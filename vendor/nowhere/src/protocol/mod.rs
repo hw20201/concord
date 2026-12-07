@@ -21,12 +21,16 @@ pub(crate) use auth::{
 };
 pub(crate) use datagram::{
     DatagramReassembler, OwnedUdpFrame, ReassemblyConfig, ReassemblyOutcome, UDP_HEADER_LEN,
-    decode_udp_frame_owned, encode_udp_close, encode_udp_data_header, encode_udp_fragments,
+    UDP_PACKET_MAX, decode_udp_frame_owned, encode_udp_close, encode_udp_data_header,
+    encode_udp_fragments,
 };
 pub use flow::{Carrier, FlowKind};
 pub(crate) use flow::{FlowId, MAX_FLOW_ID, read_flow_start, udp_flow_id};
 pub use request::Target;
-pub(crate) use request::{TARGET_MAX_ENCODED_LEN, encode_flow_request_into, read_request};
+pub(crate) use request::{
+    FlowRequest, TARGET_MAX_ENCODED_LEN, decode_target, encode_flow_request_into,
+    encode_target_into, read_request, validate_target,
+};
 pub use result::SetupResult;
 pub(crate) use result::{FlowResult, read_flow_result, write_flow_result};
 pub(crate) use uot::write_udp_packet;

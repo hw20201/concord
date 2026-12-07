@@ -13,7 +13,7 @@ use concord_config::listener::Hysteria2RealmServer;
 use concord_tls::server::TlsServer;
 use futures_util::StreamExt;
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE};
-use http::{Method, Request, Response, StatusCode, Version};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -21,14 +21,16 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::percent_decode_str;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 use self::state::{
-    NONCE_HEX_LEN, OBFS_HEX_LEN, REAPER_INTERVAL, RealmSettings, RealmState, SESSION_TTL,
-    SessionEvent, extract_client_ip, validate_addresses, validate_hex,
+    NONCE_HEX_LEN, OBFS_HEX_LEN, REAPER_INTERVAL, RealmState, SESSION_TTL, SessionEvent,
+    extract_client_ip, validate_addresses, validate_hex,
 };
 use super::certs::CertificateWatches;
 use super::{ServerEnv, ServerError, TlsSetup};
@@ -80,12 +82,10 @@ impl Realm {
             }
             None => None,
         };
-        let settings = RealmSettings {
-            token: config.token.clone(),
-            max_realms: config.max_realms,
-            max_realms_per_ip: config.max_realms_per_ip,
-            trusted_proxy_header: config.trusted_proxy_header.clone(),
-            realm_name_pattern: config.realm_name_pattern.clone(),
+        // The state outlives a change of TLS alone, which each service reads for itself.
+        let settings = Hysteria2RealmServer {
+            tls: None,
+            ..config.clone()
         };
         let core = {
             let mut slot = lock(&kept.0);
@@ -149,31 +149,37 @@ async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 ) {
     let service = service_fn(move |req: Request<Incoming>| {
         let state = state.clone();
-        async move { Ok::<Resp, Infallible>(route(req, remote, &state).await) }
+        async move {
+            let resp = dispatch(req, remote, &state).await;
+            Ok::<Resp, Infallible>(resp.unwrap_or_else(|err| err.response()))
+        }
     });
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(READ_HEADER_TIMEOUT)
         .title_case_headers(true)
         .serve_connection(TokioIo::new(io), service);
-    tokio::pin!(conn);
+    // A retired core's table is cleared, so no request still under way may reach it.
     tokio::select! {
-        _ = &mut conn => {}
-        () = stop.cancelled() => {
-            conn.as_mut().graceful_shutdown();
-            let _ = conn.await;
-        }
+        biased;
+        () = stop.cancelled() => {}
+        _ = conn => {}
     }
+}
+
+fn bytes_resp(status: StatusCode, body: impl Into<Bytes>) -> Resp {
+    let mut resp = Response::new(Full::new(body.into()).boxed());
+    *resp.status_mut() = status;
+    resp
 }
 
 fn json_resp(status: StatusCode, value: Value) -> Resp {
     let mut body = serde_json::to_vec(&value).unwrap_or_default();
     body.push(b'\n');
-    Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body)).boxed())
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
+    let mut resp = bytes_resp(status, body);
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -227,13 +233,6 @@ impl RealmError {
     }
 }
 
-fn empty_resp(status: StatusCode) -> Resp {
-    Response::builder()
-        .status(status)
-        .body(Full::new(Bytes::new()).boxed())
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
-}
-
 fn bearer(req: &Request<Incoming>) -> &str {
     req.headers()
         .get(AUTHORIZATION)
@@ -246,8 +245,21 @@ fn decode_seg(seg: &str) -> Option<String> {
     percent_decode_str(seg).decode_utf8().ok().map(Into::into)
 }
 
+/// What mihomo decodes of each route's body; a field absent or `null` is empty (`api.go`).
+#[derive(Deserialize)]
+struct AddressBody {
+    addresses: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct ConnectBody {
+    addresses: Option<Vec<String>>,
+    nonce: Option<String>,
+    obfs: Option<String>,
+}
+
 /// `None` is an empty body.
-async fn read_json(body: Incoming) -> Result<Option<Value>, RealmError> {
+async fn read_body<T: DeserializeOwned>(body: Incoming) -> Result<Option<T>, RealmError> {
     let bytes = Limited::new(body, MAX_BODY)
         .collect()
         .await
@@ -256,24 +268,23 @@ async fn read_json(body: Incoming) -> Result<Option<Value>, RealmError> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    serde_json::from_slice(&bytes)
+    // An object before its fields: serde would take an array as the fields in order, and
+    // would refuse a repeated key, where mihomo keeps the last.
+    let object: Option<Map<String, Value>> =
+        serde_json::from_slice(&bytes).map_err(|_| RealmError::InvalidJson)?;
+    serde_json::from_value(Value::Object(object.unwrap_or_default()))
         .map(Some)
         .map_err(|_| RealmError::InvalidJson)
 }
 
-fn parse_string_list(val: &Value, key: &str) -> Option<Vec<String>> {
-    let arr = val.get(key)?.as_array()?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        out.push(item.as_str()?.to_owned());
-    }
-    Some(out)
+async fn required_body<T: DeserializeOwned>(body: Incoming) -> Result<T, RealmError> {
+    read_body(body).await?.ok_or(RealmError::InvalidJson)
 }
 
-async fn route(req: Request<Incoming>, remote: SocketAddr, state: &Arc<RealmState>) -> Resp {
-    dispatch(req, remote, state)
-        .await
-        .unwrap_or_else(|err| err.response())
+fn required_addresses(addresses: Option<Vec<String>>) -> Result<Vec<String>, RealmError> {
+    let addresses = addresses.unwrap_or_default();
+    validate_addresses(&addresses)?;
+    Ok(addresses)
 }
 
 async fn dispatch(
@@ -283,29 +294,17 @@ async fn dispatch(
 ) -> Result<Resp, RealmError> {
     let path = req.uri().path().to_owned();
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    let method = req.method().clone();
-    match segs.as_slice() {
-        ["v1", id] => match method {
-            Method::POST => handle_register(req, id, remote, state).await,
-            Method::DELETE => handle_deregister(&req, id, state),
-            _ => Err(RealmError::MethodNotAllowed),
-        },
-        ["v1", id, "events"] => match method {
-            Method::GET => handle_events(&req, id, state),
-            _ => Err(RealmError::MethodNotAllowed),
-        },
-        ["v1", id, "heartbeat"] => match method {
-            Method::POST => handle_heartbeat(req, id, state).await,
-            _ => Err(RealmError::MethodNotAllowed),
-        },
-        ["v1", id, "connect"] => match method {
-            Method::POST => handle_connect(req, id, state).await,
-            _ => Err(RealmError::MethodNotAllowed),
-        },
-        ["v1", id, "connects", nonce] => match method {
-            Method::POST => handle_connect_response(req, id, nonce, state).await,
-            _ => Err(RealmError::MethodNotAllowed),
-        },
+    match (req.method().clone(), segs.as_slice()) {
+        (Method::POST, ["v1", id]) => handle_register(req, id, remote, state).await,
+        (Method::DELETE, ["v1", id]) => handle_deregister(&req, id, state),
+        (Method::GET, ["v1", id, "events"]) => handle_events(&req, id, state),
+        (Method::POST, ["v1", id, "heartbeat"]) => handle_heartbeat(req, id, state).await,
+        (Method::POST, ["v1", id, "connect"]) => handle_connect(req, id, state).await,
+        (Method::POST, ["v1", id, "connects", nonce]) => {
+            handle_connect_response(req, id, nonce, state).await
+        }
+        (_, ["v1", _] | ["v1", _, "events" | "heartbeat" | "connect"])
+        | (_, ["v1", _, "connects", _]) => Err(RealmError::MethodNotAllowed),
         _ => Err(RealmError::UnknownPath),
     }
 }
@@ -335,11 +334,8 @@ async fn handle_register(
         })
         .flatten();
     let ip = extract_client_ip(header_val, remote);
-    let body = read_json(req.into_body())
-        .await?
-        .ok_or(RealmError::InvalidJson)?;
-    let addrs = parse_string_list(&body, "addresses").unwrap_or_default();
-    validate_addresses(&addrs)?;
+    let body: AddressBody = required_body(req.into_body()).await?;
+    let addrs = required_addresses(body.addresses)?;
     let session_id = state.register(id, addrs, ip, Instant::now())?;
     Ok(json_resp(
         StatusCode::OK,
@@ -354,7 +350,7 @@ fn handle_deregister(
 ) -> Result<Resp, RealmError> {
     let id = parse_realm_id(raw_id, state)?;
     state.deregister(&id, bearer(req), Instant::now())?;
-    Ok(empty_resp(StatusCode::NO_CONTENT))
+    Ok(bytes_resp(StatusCode::NO_CONTENT, Bytes::new()))
 }
 
 async fn handle_heartbeat(
@@ -365,14 +361,12 @@ async fn handle_heartbeat(
     let id = parse_realm_id(raw_id, state)?;
     let session_id = bearer(&req).to_owned();
     state.authorize(&id, &session_id, Instant::now())?;
-    let addresses = match read_json(req.into_body()).await? {
-        Some(val) if val.get("addresses").is_some_and(|v| !v.is_null()) => {
-            let addrs = parse_string_list(&val, "addresses").ok_or(RealmError::InvalidJson)?;
-            validate_addresses(&addrs)?;
-            Some(addrs)
-        }
-        _ => None,
-    };
+    let addresses = read_body::<AddressBody>(req.into_body())
+        .await?
+        .and_then(|body| body.addresses);
+    if let Some(addresses) = &addresses {
+        validate_addresses(addresses)?;
+    }
     state.heartbeat(&id, &session_id, addresses, Instant::now())?;
     Ok(json_resp(
         StatusCode::OK,
@@ -393,17 +387,15 @@ fn handle_events(
 ) -> Result<Resp, RealmError> {
     let id = parse_realm_id(raw_id, state)?;
     let events = state.subscribe(&id, bearer(req), Instant::now())?;
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/event-stream")
-        .header(CACHE_CONTROL, "no-cache");
-    if req.version() == Version::HTTP_11 {
-        builder = builder.header(CONNECTION, "keep-alive");
-    }
     let body = StreamBody::new(StreamExt::map(events, sse_frame));
-    Ok(builder
-        .body(BodyExt::boxed(body))
-        .unwrap_or_else(|_| empty_resp(StatusCode::INTERNAL_SERVER_ERROR)))
+    let mut resp = Response::new(BodyExt::boxed(body));
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if req.version() == Version::HTTP_11 {
+        headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+    }
+    Ok(resp)
 }
 
 async fn handle_connect(
@@ -415,22 +407,11 @@ async fn handle_connect(
     if !state.check_realm_token(bearer(&req)) {
         return Err(RealmError::InvalidRealmToken);
     }
-    let body = read_json(req.into_body())
-        .await?
-        .ok_or(RealmError::InvalidJson)?;
-    let client_addrs = parse_string_list(&body, "addresses").unwrap_or_default();
-    validate_addresses(&client_addrs)?;
-    let nonce = body
-        .get("nonce")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let body: ConnectBody = required_body(req.into_body()).await?;
+    let client_addrs = required_addresses(body.addresses)?;
+    let nonce = body.nonce.unwrap_or_default();
     validate_hex("nonce", &nonce, NONCE_HEX_LEN)?;
-    let obfs = body
-        .get("obfs")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let obfs = body.obfs.unwrap_or_default();
     validate_hex("obfs", &obfs, OBFS_HEX_LEN)?;
     let mut attempt = state.start_connect(&id, client_addrs, &nonce, &obfs, Instant::now())?;
     let fresh = tokio::select! {
@@ -455,11 +436,8 @@ async fn handle_connect_response(
     validate_hex("nonce", &nonce, NONCE_HEX_LEN)?;
     let session_id = bearer(&req).to_owned();
     state.authorize(&id, &session_id, Instant::now())?;
-    let body = read_json(req.into_body())
-        .await?
-        .ok_or(RealmError::InvalidJson)?;
-    let addrs = parse_string_list(&body, "addresses").unwrap_or_default();
-    validate_addresses(&addrs)?;
+    let body: AddressBody = required_body(req.into_body()).await?;
+    let addrs = required_addresses(body.addresses)?;
     state.deliver_pending(&id, &session_id, &nonce, addrs)?;
-    Ok(empty_resp(StatusCode::NO_CONTENT))
+    Ok(bytes_resp(StatusCode::NO_CONTENT, Bytes::new()))
 }

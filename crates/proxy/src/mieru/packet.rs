@@ -1,4 +1,3 @@
-use crate::mieru::sessions::{Farewell, SendGate};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -21,7 +20,7 @@ use super::meta::{self, META_LEN, Meta, NONCE_LEN, TAG_LEN, invalid};
 use super::padding;
 use super::pattern::Pattern;
 use super::session::Session;
-use super::underlay::{Event, Out, Wire};
+use super::underlay::{Link, Queues, Wire};
 use crate::util::lock;
 
 pub(crate) const PACKET_OVERHEAD: usize = NONCE_LEN + META_LEN + TAG_LEN * 2;
@@ -39,9 +38,112 @@ pub(crate) struct Inbound {
     pub(crate) payload: Vec<u8>,
 }
 
-struct Handle {
-    inbound: mpsc::Sender<Inbound>,
-    out: mpsc::Sender<Out>,
+/// How one underlay's or session's datagrams are built, the same at both ends.
+pub(crate) struct Datagrams {
+    pub(crate) cipher: PacketCipher,
+    pub(crate) pattern: Arc<Pattern>,
+    pub(crate) user: Arc<str>,
+    mtu: usize,
+}
+
+impl Datagrams {
+    pub(crate) fn new(key: &[u8; 32], user: &str, pattern: Arc<Pattern>, mtu: usize) -> Datagrams {
+        Datagrams {
+            cipher: PacketCipher::new(key, user, pattern.nonce.clone()),
+            pattern,
+            user: Arc::from(user),
+            mtu,
+        }
+    }
+
+    /// Plaintext bytes one datagram carries in a data segment; `low` says whether the peer
+    /// takes low entropy data.
+    pub(crate) fn fragment_size(&self, low: bool) -> usize {
+        let room = self.mtu.saturating_sub(PACKET_OVERHEAD);
+        match self.pattern.low_entropy.filter(|_| low) {
+            Some(low) => padding::params(low.mode)
+                .map_or(room, |params| room / padding::CHUNK * params.source_bytes),
+            None => room,
+        }
+    }
+
+    fn padding_cap(&self, payload: usize, existing: usize, configured: usize) -> usize {
+        let room = self.mtu.saturating_sub(payload + PACKET_OVERHEAD);
+        let base = if room <= existing {
+            0
+        } else {
+            (room - existing).min(MAX_PADDING)
+        };
+        base.min(configured)
+    }
+
+    pub(crate) fn session(
+        &self,
+        kind: u8,
+        id: u32,
+        seq: u32,
+        payload: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        let cap = self.padding_cap(payload.len(), 0, self.pattern.max_end);
+        let padding = padding::session_padding(cap, PACKET_OVERHEAD + payload.len(), &self.user);
+        let mut out = Vec::with_capacity(PACKET_OVERHEAD + payload.len() + padding.len());
+        frame::write_session(
+            &mut self.cipher.sealer(),
+            kind,
+            id,
+            seq,
+            payload,
+            &padding,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "packet data frame encodes all Mieru dataAck header fields"
+    )]
+    pub(crate) fn data(
+        &self,
+        kind: u8,
+        id: u32,
+        seq: u32,
+        ack: (u32, u16),
+        fragment: u8,
+        payload: &[u8],
+        low: bool,
+    ) -> io::Result<Vec<u8>> {
+        let low = self
+            .pattern
+            .low_entropy
+            .filter(|_| low && matches!(kind, meta::DATA_C2S | meta::DATA_S2C));
+        let wire_len = match low {
+            Some(low) => padding::encoded_len(payload.len(), low.mode)?,
+            None => payload.len(),
+        };
+        let prefix =
+            padding::middle_padding(self.padding_cap(wire_len, 0, self.pattern.max_middle));
+        let suffix =
+            padding::middle_padding(self.padding_cap(wire_len, prefix.len(), self.pattern.max_end));
+        let frame = DataFrame {
+            kind,
+            id,
+            seq,
+            unack: ack.0,
+            window: ack.1,
+            fragment,
+            prefix: &prefix,
+            suffix: &suffix,
+            payload,
+            low,
+        };
+        let mut out = Vec::with_capacity(PACKET_OVERHEAD + wire_len + prefix.len() + suffix.len());
+        frame::write_data(&mut self.cipher.sealer(), &frame, &mut out)?;
+        if low.is_some() && out.len() > self.mtu {
+            return Err(invalid("low entropy datagram exceeds the MTU"));
+        }
+        Ok(out)
+    }
 }
 
 /// A local socket, or the packet session of a `dialer-proxy` node, as mihomo's
@@ -95,11 +197,8 @@ pub(super) struct PacketUnderlay {
     me: Weak<PacketUnderlay>,
     socket: Carrier,
     server: SocketAddr,
-    cipher: PacketCipher,
-    pattern: Arc<Pattern>,
-    user: String,
-    mtu: usize,
-    sessions: Mutex<HashMap<u32, Handle>>,
+    pub(super) datagrams: Datagrams,
+    sessions: Mutex<HashMap<u32, mpsc::Sender<Inbound>>>,
     pub(super) die: CancellationToken,
     born: Instant,
     last_used: Mutex<Instant>,
@@ -128,10 +227,7 @@ impl PacketUnderlay {
             me: me.clone(),
             socket: socket.into(),
             server,
-            cipher: PacketCipher::new(key, user, pattern.nonce.clone()),
-            pattern,
-            user: user.to_string(),
-            mtu,
+            datagrams: Datagrams::new(key, user, pattern, mtu),
             sessions: Mutex::new(HashMap::new()),
             die: tasks.child_token(),
             born: Instant::now(),
@@ -143,90 +239,6 @@ impl PacketUnderlay {
         });
         tasks.spawn(read_loop(underlay.clone()));
         underlay
-    }
-
-    /// Plaintext bytes one datagram carries in a data segment.
-    pub(super) fn fragment_size(&self) -> usize {
-        let room = self.mtu.saturating_sub(PACKET_OVERHEAD);
-        match self.pattern.low_entropy {
-            Some(low) => padding::params(low.mode)
-                .map_or(room, |params| room / padding::CHUNK * params.source_bytes),
-            None => room,
-        }
-    }
-
-    pub(super) fn low_entropy(&self) -> bool {
-        self.pattern.low_entropy.is_some()
-    }
-
-    fn padding_cap(&self, payload: usize, existing: usize, configured: usize) -> usize {
-        let room = self.mtu.saturating_sub(payload + PACKET_OVERHEAD);
-        let base = if room <= existing {
-            0
-        } else {
-            (room - existing).min(MAX_PADDING)
-        };
-        base.min(configured)
-    }
-
-    pub(super) fn session_datagram(
-        &self,
-        kind: u8,
-        id: u32,
-        seq: u32,
-        payload: &[u8],
-    ) -> io::Result<Vec<u8>> {
-        let cap = self.padding_cap(payload.len(), 0, self.pattern.max_end);
-        let padding = padding::session_padding(cap, PACKET_OVERHEAD + payload.len(), &self.user);
-        let mut out = Vec::with_capacity(PACKET_OVERHEAD + payload.len() + padding.len());
-        frame::write_session(
-            &mut self.cipher.sealer(),
-            kind,
-            id,
-            seq,
-            payload,
-            &padding,
-            &mut out,
-        )?;
-        Ok(out)
-    }
-
-    pub(super) fn data_datagram(
-        &self,
-        kind: u8,
-        id: u32,
-        seq: u32,
-        ack: (u32, u16),
-        fragment: u8,
-        payload: &[u8],
-    ) -> io::Result<Vec<u8>> {
-        let low = self.pattern.low_entropy.filter(|_| kind == meta::DATA_C2S);
-        let wire_len = match low {
-            Some(low) => padding::encoded_len(payload.len(), low.mode)?,
-            None => payload.len(),
-        };
-        let prefix =
-            padding::middle_padding(self.padding_cap(wire_len, 0, self.pattern.max_middle));
-        let suffix =
-            padding::middle_padding(self.padding_cap(wire_len, prefix.len(), self.pattern.max_end));
-        let frame = DataFrame {
-            kind,
-            id,
-            seq,
-            unack: ack.0,
-            window: ack.1,
-            fragment,
-            prefix: &prefix,
-            suffix: &suffix,
-            payload,
-            low,
-        };
-        let mut out = Vec::with_capacity(PACKET_OVERHEAD + wire_len + prefix.len() + suffix.len());
-        frame::write_data(&mut self.cipher.sealer(), &frame, &mut out)?;
-        if low.is_some() && out.len() > self.mtu {
-            return Err(invalid("low entropy datagram exceeds the MTU"));
-        }
-        Ok(out)
     }
 
     pub(super) async fn transmit(&self, datagram: &[u8]) -> io::Result<()> {
@@ -250,9 +262,7 @@ impl PacketUnderlay {
     }
 
     fn route(&self, id: u32, segment: Inbound) -> bool {
-        let inbound = lock(&self.sessions)
-            .get(&id)
-            .map(|handle| handle.inbound.clone());
+        let inbound = lock(&self.sessions).get(&id).cloned();
         match inbound {
             Some(inbound) => {
                 let _ = inbound.try_send(segment);
@@ -278,7 +288,9 @@ impl PacketUnderlay {
                 if matches!(kind, meta::DATA_S2C | meta::DATA_S2C_LOW | meta::ACK_S2C)
                     && !self.route(id, segment)
                 {
-                    let close = self.session_datagram(meta::CLOSE_REQUEST, id, unack, &[])?;
+                    let close = self
+                        .datagrams
+                        .session(meta::CLOSE_REQUEST, id, unack, &[])?;
                     self.transmit(&close).await?;
                 }
             }
@@ -371,10 +383,15 @@ fn payload(
     cipher.open(nonce, &padding::restore_sealed(sealed, low)?)
 }
 
-impl SendGate<Out> for PacketUnderlay {}
+impl Link for PacketUnderlay {
+    fn close(&self) {
+        self.die.cancel();
+        lock(&self.sessions).clear();
+    }
+}
 
 impl Wire for PacketUnderlay {
-    fn open_session(&self, id: u32) -> io::Result<mpsc::Receiver<Event>> {
+    fn open_session(&self, id: u32) -> io::Result<Queues> {
         if self.die.is_cancelled() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -389,45 +406,16 @@ impl Wire for PacketUnderlay {
         if sessions.contains_key(&id) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        sessions.insert(id, Handle { inbound, out });
+        sessions.insert(id, inbound);
         drop(sessions);
         *lock(&self.last_used) = Instant::now();
         self.tasks
             .spawn(Session::new(me, id, events, inbound_rx).run(out_rx));
-        Ok(events_rx)
-    }
-
-    fn sender(&self, id: u32) -> mpsc::Sender<Out> {
-        match lock(&self.sessions).get(&id) {
-            Some(handle) => handle.out.clone(),
-            None => mpsc::channel(1).0,
-        }
-    }
-
-    fn release(&self, id: u32, farewell: Farewell) {
-        if !farewell.packet_close() {
-            return;
-        }
-        let Some(sender) = lock(&self.sessions)
-            .get(&id)
-            .map(|handle| handle.out.clone())
-        else {
-            return;
-        };
-        if let Err(mpsc::error::TrySendError::Full(out)) = sender.try_send(Out::Close { id }) {
-            self.tasks.spawn_detached(async move {
-                let _ = sender.send(out).await;
-            });
-        }
+        Ok((out, events_rx))
     }
 
     fn is_closed(&self) -> bool {
         self.die.is_cancelled()
-    }
-
-    fn close(&self) {
-        self.die.cancel();
-        lock(&self.sessions).clear();
     }
 
     fn usable(&self) -> bool {
@@ -469,7 +457,7 @@ async fn read_loop(underlay: Arc<PacketUnderlay>) {
                     }
                     underlay.bytes.fetch_add(len as u64, Ordering::Relaxed);
                     let Some(raw) = buf.get(..len) else { continue };
-                    match parse(&underlay.cipher, raw) {
+                    match parse(&underlay.datagrams.cipher, raw) {
                         Ok(segment) => underlay.dispatch(segment).await?,
                         Err(err) => tracing::trace!(%err, "mieru: dropped a datagram"),
                     }

@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::{LazyLock, OnceLock};
 
@@ -7,8 +6,8 @@ use concord_config::mitm::{IssueKind, LineError};
 use jaq_core::compile;
 use jaq_core::load::parse::Def;
 use jaq_core::load::{Arena, File, Loader, lex, parse};
-use jaq_core::{Bind, Compiler, Ctx, Native, Vars, data, native, unwrap_valr};
-use jaq_json::{Num, Val, read};
+use jaq_core::{Compiler, Ctx, Native, Vars, data, native, unwrap_valr};
+use jaq_json::{Val, read};
 
 use crate::body::{BoundedText, Charge};
 
@@ -23,7 +22,6 @@ pub(crate) const MAX_PARSE_DEPTH: usize = 128;
 pub(crate) const JQ_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 type Filter = jaq_core::Filter<data::JustLut<Val>>;
-type Signature = (&'static str, Box<[Bind]>);
 
 /// A jq filter over a JSON body, as Surge's `http-request-jq` and `http-response-jq` run it.
 /// Checked when read, built on first run: each built filter carries its own compiled copy of
@@ -61,7 +59,7 @@ pub(crate) enum JqOutcome {
 
 impl Jq {
     pub(crate) fn compile(code: &str) -> Result<Jq, JqError> {
-        check(code)?;
+        build(code)?;
         Ok(Jq {
             filter: OnceLock::new(),
             code: code.to_string(),
@@ -111,7 +109,11 @@ impl Jq {
                 let Ok(mut out) = BoundedText::new(0, max_bytes, lease) else {
                     return JqOutcome::Overflow;
                 };
-                if format_val_bounded(&mut out, &value).is_err() {
+                let mut shallow = Shallow {
+                    out: &mut out,
+                    depth: JsonDepth::default(),
+                };
+                if write!(shallow, "{value}").is_err() {
                     return JqOutcome::Overflow;
                 }
                 JqOutcome::Rewritten(out.into_string())
@@ -123,157 +125,69 @@ impl Jq {
     }
 }
 
-/// Linear $O(n)$, constant-stack scan matching `jaq-json` lexer rules (`"..."` escapes and `#`
-/// line comments) so deeply nested remote JSON cannot overflow the blocking thread stack.
+/// A linear, constant-stack scan matching `jaq-json` lexer rules (`"..."` escapes and `#` line
+/// comments) so deeply nested JSON cannot overflow a stack.
+#[derive(Default)]
+struct JsonDepth {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    in_comment: bool,
+}
+
+impl JsonDepth {
+    /// Whether the text, taken up where the last call left it, nests `max_depth` deep.
+    fn reaches(&mut self, bytes: &[u8], max_depth: usize) -> bool {
+        for &b in bytes {
+            if self.in_comment {
+                self.in_comment = b != b'\n';
+                continue;
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'#' => self.in_comment = true,
+                b'[' | b'{' => {
+                    self.depth += 1;
+                    if self.depth >= max_depth {
+                        return true;
+                    }
+                }
+                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 pub(crate) fn exceeds_json_depth(bytes: &[u8], max_depth: usize) -> bool {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-    for &b in bytes {
-        if in_comment {
-            if b == b'\n' {
-                in_comment = false;
-            }
-            continue;
-        }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'#' => in_comment = true,
-            b'[' | b'{' => {
-                depth += 1;
-                if depth >= max_depth {
-                    return true;
-                }
-            }
-            b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    false
+    JsonDepth::default().reaches(bytes, max_depth)
 }
 
-enum FmtItem<'a> {
-    Val(&'a Val),
-    Str(&'static str),
+/// jaq serializes by recursion, and a filter can nest its output without bound; refusing the
+/// write that opens a level too many stops it there.
+struct Shallow<'a, 'b> {
+    out: &'a mut BoundedText<'b>,
+    depth: JsonDepth,
 }
 
-fn format_val_bounded(out: &mut BoundedText<'_>, root: &Val) -> Result<(), ()> {
-    let mut stack = vec![FmtItem::Val(root)];
-    while let Some(item) = stack.pop() {
-        match item {
-            FmtItem::Str(s) => out.push_str(s)?,
-            FmtItem::Val(val) => match val {
-                Val::Null => out.push_str("null")?,
-                Val::Bool(true) => out.push_str("true")?,
-                Val::Bool(false) => out.push_str("false")?,
-                Val::Num(n) => format_num_bounded(out, n)?,
-                Val::TStr(s) => format_json_str(out, s.as_ref())?,
-                Val::BStr(b) => format_byte_str(out, b.as_ref())?,
-                Val::Arr(arr) => {
-                    out.push('[')?;
-                    stack.push(FmtItem::Str("]"));
-                    for (idx, elem) in arr.iter().enumerate().rev() {
-                        stack.push(FmtItem::Val(elem));
-                        if idx > 0 {
-                            stack.push(FmtItem::Str(","));
-                        }
-                    }
-                }
-                Val::Obj(obj) => {
-                    out.push('{')?;
-                    stack.push(FmtItem::Str("}"));
-                    for (idx, (k, v)) in obj.iter().enumerate().rev() {
-                        stack.push(FmtItem::Val(v));
-                        stack.push(FmtItem::Str(":"));
-                        stack.push(FmtItem::Val(k));
-                        if idx > 0 {
-                            stack.push(FmtItem::Str(","));
-                        }
-                    }
-                }
-            },
+impl std::fmt::Write for Shallow<'_, '_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.depth.reaches(s.as_bytes(), MAX_PARSE_DEPTH) {
+            return Err(std::fmt::Error);
         }
+        self.out.write_str(s)
     }
-    Ok(())
-}
-
-fn format_num_bounded(out: &mut BoundedText<'_>, num: &Num) -> Result<(), ()> {
-    match num {
-        Num::Dec(s) => return out.push_str(s),
-        // A lower bound on the digits refuses an oversized value before it is formatted.
-        Num::BigInt(bi) => {
-            let neg = *num < Num::Int(0);
-            let min_digits = usize::try_from(
-                u128::from(bi.bits().saturating_sub(1)) * 30_102_999 / 100_000_000 + 1,
-            )
-            .unwrap_or(usize::MAX);
-            if min_digits.saturating_add(usize::from(neg)) > out.remaining() {
-                return Err(());
-            }
-        }
-        Num::Int(_) | Num::Float(_) => {}
-    }
-    write!(out, "{num}").map_err(|_| ())
-}
-
-fn format_json_str(out: &mut BoundedText<'_>, bytes: &[u8]) -> Result<(), ()> {
-    out.push('"')?;
-    for chunk in bytes.utf8_chunks() {
-        for ch in chunk.valid().chars() {
-            match ch {
-                '"' => out.push_str(r#"\""#)?,
-                '\\' => out.push_str(r#"\\"#)?,
-                '\u{0008}' => out.push_str(r#"\b"#)?,
-                '\u{000c}' => out.push_str(r#"\f"#)?,
-                '\n' => out.push_str(r#"\n"#)?,
-                '\r' => out.push_str(r#"\r"#)?,
-                '\t' => out.push_str(r#"\t"#)?,
-                c if (c as u32) < 0x20 || c == '\u{007f}' => {
-                    write!(out, "\\u{:04x}", c as u32).map_err(|_| ())?;
-                }
-                c => out.push(c)?,
-            }
-        }
-        if !chunk.invalid().is_empty() {
-            out.push('\u{FFFD}')?;
-        }
-    }
-    out.push('"')
-}
-
-/// Formats `Val::BStr` matching `jaq-json 2.0.3` `src/write.rs:20-32,60-66` (`b"..."` with
-/// byte-by-byte escaping).
-fn format_byte_str(out: &mut BoundedText<'_>, bytes: &[u8]) -> Result<(), ()> {
-    out.push_str("b\"")?;
-    for &b in bytes {
-        match b {
-            0x08 => out.push_str(r#"\b"#)?,
-            0x0c => out.push_str(r#"\f"#)?,
-            b'\t' => out.push_str(r#"\t"#)?,
-            b'\n' => out.push_str(r#"\n"#)?,
-            b'\r' => out.push_str(r#"\r"#)?,
-            b'\\' => out.push_str(r#"\\"#)?,
-            b'"' => out.push_str(r#"\""#)?,
-            0x00..=0x1F | 0x7F..=0xFF => {
-                write!(out, "\\x{b:02x}").map_err(|_| ())?;
-            }
-            c => out.push(char::from(c))?,
-        }
-    }
-    out.push('"')
 }
 
 fn parse_fromjson_stream(bytes: bytes::Bytes) -> impl Iterator<Item = jaq_json::ValR> {
@@ -321,49 +235,6 @@ fn native_funs() -> impl Iterator<Item = native::Filter<Native<data::JustLut<Val
         .chain(jaq_std::funs())
         .chain(jaq_json::funs().filter(|(name, _, _)| *name != "fromjson"))
         .chain(std::iter::once(bounded_fromjson()))
-}
-
-/// Checks syntax and name resolution using prelude and native signatures without compiling
-/// the prelude's bodies; `Compiler::compile` never inspects those bodies for the main term.
-fn check(code: &str) -> Result<(), JqError> {
-    let arena = Arena::default();
-    let modules = Loader::new(std::iter::empty())
-        .load(&arena, File { code, path: () })
-        .map_err(|errors| load_error(code, errors))?;
-    let funs = check_funs()
-        .iter()
-        .map(|(name, args)| (*name, args.clone(), ()));
-    compile::Compiler::<&str, ()>::default()
-        .with_funs(funs)
-        .compile(modules)
-        .map(drop)
-        .map_err(compile_error)
-}
-
-fn check_funs() -> &'static [Signature] {
-    static FUNS: LazyLock<Vec<Signature>> = LazyLock::new(|| {
-        let mut seen = HashSet::new();
-        let prelude_sigs = prelude().iter().map(|def| {
-            let args: Box<[Bind]> = def
-                .args
-                .iter()
-                .map(|arg| {
-                    if arg.starts_with('$') {
-                        Bind::Var(())
-                    } else {
-                        Bind::Fun(())
-                    }
-                })
-                .collect();
-            (def.name, args)
-        });
-        let native_sigs = native_funs().map(|(name, args, _)| (name, args));
-        prelude_sigs
-            .chain(native_sigs)
-            .filter(|(name, args)| seen.insert((*name, args.len())))
-            .collect()
-    });
-    &FUNS
 }
 
 fn build(code: &str) -> Result<Filter, JqError> {
@@ -449,8 +320,6 @@ fn compile_error(errors: compile::Errors<&str, ()>) -> JqError {
 
 #[cfg(test)]
 mod tests {
-    mod alloc;
-
     use super::*;
 
     #[test]
@@ -633,46 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn check_matches_full_compile() {
-        assert!(build(".").is_ok());
-        let cases = [
-            ".",
-            ".a = 1 | del(.b) | map(select(IN(1, 2) | not))",
-            "@csv",
-            r#"@tsv "\(.a)""#,
-            "def f($x; g): g | . + $x; f(1; .a)",
-            "def map(f): f; map(.a)",
-            "def rec: if . == 0 then empty else . - 1 | rec end; rec",
-            "label $out | foreach .[] as $x (0; . + $x; if . > 5 then break $out else . end)",
-            "reduce .[] as [$a, {b: $b}] (0; . + $a + $b)",
-            "module {}; [] | .a? | try .b catch .c",
-            r#"import "data" as $d; $d"#,
-            ".a = ",
-            ".a ]",
-            "($) (",
-            "nosuchfn",
-            ".a | nosuchfn(1)",
-            "map(1; 2)",
-            "del(.; .)",
-            "$missing",
-            "break $missing",
-            "foo::bar",
-            r#"import "x" as x; ."#,
-            r#"include "x"; ."#,
-            "@nope",
-            r#"@nope "\(1)""#,
-            "reduce .[] as $x (0)",
-            "foreach .[] as $x (0; .; .; .)",
-            "nosuch1 | $undef + foo::bar + (break $lbl) + nosuch2(1; 2)",
-        ];
-        for code in cases {
-            let checked = check(code).map_err(|err| err.to_string());
-            let built = build(code).map(drop).map_err(|err| err.to_string());
-            assert_eq!(checked, built, "{code}");
-        }
-    }
-
-    #[test]
     fn depth_limit_matches_serde_json_covers_fromjson_and_runs_on_quarter_stack() {
         let max_accepted = MAX_PARSE_DEPTH - 1;
         let ok_arr = format!("{}0{}", "[".repeat(max_accepted), "]".repeat(max_accepted));
@@ -743,143 +572,32 @@ mod tests {
     }
 
     #[test]
-    fn bounded_formatter_matches_jaq_display_for_text_and_bstr() {
-        let samples = vec![
-            Val::TStr(Box::new(bytes::Bytes::from_static(
-                b"hello \"world\" \\\x00\x08\x0c\t\n\r\x1f\x7f\xe4\xb8\xad",
-            ))),
-            Val::TStr(Box::new(bytes::Bytes::from_static(b"bad-\xff-utf8-\x80"))),
-            Val::BStr(Box::new(bytes::Bytes::from_static(
-                b"raw \"bytes\" \\\x00\x08\x0c\t\n\r\x1f\x7f\x80\xfe\xff",
-            ))),
-            Val::BStr(Box::new(bytes::Bytes::from_static(b"plain-ascii"))),
-        ];
-        for val in samples {
-            let expected = val.to_string();
-            let mut lease = crate::body_pool::BodyLease::for_test(1024);
-            let mut out = BoundedText::new(
-                0,
-                1024,
-                crate::body::Charge {
-                    held: 0,
-                    lease: &mut lease,
-                },
-            )
-            .unwrap();
-            format_val_bounded(&mut out, &val).unwrap();
-            assert_eq!(out.into_string(), expected, "mismatch for {val:?}");
-        }
-
-        // End-to-end filter producing `Val::BStr` via `tobytes` preserves `b"..."` format.
-        let to_bytes = Jq::compile("tobytes").unwrap();
-        assert_eq!(
-            to_bytes.run(r#""hi\n\u007f""#),
-            JqOutcome::Rewritten(r#"b"hi\n\x7f""#.to_string())
-        );
-    }
-
-    #[test]
-    fn oversized_bigint_output_and_error_branch_never_format_it() {
-        // Exact formatting for positive and negative BigInts that fit within limit.
-        let id = Jq::compile(".").unwrap();
-        let big_pos = "1234567890123456789012345678901234567890";
-        let mut lease = crate::body_pool::BodyLease::for_test(256);
-        assert_eq!(
-            id.run_bounded(
-                big_pos,
-                64,
-                crate::body::Charge {
-                    held: 0,
-                    lease: &mut lease
-                }
-            ),
-            JqOutcome::Rewritten(big_pos.to_string())
-        );
-        let big_neg = "-9876543210987654321098765432109876543210";
-        assert_eq!(
-            id.run_bounded(
-                big_neg,
-                64,
-                crate::body::Charge {
-                    held: 0,
-                    lease: &mut lease
-                }
-            ),
-            JqOutcome::Rewritten(big_neg.to_string())
-        );
-        assert_eq!(
-            id.run_bounded(
-                big_neg,
-                16,
-                crate::body::Charge {
-                    held: 0,
-                    lease: &mut lease
-                }
-            ),
-            JqOutcome::Overflow
-        );
-
-        let huge = format!("1{}", "0".repeat(8192));
-        let value = Val::Num(Num::from_str_radix(&huge, 10).unwrap());
-        let (formatted, reference_count) = alloc::count_at_least(huge.len(), || value.to_string());
-        assert_eq!(formatted, huge);
-        assert!(
-            reference_count > 0,
-            "the probe must detect decimal formatting"
-        );
-
-        let empty = Jq::compile("empty").unwrap();
-        let error = Jq::compile("error(.)").unwrap();
-        for (filter, expected) in [
-            (&empty, JqOutcome::Empty),
-            (&id, JqOutcome::Overflow),
-            (&error, JqOutcome::Failed("filter evaluation failed")),
+    fn output_past_its_limit_or_nested_past_the_depth_limit_is_refused() {
+        let jq = Jq::compile(".").unwrap();
+        for (limit, expected) in [
+            (64, rewritten(r#"{"a":[1234567890123456789012345]}"#)),
+            (16, JqOutcome::Overflow),
         ] {
-            // Warm the filter, then compare against the same parse followed by no output.
-            assert_eq!(
-                filter.run_bounded(
-                    &huge,
-                    64,
-                    crate::body::Charge {
-                        held: 0,
-                        lease: &mut lease
-                    }
-                ),
-                expected
-            );
+            let mut lease = crate::body_pool::BodyLease::for_test(256);
+            let charge = Charge {
+                held: 0,
+                lease: &mut lease,
+            };
+            let body = r#"{"a":[1234567890123456789012345]}"#;
+            assert_eq!(jq.run_bounded(body, limit, charge), expected);
+            assert!(lease.accounted() <= limit);
         }
-        let (_, parse_count) = alloc::count_at_least(huge.len(), || {
-            empty.run_bounded(
-                &huge,
-                64,
-                crate::body::Charge {
-                    held: 0,
-                    lease: &mut lease,
-                },
-            )
-        });
-        for (filter, expected) in [
-            (&id, JqOutcome::Overflow),
-            (&error, JqOutcome::Failed("filter evaluation failed")),
-        ] {
-            let (result, count) = alloc::count_at_least(huge.len(), || {
-                filter.run_bounded(
-                    &huge,
-                    64,
-                    crate::body::Charge {
-                        held: 0,
-                        lease: &mut lease,
-                    },
-                )
-            });
-            assert_eq!(result, expected);
-            assert_eq!(
-                count,
-                parse_count,
-                "unexpected output-sized allocations for {}",
-                filter.code()
-            );
+        let nest = |levels: usize| format!("reduce range({levels}) as $i (0; [.])");
+        let deepest = MAX_PARSE_DEPTH - 1;
+        let want = format!("{}0{}", "[".repeat(deepest), "]".repeat(deepest));
+        assert_eq!(rewrite(&nest(deepest), "null"), rewritten(&want));
+        for levels in [MAX_PARSE_DEPTH, 10_000] {
+            assert_eq!(rewrite(&nest(levels), "null"), JqOutcome::Overflow);
         }
+        assert_eq!(
+            rewrite(r#""[" * 300"#, "null"),
+            rewritten(&format!("\"{}\"", "[".repeat(300)))
+        );
     }
 
     #[test]

@@ -200,8 +200,8 @@ func (b harnessBackend) status(context.Context) (*ipnstate.Status, error) {
 	return b.h.lb.Status(), nil
 }
 
-func (b harnessBackend) statusAndPrefs(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-	return b.h.lb.Status(), b.h.lb.Prefs().AsStruct(), nil
+func (b harnessBackend) prefs(context.Context) (*ipn.Prefs, error) {
+	return b.h.lb.Prefs().AsStruct(), nil
 }
 
 func (b harnessBackend) setExitNode(_ context.Context, exitNode string) error {
@@ -228,17 +228,17 @@ func (b harnessBackend) close() { b.h.close() }
 
 // fakeBackend answers with the functions a test sets; calling an unset one panics.
 type fakeBackend struct {
-	read func(context.Context) (*ipnstate.Status, *ipn.Prefs, error)
-	edit func(context.Context, string) error
+	readStatus func(context.Context) (*ipnstate.Status, error)
+	readPrefs  func(context.Context) (*ipn.Prefs, error)
+	edit       func(context.Context, string) error
 }
 
 func (b *fakeBackend) status(ctx context.Context) (*ipnstate.Status, error) {
-	status, _, err := b.read(ctx)
-	return status, err
+	return b.readStatus(ctx)
 }
 
-func (b *fakeBackend) statusAndPrefs(ctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-	return b.read(ctx)
+func (b *fakeBackend) prefs(ctx context.Context) (*ipn.Prefs, error) {
+	return b.readPrefs(ctx)
 }
 
 func (b *fakeBackend) setExitNode(ctx context.Context, exitNode string) error {
@@ -289,11 +289,9 @@ func launchNode(n *node) {
 			return
 		}
 		n.backend = harnessBackend{h}
-		if n.cfg.Netmap {
-			n.attachDNSConfigHook(h.manager)
-			n.wg.Add(1)
-			go n.digestLoop(n.startExit())
-		}
+		n.attachDNSConfigHook(h.manager)
+		n.wg.Add(1)
+		go n.digestLoop(n.startExit())
 		n.finishStart(true)
 		n.emit(C.CTS_EVENT_ADDRS, `{"ipv4":"100.64.0.1"}`)
 	}()

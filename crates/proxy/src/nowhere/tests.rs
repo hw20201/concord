@@ -31,7 +31,8 @@ fn the_url_carries_every_option_only_when_set() {
         sni: "s.example".into(),
         pin: "a".repeat(64),
         morph: false,
-        cipher: NowhereCipher::Aes128Ctr,
+        cipher: NowhereCipher::ChaCha,
+        grade: NowhereMorphGrade::Full,
         tcp_prelude: "full8".into(),
         udp_prelude: "low7".into(),
         handshake_timeout: 5000,
@@ -41,7 +42,7 @@ fn the_url_carries_every_option_only_when_set() {
     assert_eq!(
         vector_url(&opts, "2001:db8::1"),
         "vector://0123456789abcdef0123456789abcdef@[2001:db8::1]/udp:443\
-         ?morph=0&cipher=aes&sni=s.example&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+         ?morph=0&cipher=chacha&grade=full&sni=s.example&pin=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
          &tcp-prelude=full8&udp-prelude=low7&handshake-timeout=5000&setup-timeout=10000"
     );
 }
@@ -88,7 +89,7 @@ fn imported_cipher_reaches_the_upstream_client_for_both_carriers() {
                     .query_pairs()
                     .find(|(key, _)| key == "cipher")
                     .map(|(_, value)| value.into_owned());
-                let expected = (cipher == NowhereCipher::Aes128Ctr).then(|| "aes".to_string());
+                let expected = (cipher == NowhereCipher::ChaCha).then(|| "chacha".to_string());
                 assert_eq!(actual, expected);
                 let (config, _) = nowhere::PortalClientConfig::from_probe_url(&url).unwrap();
                 assert_eq!(config.endpoint(), format!("203.0.113.9/{carrier}:443"));
@@ -97,7 +98,7 @@ fn imported_cipher_reaches_the_upstream_client_for_both_carriers() {
     }
 }
 
-fn def(value: serde_json::Value) -> ProxyDef {
+pub(super) fn def(value: serde_json::Value) -> ProxyDef {
     let serde_json::Value::Object(map) = value else {
         panic!("not a map")
     };
@@ -125,5 +126,5 @@ fn build_keeps_the_node_identity() {
     assert_eq!(&*outbound.info().name, "n");
     assert_eq!(&*outbound.info().addr, "n.example:443");
     assert!(outbound.info().udp);
-    assert!(!outbound.multi_destination_udp());
+    assert!(outbound.multi_destination_udp());
 }

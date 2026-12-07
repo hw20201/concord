@@ -1,34 +1,14 @@
 use std::collections::{HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::util::lock;
 
 const MAX_SALTS: usize = 16_384;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Entry {
-    len: u8,
-    bytes: [u8; 32],
-}
-
-impl Entry {
-    fn from_slice(salt: &[u8]) -> Option<Self> {
-        let len = u8::try_from(salt.len()).ok()?;
-        if salt.is_empty() || salt.len() > 32 {
-            return None;
-        }
-        let mut bytes = [0u8; 32];
-        if let Some(dst) = bytes.get_mut(..salt.len()) {
-            dst.copy_from_slice(salt);
-        }
-        Some(Entry { len, bytes })
-    }
-}
-
 #[derive(Default)]
 struct Seen {
-    set: HashSet<Entry>,
-    order: VecDeque<Entry>,
+    set: HashSet<Arc<[u8]>>,
+    order: VecDeque<Arc<[u8]>>,
 }
 
 /// Bounded FIFO filter of authenticated AEAD salts, held across reloads so a captured
@@ -37,20 +17,10 @@ struct Seen {
 pub(super) struct SaltFilter(Mutex<Seen>);
 
 impl SaltFilter {
-    pub(super) fn seen(&self, salt: &[u8]) -> bool {
-        let Some(entry) = Entry::from_slice(salt) else {
-            return false;
-        };
-        lock(&self.0).set.contains(&entry)
-    }
-
     /// Records an authenticated salt. Returns `false` if the salt was already seen.
     pub(super) fn record(&self, salt: &[u8]) -> bool {
-        let Some(entry) = Entry::from_slice(salt) else {
-            return true;
-        };
         let mut guard = lock(&self.0);
-        if guard.set.contains(&entry) {
+        if guard.set.contains(salt) {
             return false;
         }
         while guard.order.len() >= MAX_SALTS {
@@ -58,8 +28,9 @@ impl SaltFilter {
                 guard.set.remove(&oldest);
             }
         }
-        guard.set.insert(entry);
-        guard.order.push_back(entry);
+        let salt: Arc<[u8]> = salt.into();
+        guard.set.insert(salt.clone());
+        guard.order.push_back(salt);
         true
     }
 }
@@ -76,16 +47,14 @@ mod tests {
             salt
         };
         let filter = SaltFilter::default();
-        assert!(!filter.seen(&salt(0)));
         assert!(filter.record(&salt(0)));
-        assert!(filter.seen(&salt(0)));
         assert!(!filter.record(&salt(0)));
 
         for n in 1..=MAX_SALTS {
             assert!(filter.record(&salt(n)));
         }
-        assert!(!filter.seen(&salt(0)));
-        assert!(filter.seen(&salt(1)));
-        assert!(filter.seen(&salt(MAX_SALTS)));
+        assert!(!filter.record(&salt(1)));
+        assert!(!filter.record(&salt(MAX_SALTS)));
+        assert!(filter.record(&salt(0)));
     }
 }

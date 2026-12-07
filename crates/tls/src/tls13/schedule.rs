@@ -57,7 +57,7 @@ impl Hash {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Suite {
+pub enum Suite {
     Aes128Gcm,
     Aes256Gcm,
     ChaCha20Poly1305,
@@ -88,7 +88,7 @@ impl Suite {
         }
     }
 
-    pub(crate) fn key_len(self) -> usize {
+    pub fn key_len(self) -> usize {
         match self {
             Suite::Aes128Gcm => 16,
             _ => 32,

@@ -14,8 +14,7 @@ use super::crypto::{
     BodyDecoder, BodyEncoder, CHUNK, Chunk, Frame, OVERHEAD, Security, legacy_response_decryptor,
 };
 use super::header::{
-    HandshakeFormat, OutboundRequest, Request, RequestTarget, ResponseOpener, SEALED_LENGTH,
-    VmessCfg,
+    HandshakeAuth, HeaderAead, OutboundRequest, Request, RequestTarget, SEALED_LENGTH, VmessCfg,
 };
 use crate::util::invalid_data;
 
@@ -54,9 +53,9 @@ impl HeaderStage {
     ) -> Poll<io::Result<ResponseKeys>> {
         loop {
             match self {
-                Self::Initial(cfg) => match cfg.handshake_format() {
-                    HandshakeFormat::Legacy => return buf.poll_legacy_header(cx, io, request),
-                    HandshakeFormat::Aead => {
+                Self::Initial(cfg) => match cfg.auth {
+                    HandshakeAuth::Legacy(_) => return buf.poll_legacy_header(cx, io, request),
+                    HandshakeAuth::Aead => {
                         let body = ready!(buf.poll_aead_length(cx, io, request))?;
                         *self = Self::AeadBody(body);
                     }
@@ -226,7 +225,7 @@ impl ReadBufState {
     ) -> Poll<io::Result<AeadHeaderBody>> {
         ready!(self.poll_fill_exact(cx, io, SEALED_LENGTH))?;
         let (key, nonce) = request.response_aead_keys();
-        let opener = ResponseOpener::new(key, nonce);
+        let opener = HeaderAead::response(&key, &nonce);
         let region = self.slice_mut(self.start..self.start + SEALED_LENGTH)?;
         let total = opener.open_length(region)? + OVERHEAD;
         self.pending = SEALED_LENGTH;
@@ -242,7 +241,7 @@ impl ReadBufState {
         body: &AeadHeaderBody,
     ) -> Poll<io::Result<()>> {
         ready!(self.poll_fill_exact(cx, io, body.total))?;
-        let opener = ResponseOpener::new(body.key, body.nonce);
+        let opener = HeaderAead::response(&body.key, &body.nonce);
         let region = self.slice_mut(self.start..self.start + body.total)?;
         opener.open_header(region)?;
         self.pending = body.total;
@@ -269,15 +268,6 @@ impl Reader {
                 ..ReadBufState::default()
             },
         }
-    }
-
-    fn for_client(cfg: Arc<VmessCfg>) -> Self {
-        Self::new(ReadStage::Header(HeaderStage::Initial(cfg)), None)
-    }
-
-    #[cfg(feature = "server")]
-    fn for_server(decoder: BodyDecoder, cfb: Option<CfbDecryptor>) -> Self {
-        Self::new(body_stage(decoder), cfb)
     }
 
     /// The next chunk's plaintext as a range of `self.io_buf.buf`, or `None` at the end.
@@ -545,7 +535,7 @@ impl<S> VmessStream<S> {
         Ok(VmessStream {
             io,
             request,
-            reader: Reader::for_client(cfg.clone()),
+            reader: Reader::new(ReadStage::Header(HeaderStage::Initial(cfg.clone())), None),
             writer: Writer::new(OutboundHandshake::Pending { cfg, outbound }, encoder),
         })
     }
@@ -571,7 +561,7 @@ impl<S> VmessStream<S> {
             io,
             writer: Writer::new(handshake, BodyEncoder::new(&request, key, iv)?),
             request: Arc::new(request),
-            reader: Reader::for_server(decoder, cfb),
+            reader: Reader::new(body_stage(decoder), cfb),
         })
     }
 }
@@ -960,7 +950,7 @@ pub(super) mod tests {
                     Arc::new(SystemTime::now),
                 ));
                 let (mut near, mut far) = tokio::io::duplex(head.len() + body.len());
-                let mut reader = Reader::for_client(cfg);
+                let mut reader = Reader::new(ReadStage::Header(HeaderStage::Initial(cfg)), None);
                 let mut cx = Context::from_waker(std::task::Waker::noop());
                 for part in [&head[..17], &head[17..18], &head[18..19]] {
                     far.write_all(part).await.unwrap();

@@ -8,7 +8,9 @@ use crate::error::{ConfigError, Result};
 use crate::rule::RuleLines;
 
 mod emit;
-pub use emit::{to_yaml, write_entry, write_map, write_map_list, write_rules};
+#[cfg(test)]
+pub(crate) use emit::to_yaml;
+pub use emit::{write_entry, write_map, write_map_list, write_rules};
 
 /// go-yaml's alias guard, which mihomo decodes profiles with: past 100 aliased and 1000 decoded
 /// nodes, the aliased share may not exceed 99% up to the low count, 10% from the high one.
@@ -597,10 +599,7 @@ impl Builder {
                     if root && name == "rules" {
                         set_rules(rules, RootRules::Value(map.len(), value), line)?;
                     } else if map.contains_key(&name) {
-                        return Err(error_at(
-                            format!("mapping key \"{name}\" already defined"),
-                            line,
-                        ));
+                        return Err(error_at("mapping key already defined", line));
                     } else {
                         map.insert(name, value);
                     }

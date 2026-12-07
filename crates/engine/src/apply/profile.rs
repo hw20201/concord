@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use concord_config::mitm::modules::{ModuleTexts, Unreadable};
 use concord_config::{ConfigError, LoadOptions, Profile, RawConfig};
-use concord_platform::HomeDir;
+use concord_platform::{HomeDir, ReplaceError};
 
 use super::{ApplyError, Shared, capabilities};
 use crate::engine::ProfileSource;
@@ -106,8 +106,14 @@ pub(crate) async fn save_profile(home: &Arc<HomeDir>, bytes: Vec<u8>) -> Result<
     let home = home.clone();
     on_parse_stack(move || {
         let path = home.join("config.yaml");
-        home.write_private(&path, &bytes)
-            .map_err(|err| Failure::core(ApplyError::Save(err).to_string()))
+        match home.replace_private(&path, &bytes) {
+            Ok(()) => Ok(()),
+            Err(ReplaceError::Unsynced(err)) => {
+                tracing::warn!("the profile was saved and may not survive a power loss: {err}");
+                Ok(())
+            }
+            Err(ReplaceError::Kept(err)) => Err(Failure::core(ApplyError::Save(err).to_string())),
+        }
     })
     .await?
 }
@@ -152,4 +158,40 @@ fn module_texts(home: &HomeDir, section: &concord_config::Map) -> ModuleTexts {
             (name, text)
         })
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_save_that_replaced_the_profile_succeeds_without_a_directory_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        // Write and search permission let the rename through and refuse the open that syncs
+        // the directory.
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o300)).unwrap();
+        let sync_open = std::fs::File::open(dir.path()).map(drop);
+        assert_eq!(
+            sync_open.map_err(|err| err.kind()),
+            Err(std::io::ErrorKind::PermissionDenied),
+            "this user bypasses file modes, so the save would never miss its sync"
+        );
+        let saved = save_profile(&home, b"mode: rule\n".to_vec()).await;
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        saved.unwrap();
+        let written = std::fs::read(dir.path().join("config.yaml")).unwrap();
+        assert_eq!(written, b"mode: rule\n");
+    }
+
+    #[tokio::test]
+    async fn a_save_that_kept_the_old_profile_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Arc::new(HomeDir::new(dir.path()));
+        std::fs::create_dir_all(dir.path().join("config.yaml/occupied")).unwrap();
+        assert!(save_profile(&home, b"mode: rule\n".to_vec()).await.is_err());
+    }
 }

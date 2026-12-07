@@ -5,8 +5,8 @@ use crate::stream::SharedState;
 use crate::wire::{FLAG_ACK, FLAG_FIN};
 
 use super::{
-    Egress, Event, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES, Phase, Probe, Sent, State,
-    Tcb, Wakes,
+    Egress, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES, Phase, Probe, Sent, State, Tcb,
+    Wakes,
 };
 
 const RETRANSMIT_LIMIT: u32 = 8;
@@ -82,16 +82,14 @@ impl Tcb {
         state: &mut SharedState,
         egress: &mut dyn Egress,
         wakes: &mut Wakes,
-    ) -> Event {
-        let mut event = Event::default();
+    ) {
         if self.close_at.is_some_and(|at| at <= now) {
             if matches!(self.state, State::TimeWait | State::FinWait2) {
                 self.close(state, wakes, None);
             } else {
                 self.abort(state, wakes, io::ErrorKind::TimedOut);
             }
-            event.closed = true;
-            return event;
+            return;
         }
         if self.pace_at.is_some_and(|at| at <= now) {
             self.pace_at = None;
@@ -109,8 +107,7 @@ impl Tcb {
                 self.keepalive_at = Some(now + KEEPALIVE_IDLE);
             } else if self.keepalive_probes >= KEEPALIVE_PROBES {
                 self.abort(state, wakes, io::ErrorKind::TimedOut);
-                event.closed = true;
-                return event;
+                return;
             } else {
                 self.keepalive_probes += 1;
                 self.emit(egress, state, self.snd_una - 1, 0, FLAG_ACK, now);
@@ -142,9 +139,8 @@ impl Tcb {
         }
         if self.rto_at.is_some_and(|at| at <= now) {
             self.rto_at = None;
-            self.on_rto(now, state, wakes, &mut event);
+            self.on_rto(now, state, wakes);
         }
-        event
     }
 
     fn send_probe(&mut self, now: u64, state: &mut SharedState, egress: &mut dyn Egress) {
@@ -193,7 +189,7 @@ impl Tcb {
         self.rto_at = Some(now + self.rto());
     }
 
-    fn on_rto(&mut self, now: u64, state: &mut SharedState, wakes: &mut Wakes, event: &mut Event) {
+    fn on_rto(&mut self, now: u64, state: &mut SharedState, wakes: &mut Wakes) {
         self.retries += 1;
         self.backoff += 1;
         match self.state {
@@ -205,7 +201,6 @@ impl Tcb {
                 };
                 if self.retries >= attempts {
                     self.close(state, wakes, Some(io::ErrorKind::TimedOut));
-                    event.closed = true;
                     return;
                 }
                 self.syn_pending = true;
@@ -219,7 +214,6 @@ impl Tcb {
         }
         if self.retries >= RETRANSMIT_LIMIT {
             self.abort(state, wakes, io::ErrorKind::TimedOut);
-            event.closed = true;
             return;
         }
         let first = self.phase != Phase::Loss;

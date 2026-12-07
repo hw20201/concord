@@ -1,6 +1,5 @@
 use concord_common::{Replies, ReplyOut, ReplySource};
 
-use super::gate::{AssocGate, GateAdmit};
 use super::*;
 
 pub(super) type Answered = Option<(Address, u32, Option<Arc<Flow>>)>;
@@ -9,39 +8,8 @@ thread_local! {
     static RECEIVED: RefCell<RecvBatch> = RefCell::default();
 }
 
-pub(super) enum ReplyGate<G = Arc<AssocGate>> {
-    Plain,
-    Assoc(G),
-}
-
-impl ReplyGate {
-    fn of(session: &Session) -> Option<Self> {
-        Some(match &session.owner {
-            SessionOwner::Plain => Self::Plain,
-            SessionOwner::Assoc(owner) => Self::Assoc(owner.upgrade()?.gate.clone()),
-        })
-    }
-
-    fn round(&self) -> Option<ReplyGate<GateAdmit<'_>>> {
-        match self {
-            Self::Plain => Some(ReplyGate::Plain),
-            Self::Assoc(gate) => gate.try_admit().map(ReplyGate::Assoc),
-        }
-    }
-}
-
-impl ReplyGate<GateAdmit<'_>> {
-    /// The round keeps close waiting; each packet still needs permission after a callback.
-    fn deliver<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
-        match self {
-            Self::Assoc(ticket) if !ticket.allows_next() => None,
-            _ => Some(operation()),
-        }
-    }
-}
-
-pub(super) fn start_receiving(inner: &Arc<Inner>, session: &Arc<Session>, gate: ReplyGate) {
-    if !adopt(inner, session, &session.reply.load(), gate) {
+pub(super) fn start_receiving(inner: &Arc<Inner>, session: &Arc<Session>) {
+    if !adopt(inner, session, &session.reply.load()) {
         inner
             .tasks
             .spawn_to_end(receive_loop(inner.clone(), session.clone()));
@@ -119,16 +87,9 @@ pub(super) fn take_batch(
     tracked: &Arc<Tracked>,
     answered: &mut Answered,
 ) -> Poll<Option<Vec<(PacketBuf, Address)>>> {
-    if tracked.record.is_closed() {
+    if session.cancelled() {
         return Poll::Ready(None);
     }
-    let Some(gate) = ReplyGate::of(session) else {
-        return Poll::Ready(None);
-    };
-    // Dropping the last ticket may run teardown callbacks, after the scratch borrow ends.
-    let Some(round) = gate.round() else {
-        return Poll::Ready(None);
-    };
     RECEIVED.with_borrow_mut(|batch| {
         match session.inner.poll_recv_batch(cx, batch) {
             Poll::Pending => return Poll::Pending,
@@ -141,9 +102,6 @@ pub(super) fn take_batch(
         let reply = session.reply.load();
         let mut backlog = Vec::new();
         for (payload, from) in batch.iter() {
-            if tracked.record.is_closed() {
-                return Poll::Ready(None);
-            }
             let from = arrived(
                 inner,
                 session,
@@ -152,17 +110,16 @@ pub(super) fn take_batch(
                 payload.len(),
                 &Address::from(from),
             );
+            if session.cancelled() {
+                return Poll::Ready(None);
+            }
             if backlog.is_empty() {
                 let mut try_cx = Context::from_waker(std::task::Waker::noop());
-                match round.deliver(|| reply.poll_write_back(&mut try_cx, payload, &from)) {
-                    Some(Poll::Ready(result)) => {
-                        if !delivered(session, result) {
-                            return Poll::Ready(None);
-                        }
-                        continue;
+                if let Poll::Ready(result) = reply.poll_write_back(&mut try_cx, payload, &from) {
+                    if !delivered(session, result) {
+                        return Poll::Ready(None);
                     }
-                    Some(Poll::Pending) => {}
-                    None => return Poll::Ready(None),
+                    continue;
                 }
             }
             let mut packet = PacketBuf::take();
@@ -215,13 +172,9 @@ pub(super) async fn write_back(
     packet: &PacketBuf,
     from: &Address,
 ) -> bool {
-    let Some(gate) = ReplyGate::of(session) else {
-        return false;
-    };
     let reply = session.reply.load();
-    if matches!(gate, ReplyGate::Plain)
-        && !session.inner.recv_batches()
-        && !cancel.is_cancelled()
+    if !session.inner.recv_batches()
+        && !session.cancelled()
         && let Poll::Ready(result) = reply.poll_write_back(
             &mut Context::from_waker(Waker::noop()),
             packet.as_slice(),
@@ -231,13 +184,7 @@ pub(super) async fn write_back(
         return delivered(session, result);
     }
     let write = async { delivered(session, reply.write_back(packet.as_slice(), from).await) };
-    let written = match gate {
-        ReplyGate::Plain => until_cancelled(cancel, write).await,
-        ReplyGate::Assoc(gate) => until_cancelled(cancel, gate.admitted(write))
-            .await
-            .flatten(),
-    };
-    written == Some(true)
+    until_cancelled(cancel, write).await == Some(true)
 }
 
 /// False when a failed write means the client is gone.
@@ -273,18 +220,12 @@ pub(super) fn answered_flow(session: &Session, from: &Address) -> Option<Arc<Flo
 
 /// Hands the session's receiving to its reply writer when the session receives in batches and
 /// the writer takes it; false leaves it to [`receive_loop`].
-pub(super) fn adopt(
-    inner: &Arc<Inner>,
-    session: &Arc<Session>,
-    reply: &Arc<dyn UdpReply>,
-    gate: ReplyGate,
-) -> bool {
+pub(super) fn adopt(inner: &Arc<Inner>, session: &Arc<Session>, reply: &Arc<dyn UdpReply>) -> bool {
     if !session.inner.recv_batches() {
         return false;
     }
     let source = Arc::new(Adopted {
         inner: inner.clone(),
-        gate,
         session: session.clone(),
         tracked: session.registration.tracked().clone(),
         answered: Mutex::new(None),
@@ -312,8 +253,6 @@ async fn end_adopted(inner: Arc<Inner>, session: Arc<Session>) {
 /// A session whose reply writer receives its datagrams.
 pub(super) struct Adopted {
     inner: Arc<Inner>,
-    /// An association's round holds a ticket, so its close waits the round out.
-    gate: ReplyGate,
     session: Arc<Session>,
     tracked: Arc<Tracked>,
     answered: Mutex<Answered>,
@@ -333,12 +272,9 @@ impl ReplySource for Adopted {
                 *waker = Some(cx.waker().clone());
             }
         }
-        if session.ended.load(Ordering::Acquire) || self.tracked.record.cancel.is_cancelled() {
+        if session.ended.load(Ordering::Acquire) || session.cancelled() {
             return Poll::Ready(Replies::Ended);
         }
-        let Some(round) = self.gate.round() else {
-            return Poll::Ready(Replies::Ended);
-        };
         RECEIVED.with_borrow_mut(|batch| {
             let mut received = false;
             // To the first empty read: only that read leaves the waker with the socket, and a
@@ -362,11 +298,12 @@ impl ReplySource for Adopted {
                 let mut bytes = 0;
                 let mut answered = lock(&self.answered);
                 let open = batch.iter().all(|(payload, from)| {
-                    round.deliver(|| {
-                        bytes += payload.len() as u64;
-                        let from = answer_from(session, &mut answered, now, &Address::from(from));
-                        delivered(session, out.put(payload, &from))
-                    }) == Some(true)
+                    if session.cancelled() {
+                        return false;
+                    }
+                    bytes += payload.len() as u64;
+                    let from = answer_from(session, &mut answered, now, &Address::from(from));
+                    delivered(session, out.put(payload, &from))
                 });
                 drop(answered);
                 if !open {

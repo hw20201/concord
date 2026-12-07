@@ -47,8 +47,8 @@ impl EngineWatchdogHost {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.pressure.close_on_drop();
-        self.watchdog.seal_discard();
+        self.watchdog.stop();
+        self.pressure.clear();
     }
 }
 

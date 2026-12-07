@@ -211,7 +211,8 @@ impl Drop for PacketBuf {
 
 /// Synchronous poll methods produce no future, so a session costs nothing per packet.
 pub trait PacketSession: Send + Sync {
-    /// The session may rewrite `pkt` in place; it is consumed only on `Ready`.
+    /// A call that returns `Ready` may rewrite `pkt` in place and consumes it. After `Pending`
+    /// `pkt` is as the caller passed it.
     fn poll_send(
         &self,
         cx: &mut Context<'_>,

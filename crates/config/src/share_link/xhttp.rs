@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use crate::Map;
 
 const TEXT_FIELDS: &[(&str, &str)] = &[
+    ("sessionPlacement", "session-placement"),
+    ("sessionKey", "session-key"),
     ("xPaddingBytes", "x-padding-bytes"),
     ("xPaddingKey", "x-padding-key"),
     ("xPaddingHeader", "x-padding-header"),
@@ -35,6 +37,14 @@ fn whole(value: &Value) -> Option<i64> {
     value.as_f64().map(|f| f as i64)
 }
 
+fn whole_text(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(number @ Value::Number(_)) => whole(number).map(|n| n.to_string()),
+        _ => None,
+    }
+}
+
 fn reuse(xmux: &Map) -> Map {
     let mut out = Map::new();
     for (src, dst) in [
@@ -44,16 +54,8 @@ fn reuse(xmux: &Map) -> Map {
         ("hMaxRequestTimes", "h-max-request-times"),
         ("hMaxReusableSecs", "h-max-reusable-secs"),
     ] {
-        match xmux.get(src) {
-            Some(Value::String(text)) if !text.is_empty() => {
-                out.insert(dst.into(), json!(text));
-            }
-            Some(number @ Value::Number(_)) => {
-                if let Some(n) = whole(number) {
-                    out.insert(dst.into(), json!(n.to_string()));
-                }
-            }
-            _ => {}
+        if let Some(text) = whole_text(xmux.get(src)) {
+            out.insert(dst.into(), json!(text));
         }
     }
     if let Some(n) = xmux.get("hKeepAlivePeriod").and_then(whole) {
@@ -88,25 +90,9 @@ pub fn apply_extra(extra: &Map, opts: &mut Map) {
     if let Some(Value::Bool(mode)) = extra.get("xPaddingObfsMode") {
         opts.insert("x-padding-obfs-mode".into(), Value::Bool(*mode));
     }
-    copy_text_fields(
-        extra,
-        opts,
-        &[
-            ("sessionPlacement", "session-placement"),
-            ("sessionKey", "session-key"),
-        ],
-    );
     copy_text_fields(extra, opts, TEXT_FIELDS);
-    match extra.get("sessionIDLength") {
-        Some(Value::String(text)) if !text.is_empty() => {
-            opts.insert("session-length".into(), json!(text));
-        }
-        Some(number @ Value::Number(_)) => {
-            if let Some(n) = whole(number) {
-                opts.insert("session-length".into(), json!(n.to_string()));
-            }
-        }
-        _ => {}
+    if let Some(text) = whole_text(extra.get("sessionIDLength")) {
+        opts.insert("session-length".into(), json!(text));
     }
     for (src, dst) in NUMBER_FIELDS {
         if let Some(n) = extra.get(*src).filter(|v| v.is_number()).and_then(whole) {

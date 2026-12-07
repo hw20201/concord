@@ -54,8 +54,8 @@ impl SimpleResponse {
     }
 
     /// A reply to `HEAD` states its body's length and sends none (`server.go:381`).
-    pub(crate) fn wire_body(&self, method: &str) -> &[u8] {
-        if method == "HEAD" { &[] } else { &self.body }
+    pub(crate) fn wire_body(&self, head_only: bool) -> &[u8] {
+        if head_only { &[] } else { &self.body }
     }
 }
 
@@ -215,15 +215,9 @@ impl ResponseHead {
     }
 }
 
-pub(crate) trait HeadLineCheck: Send {
-    fn on_line(&mut self, line_index: usize, line: &[u8]) -> io::Result<()>;
-
-    fn on_next_byte(&mut self, _byte: u8) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn reset(&mut self);
-}
+/// Judges one head line before the head is complete: at its LF with `None`, and again with
+/// the byte that follows once that has arrived, as `textproto.Reader` peeks it.
+pub(crate) type LineCheck = fn(index: usize, line: &[u8], next: Option<u8>) -> io::Result<()>;
 
 /// Reads up to the blank line that ends an HTTP head and keeps whatever was read
 /// past it, so a stream can carry on from there.
@@ -231,7 +225,7 @@ pub(crate) struct HeadReader {
     buf: Vec<u8>,
     scan: HeadScan,
     limit: usize,
-    line_check: Option<Box<dyn HeadLineCheck>>,
+    line_check: Option<LineCheck>,
 }
 
 impl Default for HeadReader {
@@ -255,8 +249,8 @@ impl HeadReader {
         self
     }
 
-    pub fn with_line_check(mut self, check: impl HeadLineCheck + 'static) -> Self {
-        self.line_check = Some(Box::new(check));
+    pub fn with_line_check(mut self, check: LineCheck) -> Self {
+        self.line_check = Some(check);
         self
     }
 
@@ -266,16 +260,10 @@ impl HeadReader {
         io: &mut S,
     ) -> Poll<io::Result<Vec<u8>>> {
         loop {
-            if let Some(end) = self
-                .scan
-                .advance(&self.buf, self.line_check.as_deref_mut())?
-            {
+            if let Some(end) = self.scan.advance(&self.buf, self.line_check)? {
                 let rest = self.buf.split_off(end);
                 let head = std::mem::replace(&mut self.buf, rest);
                 self.scan = HeadScan::default();
-                if let Some(check) = self.line_check.as_deref_mut() {
-                    check.reset();
-                }
                 return Poll::Ready(Ok(head));
             }
             if self.buf.len() > self.limit {
@@ -314,11 +302,7 @@ struct HeadScan {
 }
 
 impl HeadScan {
-    fn advance(
-        &mut self,
-        buf: &[u8],
-        mut check: Option<&mut (dyn HeadLineCheck + 'static)>,
-    ) -> io::Result<Option<usize>> {
+    fn advance(&mut self, buf: &[u8], check: Option<LineCheck>) -> io::Result<Option<usize>> {
         let from = self.line_start;
         let Some(slice) = buf.get(from..) else {
             return Ok(None);
@@ -331,22 +315,17 @@ impl HeadScan {
             let raw = buf.get(self.line_start..idx).unwrap_or_default();
             let line = raw.strip_suffix(b"\r").unwrap_or(raw);
             if line.is_empty() && self.line_index > 0 {
-                if let Some(check) = check.as_deref_mut() {
-                    check.on_next_byte(b'\n')?;
-                }
                 return Ok(Some(idx + 1));
             }
-            if let Some(check) = check.as_deref_mut() {
-                check.on_line(self.line_index, line)?;
+            if let Some(check) = check {
+                let next = buf.get(idx + 1).copied();
+                check(self.line_index, line, next)?;
+                if next.is_none() {
+                    return Ok(None);
+                }
             }
             self.line_index += 1;
             self.line_start = idx + 1;
-        }
-        if self.line_index >= 2
-            && let Some(&next) = buf.get(self.line_start)
-            && let Some(check) = check
-        {
-            check.on_next_byte(next)?;
         }
         Ok(None)
     }

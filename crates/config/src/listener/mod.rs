@@ -355,7 +355,6 @@ pub struct Hysteria2RealmServer {
     pub trusted_proxy_header: String,
     pub realm_name_pattern: String,
     pub tls: Option<TcpTls>,
-    pub alpn: Vec<String>,
 }
 
 /// mihomo's `listener/inbound/anytls.go`.

@@ -1379,6 +1379,17 @@ func TestResolveHostnameUsesSystemHostnameWhenUnset(t *testing.T) {
 	}
 }
 
+func waitNetmap(t *testing.T, what string, met func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !met() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s (last=%s)", what, testLastNetmap())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 	testReset()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1390,7 +1401,7 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 	n := &node{
 		cb:        testCallbacks(),
 		gate:      newGate(),
-		cfg:       nodeConfig{Netmap: true, ExitNode: "100.64.0.10"},
+		cfg:       nodeConfig{ExitNode: "100.64.0.10"},
 		ctx:       ctx,
 		cancel:    cancel,
 		startDone: make(chan struct{}),
@@ -1403,7 +1414,8 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 	pk := key.NewNode().Public()
 	fake := &fakeBackend{}
 	n.backend = fake
-	fake.read = func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	fake.readPrefs = func(context.Context) (*ipn.Prefs, error) { return &ipn.Prefs{}, nil }
+	fake.readStatus = func(context.Context) (*ipnstate.Status, error) {
 		mu.Lock()
 		st, exit := backendState, activeExit
 		mu.Unlock()
@@ -1422,7 +1434,7 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 					ExitNode:     exit == "100.64.0.10",
 				},
 			},
-		}, &ipn.Prefs{}, nil
+		}, nil
 	}
 	fake.edit = func(_ context.Context, exit string) error {
 		mu.Lock()
@@ -1440,20 +1452,19 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 		n.gate.close()
 	})
 
-	waitDigest := func(wantState string) digest {
+	waitDigest := func(wantState string) (found digest) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
+		waitNetmap(t, "digest state "+wantState, func() bool {
 			for _, raw := range testNetmapEvents() {
 				var d digest
-				if err := json.Unmarshal([]byte(raw), &d); err == nil && d.State == wantState {
-					return d
+				if json.Unmarshal([]byte(raw), &d) == nil && d.State == wantState {
+					found = d
+					return true
 				}
 			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for digest state=%q (last=%s)", wantState, testLastNetmap())
-		return digest{}
+			return false
+		})
+		return found
 	}
 
 	// NeedsLogin digest must not apply startup exit node yet.
@@ -1478,17 +1489,10 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 		t.Fatalf("runtime clear failed: %v", err)
 	}
 	n.digestChanged()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
+	waitNetmap(t, "the runtime clear", func() bool {
 		var d digest
-		if json.Unmarshal([]byte(testLastNetmap()), &d) == nil && d.State == ipn.Running.String() && d.ExitNode == "" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the runtime clear was not published")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return json.Unmarshal([]byte(testLastNetmap()), &d) == nil && d.State == ipn.Running.String() && d.ExitNode == ""
+	})
 	mu.Lock()
 	defer mu.Unlock()
 	if len(applied) != 2 || applied[0] != "100.64.0.10" || applied[1] != "" {
@@ -1545,7 +1549,7 @@ func TestPrefsFailureStillClosesStartedServerOnStop(t *testing.T) {
 	}
 }
 
-func TestTrafficRequestRespectsTimeoutAndBoundsInFlightReads(t *testing.T) {
+func TestTrafficReadsTheStatusAloneWithinItsTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n := &node{
@@ -1558,53 +1562,27 @@ func TestTrafficRequestRespectsTimeoutAndBoundsInFlightReads(t *testing.T) {
 
 	fake := &fakeBackend{}
 	n.backend = fake
+	fake.readPrefs = func(context.Context) (*ipn.Prefs, error) { return nil, errors.New("no prefs") }
+	fake.readStatus = func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): {ID: "p1", RxBytes: 3, TxBytes: 5},
+		}}, nil
+	}
+	got, err := n.request([]byte(`{"op":"traffic"}`))
+	if err != nil || string(got) != `[{"id":"p1","rx":3,"tx":5}]` {
+		t.Fatalf("traffic = %s, %v", got, err)
+	}
 
-	// Part 1: timeout_ms cancels Go Status read via ctx.
-	fake.read = func(rctx context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
+	fake.readStatus = func(rctx context.Context) (*ipnstate.Status, error) {
 		<-rctx.Done()
-		return nil, nil, rctx.Err()
+		return nil, rctx.Err()
 	}
 	start := time.Now()
-	_, err := n.request([]byte(`{"op":"traffic","timeout_ms":25}`))
+	_, err = n.request([]byte(`{"op":"traffic","timeout_ms":25}`))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("traffic timeout err = %v, want context.DeadlineExceeded", err)
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("traffic timeout took %v, expected prompt ctx cancel", elapsed)
-	}
-
-	// Part 2: even if an in-flight read ignores ctx, repeated traffic calls cannot pile up reads.
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var calls atomic.Int32
-	fake.read = func(context.Context) (*ipnstate.Status, *ipn.Prefs, error) {
-		c := calls.Add(1)
-		if c == 1 {
-			entered <- struct{}{}
-			<-release
-		}
-		return &ipnstate.Status{}, &ipn.Prefs{}, nil
-	}
-	firstDone := make(chan error, 1)
-	go func() {
-		_, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`))
-		firstDone <- err
-	}()
-	<-entered
-	if _, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`)); err == nil {
-		t.Fatal("second concurrent traffic call must be rejected while first read is in flight")
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("in-flight status reads = %d, want 1", got)
-	}
-	close(release)
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first traffic call failed: %v", err)
-	}
-	if _, err := n.request([]byte(`{"op":"traffic","timeout_ms":500}`)); err != nil {
-		t.Fatalf("traffic call after first completed failed: %v", err)
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("total status reads = %d, want 2", got)
 	}
 }

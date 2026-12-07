@@ -4,7 +4,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use concord_common::{BoxStream, ClockOffset};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
-
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::answer::answer;
@@ -41,6 +41,7 @@ pub(super) async fn serve(
     client: BoxStream,
     dest: BoxStream,
     server: &RealityServer,
+    decided: oneshot::Sender<()>,
 ) -> io::Result<ServeOutcome<Tls13Stream>> {
     let (mut client_read, client_write) = split(client);
     let (mut dest_read, mut dest_write) = split(dest);
@@ -56,10 +57,11 @@ pub(super) async fn serve(
             let (client_read, dest_write, hello) = hello?;
             let client = (client_read, client_write);
             let dest = (dest_read, dest_write);
-            return match hello {
-                Some(mirrored) => authenticate(client, dest, mirrored, server).await,
-                None => fall_back(client, dest, Vec::new(), server).await,
+            let Some(mirrored) = hello else {
+                drop(decided);
+                return fall_back(client, dest, Vec::new(), server).await;
             };
+            return authenticate(client, dest, mirrored, server, decided).await;
         }
         read = dest_read.read(&mut buf) => read,
     };
@@ -68,6 +70,7 @@ pub(super) async fn serve(
         .and_then(|read| buf.get(..read))
         .filter(|bytes| !bytes.is_empty())
         .ok_or_else(dest_gone)?;
+    drop(decided);
     let ended = CancellationToken::new();
     let up = async {
         let (mut client_read, mut dest_write, _) = mirror.await?;
@@ -95,11 +98,14 @@ async fn authenticate(
     mut dest: Half<BoxStream>,
     mirrored: MirroredHello,
     server: &RealityServer,
+    decided: oneshot::Sender<()>,
 ) -> io::Result<ServeOutcome<Tls13Stream>> {
-    let Some(hello) = ClientHello::parse(&mirrored.message) else {
-        return fall_back(client, dest, Vec::new(), server).await;
-    };
-    let Some(authenticated) = server.auth.authenticate(&hello, || unix(&server.clock)) else {
+    let let_in = ClientHello::parse(&mirrored.message).and_then(|hello| {
+        let auth_key = server.auth.authenticate(&hello, || unix(&server.clock))?;
+        Some((hello, auth_key))
+    });
+    drop(decided);
+    let Some((hello, auth_key)) = let_in else {
         return fall_back(client, dest, Vec::new(), server).await;
     };
     let mut reader = DestReader::default();
@@ -120,7 +126,7 @@ async fn authenticate(
             DestRead::Refused(Some(saved)) => return fall_back(client, dest, saved, server).await,
         }
     }
-    let answer = answer(&hello, &reader, &authenticated.auth_key, &server.cert)?;
+    let answer = answer(&hello, &reader, &auth_key, &server.cert)?;
     client.1.write_all(&answer.wire).await?;
     client.1.flush().await?;
     let (suite, group) = (answer.suite, answer.group);
@@ -267,7 +273,13 @@ mod tests {
         let (near_client, client) = duplex(1 << 16);
         let (near_dest, dest) = duplex(1 << 16);
         let serve = tokio::spawn(async move {
-            serve(Box::new(near_client), Box::new(near_dest), &server).await
+            serve(
+                Box::new(near_client),
+                Box::new(near_dest),
+                &server,
+                oneshot::channel().0,
+            )
+            .await
         });
         let hello = record(
             CT_HANDSHAKE,
@@ -642,7 +654,13 @@ mod tests {
                 failed: false,
             };
             let handle = tokio::spawn(async move {
-                serve(Box::new(near_client), Box::new(wrapped_dest), &server).await
+                serve(
+                    Box::new(near_client),
+                    Box::new(wrapped_dest),
+                    &server,
+                    oneshot::channel().0,
+                )
+                .await
             });
             let hello = record(
                 CT_HANDSHAKE,

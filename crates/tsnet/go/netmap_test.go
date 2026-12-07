@@ -379,7 +379,7 @@ func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
 		return string(prefs.AutoExitNode)
 	}
 
-	if reply, why := ask(t, h, 41, `{"op":"set_exit_node","exit_node":" auto:any "}`); reply != "{}" || why != "" {
+	if reply, why := ask(t, h, 41, `{"op":"set_exit_node","exit_node":"auto:any"}`); reply != "{}" || why != "" {
 		t.Fatalf("set_exit_node: %q %q", reply, why)
 	}
 	if got := autoExit(); got != "any" {

@@ -247,6 +247,8 @@ impl RuleLoadError {
 /// the apply failure report.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GeoUpdateError {
+    #[error("{}", concord_common::SUPERSEDED)]
+    Superseded,
     #[error("can't download {what}: {source}")]
     Download { what: String, source: ResourceError },
     #[error("can't download {label} database file: no data")]

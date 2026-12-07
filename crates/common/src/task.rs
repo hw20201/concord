@@ -162,7 +162,7 @@ impl Tasks {
     }
 
     /// Spawns a task on this runtime handle without registering it on `self.tracker`, for
-    /// lifecycle switches already serialized by an external guard (such as `InitGuard`).
+    /// lifecycle switches already serialized by an external guard (such as a config lock).
     pub fn spawn_independent<F>(&self, task: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -172,7 +172,7 @@ impl Tasks {
     }
 
     /// Runs blocking work on this runtime's blocking pool without registering it on `self.tracker`,
-    /// for lifecycle switches already serialized by an external guard (such as `InitGuard`).
+    /// for lifecycle switches already serialized by an external guard (such as a config lock).
     pub fn spawn_blocking_independent<F, R>(&self, work: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,

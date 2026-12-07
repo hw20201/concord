@@ -2,10 +2,10 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::header::{CONTENT_ENCODING, HeaderName, TRAILER};
+use http::header::{CONTENT_ENCODING, TRAILER};
 use http::{HeaderMap, HeaderValue};
 
-use crate::body::{BodyState, Coding, Content, ExchangeBody};
+use crate::body::{BodyState, Coding, Content, ExchangeBody, ResumedBody};
 use crate::body_pool::{BodyLease, reserve_charged};
 use crate::exchange::set_length;
 use crate::limits::{BODY_WAIT, ScriptPool};
@@ -52,10 +52,6 @@ impl<'a> BoundedText<'a> {
             max: usize::MAX,
             lease: None,
         }
-    }
-
-    pub(crate) fn remaining(&self) -> usize {
-        self.max.saturating_sub(self.buf.len())
     }
 
     pub(crate) fn ensure_extra(&mut self, extra: usize) -> Result<(), ()> {
@@ -152,106 +148,32 @@ pub(crate) struct RewriteInput {
     pub jq_slots: ScriptPool,
 }
 
-/// Distinguishes streaming bodies whose trailers were never observed from buffered/replaced bodies
-/// whose exact final trailer names (possibly empty) are known.
-#[derive(Default)]
-pub(crate) enum TrailersState {
-    #[default]
-    Unobserved,
-    Known(Vec<HeaderName>),
-}
-
-#[derive(Clone, Copy, Default)]
-enum LengthState {
-    /// The original length header survives unless the outgoing head declares trailers.
-    #[default]
-    Preserve,
-    Exact(u64),
-    Unknown,
-}
-
-impl LengthState {
-    fn with_trailers(self, trailers: &TrailersState, headers: &HeaderMap) -> Self {
-        if matches!(trailers, TrailersState::Unobserved) && headers.contains_key(TRAILER) {
-            Self::Unknown
-        } else {
-            self
-        }
-    }
-}
-
-/// Outbound body framing state applied once by [`finalize_outbound_headers`] after
-/// `remove_hop_by_hop` and all scripts.
-#[derive(Default)]
-pub(crate) struct Framing {
-    pub trailers: TrailersState,
-    length: LengthState,
-    pub locked_encoding: Option<Vec<HeaderValue>>,
-}
-
-impl Framing {
-    pub(crate) fn set_known_body(&mut self, len: u64, trailers: Option<&HeaderMap>) {
-        let names = trailer_names(trailers);
-        self.length = if names.is_empty() {
-            LengthState::Exact(len)
-        } else {
-            LengthState::Unknown
-        };
-        self.trailers = TrailersState::Known(names);
-        self.locked_encoding = None;
-    }
-
-    pub(crate) fn exact_length(&self) -> Option<u64> {
-        match self.length {
-            LengthState::Exact(len) => Some(len),
-            LengthState::Preserve | LengthState::Unknown => None,
-        }
-    }
-
-    pub(crate) fn settle_script_framing(&mut self, headers: &HeaderMap, exact: Option<u64>) {
-        self.length = match self.length.with_trailers(&self.trailers, headers) {
-            LengthState::Preserve => exact.map_or(LengthState::Unknown, LengthState::Exact),
-            length => length,
-        };
-    }
-}
-
-fn trailer_names(trailers: Option<&HeaderMap>) -> Vec<HeaderName> {
-    trailers
-        .map(|map| map.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
-/// Single writer reconciling outbound `Content-Encoding`, `Trailer`, and `Content-Length` with
-/// the actual outbound body frames. Must run once AFTER `remove_hop_by_hop` and all scripts.
-pub(crate) fn finalize_outbound_headers(headers: &mut HeaderMap, meta: &Framing) {
-    if let Some(encoding) = &meta.locked_encoding {
-        headers.remove(CONTENT_ENCODING);
-        for val in encoding {
-            headers.append(CONTENT_ENCODING, val.clone());
-        }
-    }
-    if let TrailersState::Known(names) = &meta.trailers {
+/// Makes `headers` say how `body` goes out. A body read to its end declares by name exactly the
+/// trailers it brought and, without any, states its length when it has one. One still unread
+/// keeps the head it has, less a length beside a declared trailer, and declares none once the
+/// wire has ended without them. The send path runs it after `remove_hop_by_hop`, which may take
+/// a declaration out, and hands the head to [`ExchangeBody::into_body`].
+pub(crate) fn finalize_outbound_headers(headers: &mut HeaderMap, body: &ExchangeBody) {
+    let read = body.trailers();
+    if read.is_some() || body.is_spent() {
         headers.remove(TRAILER);
-        for name in names {
+        for name in read.flatten().into_iter().flat_map(HeaderMap::keys) {
             headers.append(TRAILER, HeaderValue::from_name(name.clone()));
         }
     }
-    let length = match meta.length {
-        LengthState::Preserve => meta.length.with_trailers(&meta.trailers, headers),
-        length => length,
-    };
-    match length {
-        LengthState::Preserve => {}
-        LengthState::Exact(len) => set_length(headers, Some(len)),
-        LengthState::Unknown => set_length(headers, None),
+    if headers.contains_key(TRAILER) {
+        set_length(headers, None);
+    } else if read.is_some() {
+        set_length(headers, body.length());
     }
 }
 
 /// Reads `body` whole and runs all rules off-runtime within `budget`; `true` when a rule
 /// changed it. Any rule overflow, jq concurrency saturation, or timeout discards all partial
 /// rewrites and leaves it [`BodyState::Sealed`]: the original wire bytes, `Content-Encoding`,
-/// length or chunked framing, and trailers go on, in DATA frames that may be joined.
+/// length or chunked framing, and trailers go on, in DATA frames that may be joined. A `Trailer`
+/// declaring fields that never came goes, as do hop-by-hop fields, a `Content-Encoding` that
+/// `Connection` names among them.
 pub(crate) async fn rewrite_body(
     headers: &mut HeaderMap,
     body: &mut ExchangeBody,
@@ -276,8 +198,6 @@ pub(crate) async fn rewrite_body(
     let trailers = trailers.filter(|t| !t.is_empty());
     let length = trailers.is_none().then_some(length).flatten();
     let was_encoded = matches!(content, Content::Encoded { .. });
-    let orig_encoding: Vec<HeaderValue> =
-        headers.get_all(CONTENT_ENCODING).iter().cloned().collect();
     let max_bytes = usize::try_from(input.limit).unwrap_or(0);
     // A run that outlives its budget keeps its share of the quota until it returns; `lease`
     // goes on covering the wire bytes that are sent in its place.
@@ -291,12 +211,6 @@ pub(crate) async fn rewrite_body(
         tasks,
     )
     .await;
-    let names = trailer_names(trailers.as_ref());
-    let replayed = |names, locked_encoding| Framing {
-        trailers: TrailersState::Known(names),
-        length: length.map_or(LengthState::Unknown, LengthState::Exact),
-        locked_encoding,
-    };
     match done {
         Some((RewriteOutcome::Rewritten(data), grown)) => {
             if was_encoded {
@@ -307,7 +221,6 @@ pub(crate) async fn rewrite_body(
             return Ok(true);
         }
         Some((RewriteOutcome::Unchanged(content), grown)) => {
-            body.framing = replayed(names, None);
             body.state = BodyState::Whole {
                 content,
                 trailers,
@@ -316,13 +229,8 @@ pub(crate) async fn rewrite_body(
             };
         }
         Some((RewriteOutcome::Overflow, _)) | None => {
-            body.framing = replayed(names, Some(orig_encoding));
-            body.state = BodyState::Sealed {
-                wire,
-                trailers,
-                length,
-                lease,
-            };
+            let replay = ResumedBody::from_buffered(wire, lease, trailers, length);
+            body.state = BodyState::Sealed(replay);
         }
     }
     Ok(false)

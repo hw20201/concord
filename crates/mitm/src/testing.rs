@@ -334,27 +334,13 @@ impl EventSink for Notices {
     }
 }
 
-pub(crate) fn empty_pin() -> Arc<crate::SnapshotPin> {
-    struct NoFiles;
-    impl crate::FilePinOwner for NoFiles {
-        fn release_files(&self, _files: &[String]) {}
-    }
-    crate::SnapshotPin::new(std::sync::Weak::<NoFiles>::new(), Vec::new())
-}
-
 pub(crate) fn target_from_def(
     def: concord_config::mitm::MitmDef,
     android: bool,
     trust: Arc<TrustStore>,
 ) -> crate::PrepareTarget {
     let limits = crate::resolve_limits(def.limits, android).unwrap();
-    crate::PrepareTarget::from_def(
-        def,
-        limits,
-        trust,
-        empty_pin(),
-        std::collections::HashMap::new(),
-    )
+    crate::PrepareTarget::from_def(def, limits, trust, std::collections::HashMap::new())
 }
 
 /// A section that decrypts `example.test`, with the keys of `extra` added.
@@ -381,6 +367,10 @@ impl Rig {
     pub async fn config(&self, value: serde_json::Value) -> Vec<String> {
         let raw: RawConfig = serde_json::from_value(value).unwrap();
         let def = concord_config::mitm::MitmDef::read(&raw);
+        self.config_def(def).await
+    }
+
+    pub async fn config_def(&self, def: concord_config::mitm::MitmDef) -> Vec<String> {
         let limits = match crate::resolve_limits(def.limits, false) {
             Ok(limits) => limits,
             Err(err) => return vec![err.to_string()],
@@ -393,7 +383,6 @@ impl Rig {
                     def,
                     limits,
                     self.mitm.current_trust(),
-                    empty_pin(),
                     std::collections::HashMap::new(),
                 ),
                 &tasks,
@@ -425,7 +414,6 @@ impl Rig {
                     def,
                     limits,
                     self.mitm.current_trust(),
-                    empty_pin(),
                     std::collections::HashMap::new(),
                 ),
                 &tasks,
@@ -695,4 +683,53 @@ pub(crate) async fn leave_free(
 ) -> crate::body_pool::BodyPermit {
     assert!(concord_test_support::eventually(|| pool.used() == 0).await);
     pool.try_acquire(pool.limit() - free).unwrap()
+}
+
+/// What the engine's own diagnostics have said since a test first asked, on every thread, since a
+/// script speaks from its own. A test looks for markers that are its alone.
+#[derive(Clone, Default)]
+pub(crate) struct Diagnostics(Arc<Mutex<String>>);
+
+impl Diagnostics {
+    pub(crate) fn installed() -> Diagnostics {
+        static SAID: std::sync::LazyLock<Diagnostics> = std::sync::LazyLock::new(|| {
+            let said = Diagnostics::default();
+            tracing::subscriber::set_global_default(said.clone()).unwrap();
+            said
+        });
+        SAID.clone()
+    }
+
+    pub(crate) fn text(&self) -> String {
+        lock(&self.0).clone()
+    }
+}
+
+impl tracing::field::Visit for Diagnostics {
+    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        writeln!(lock(&self.0), "{value:?}").unwrap();
+    }
+}
+
+impl tracing::Subscriber for Diagnostics {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("concord_mitm")
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
 }

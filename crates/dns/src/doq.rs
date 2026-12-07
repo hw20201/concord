@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_quic::TrackedRuntime;
-use concord_tls::TlsOptions;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
-use crate::client::{Client, Params, by_deadline, checked, decode, encode};
+use crate::client::{Client, Params, by_deadline, checked, decode, encode, host_port};
 use crate::dialer::{Connector, Cx};
+use crate::dot::tls_options;
 use crate::shared_dial::SharedDial;
 
 const ALPN: &str = "doq";
@@ -31,13 +31,8 @@ impl DoqClient {
         connector: Arc<Connector>,
         params: &Params<'_>,
     ) -> io::Result<Self> {
-        let options = TlsOptions {
-            skip_cert_verify: params.is_true("skip-cert-verify"),
-            name_cert_verify: params.get("name-cert-verify").map(str::to_string),
-            ..TlsOptions::default()
-        };
         let tls = concord_tls::quic_client_config(
-            &options,
+            &tls_options(params),
             Arc::clone(&connector.shared().trust),
             &[ALPN],
         )
@@ -120,7 +115,7 @@ impl Client for DoqClient {
     }
 
     fn address(&self) -> String {
-        format!("quic://{}:{}", self.host, self.port)
+        format!("quic://{}", host_port(&self.host, self.port))
     }
 
     fn reset(&self) {

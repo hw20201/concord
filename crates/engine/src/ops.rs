@@ -71,7 +71,8 @@ pub(crate) async fn compile_rule_set(
 }
 
 pub(crate) fn read_file(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Failure> {
-    HomeDir::read_scoped(scope, path).map_err(|source| Failure::Open {
+    let limit = concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+    HomeDir::read_scoped(scope, path, limit).map_err(|source| Failure::Open {
         path: path.to_string(),
         source,
     })

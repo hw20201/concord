@@ -16,9 +16,7 @@ use concord_common::xhttp::XhttpServerOptions;
 
 use super::config::{PlacementRole, normalize_path};
 use crate::server::AuthHandle;
-pub(crate) use session::{
-    ChargeError, ConnectError, HttpSession, PacketPushError, PacketUpload, SessionStore,
-};
+pub(crate) use session::{ConnectError, HttpSession, PacketPushError, PacketUpload, SessionStore};
 pub(crate) use stream::XhttpServerStream;
 
 /// A client's session id, the bytes it sent.

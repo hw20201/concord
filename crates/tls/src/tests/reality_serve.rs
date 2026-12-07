@@ -5,6 +5,7 @@ use std::time::Duration;
 use aws_lc_rs::agreement::{self, X25519};
 use aws_lc_rs::rand::fill;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use tokio::sync::oneshot;
 
 use super::support::{Ca, ServerSpec, echo_server, server_config};
 use crate::fingerprints::ClientFingerprint;
@@ -88,7 +89,10 @@ async fn a_reality_client_is_served_past_the_handshake() {
     let (near, far) = duplex(1 << 20);
     let dest = dest(&ca);
     let served = tokio::spawn(async move {
-        let ServeOutcome::Established(mut stream) = server.serve(Box::new(far), dest).await? else {
+        let ServeOutcome::Established(mut stream) = server
+            .serve(Box::new(far), dest, oneshot::channel().0)
+            .await?
+        else {
             panic!("expected established REALITY connection");
         };
         let mut buf = [0; 64];
@@ -125,7 +129,11 @@ async fn a_stranger_reaches_dest_through_the_fallback() {
     let Setup { server, ca, .. } = setup();
     let (near, far) = duplex(1 << 20);
     let dest = dest(&ca);
-    let served = tokio::spawn(async move { server.serve(Box::new(far), dest).await });
+    let served = tokio::spawn(async move {
+        server
+            .serve(Box::new(far), dest, oneshot::channel().0)
+            .await
+    });
     let connector = TlsConnector::new(
         TlsOptions {
             server_name: Some(NAME.into()),

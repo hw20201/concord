@@ -45,10 +45,7 @@ impl Front {
         let xhttp = carriers.xhttp.clone().map(XhttpServer::new);
         let carriers = HttpCarriers {
             ws_path: carriers.ws_path.clone(),
-            grpc_path: carriers
-                .grpc_service_name
-                .as_deref()
-                .map(concord_transport::service_path),
+            grpc_service_name: carriers.grpc_service_name.clone(),
             xhttp,
         };
         let security = match security {
@@ -105,19 +102,19 @@ impl AuthFront {
         src: SocketAddr,
         cx: Arc<InboundCx>,
         then: F,
-    ) where
+    ) -> ServeFuture
+    where
         F: FnOnce(BoxStream, Option<Arc<str>>, Arc<InboundCx>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         match self {
             AuthFront::ShadowTls(shadow) => {
                 shadow.clone().serve(stream, src, cx, then);
+                Box::pin(async {})
             }
-            AuthFront::Jls(jls) => {
-                jls.clone().serve(stream, src, cx, |stream, user, cx| {
-                    then(Box::new(stream), Some(user), cx)
-                });
-            }
+            AuthFront::Jls(jls) => jls.clone().serve(stream, src, cx, |stream, user, cx| {
+                then(Box::new(stream), Some(user), cx)
+            }),
         }
     }
 }
@@ -196,13 +193,15 @@ impl<C: Conn> StreamService for Fronted<C> {
                                 .clone()
                                 .serve(stream, peer.src, cx, move |stream, cx| {
                                     self.tls13(stream, peer, cx, mux)
-                                });
+                                })
+                                .await;
                         }
                         Wrap::WithUser(AuthFront::Jls(jls)) => {
                             jls.clone()
                                 .serve(stream, peer.src, cx, move |stream, _, cx| {
                                     self.tls13(stream, peer, cx, mux)
-                                });
+                                })
+                                .await;
                         }
                     }
                     return;
@@ -308,7 +307,7 @@ pub(super) mod carried_testing {
             security: FrontSecurity::Plain,
             carriers: HttpCarriers {
                 ws_path: None,
-                grpc_path: None,
+                grpc_service_name: None,
                 xhttp: Some(XhttpServer::new(XhttpOptions::default())),
             },
         };

@@ -425,69 +425,100 @@ impl RttEstimator {
 
 #[derive(Default)]
 pub(crate) struct PathResponses {
-    pending: Vec<PathResponse>,
+    records: Vec<PathResponse>,
 }
 
 impl PathResponses {
     pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr) {
-        /// Arbitrary permissive limit to prevent abuse
-        const MAX_PATH_RESPONSES: usize = 16;
-        let response = PathResponse {
-            packet,
-            token,
-            remote,
-        };
-        let existing = self.pending.iter_mut().find(|x| x.remote == remote);
-        if let Some(existing) = existing {
+        let response = Some((packet, token));
+        if let Some(existing) = self.records.iter_mut().find(|x| x.remote == remote) {
             // Update a queued response
-            if existing.packet <= packet {
-                *existing = response;
+            if existing.response.is_none_or(|(queued, _)| queued <= packet) {
+                existing.response = response;
             }
             return;
         }
-        if self.pending.len() < MAX_PATH_RESPONSES {
-            self.pending.push(response);
-        } else {
+        let record = PathResponse {
+            remote,
+            response,
+            allowance: 0,
+        };
+        if !self.insert(record) {
             // We don't expect to ever hit this with well-behaved peers, so we don't bother dropping
             // older challenges.
             trace!("ignoring excessive PATH_CHALLENGE");
         }
     }
 
-    pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr)> {
-        let response = *self.pending.last()?;
-        if response.remote == remote {
-            // We don't bother searching further because we expect that the on-path response will
-            // get drained in the immediate future by a call to `pop_on_path`
-            return None;
+    // Concord: what an address sends pays for what is sent back to it before it is validated (RFC
+    // 9000 §8.2.2), whether or not its challenge has arrived yet.
+    pub(crate) fn on_datagram_received(&mut self, remote: SocketAddr, len: usize) {
+        let allowance = len.saturating_mul(3);
+        match self.records.iter_mut().find(|x| x.remote == remote) {
+            Some(x) => x.allowance = x.allowance.saturating_add(allowance),
+            None => {
+                self.insert(PathResponse {
+                    remote,
+                    response: None,
+                    allowance,
+                });
+            }
         }
-        self.pending.pop();
-        Some((response.token, response.remote))
+    }
+
+    fn insert(&mut self, record: PathResponse) -> bool {
+        /// Arbitrary permissive limit to prevent abuse
+        const MAX_PATH_RESPONSES: usize = 16;
+        if self.records.len() < MAX_PATH_RESPONSES {
+            self.records.push(record);
+        } else if let Some(idle) = self.records.iter_mut().find(|x| x.response.is_none()) {
+            *idle = record;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn on_datagram_sent(&mut self, remote: SocketAddr, len: usize) {
+        if let Some(x) = self.records.iter_mut().find(|x| x.remote == remote) {
+            x.allowance = x.allowance.saturating_sub(len);
+        }
+    }
+
+    /// Returns the token, destination and allowance of a response for another path than `remote`
+    pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr, usize)> {
+        // Concord: search past on-path responses, which wait for as long as the current path is
+        // limited by anti-amplification.
+        self.records
+            .iter_mut()
+            .rev()
+            .filter(|x| x.remote != remote)
+            .find_map(|x| Some((x.response.take()?.1, x.remote, x.allowance)))
     }
 
     pub(crate) fn pop_on_path(&mut self, remote: SocketAddr) -> Option<u64> {
-        let response = *self.pending.last()?;
-        if response.remote != remote {
+        let index = self.records.iter().rposition(|x| x.response.is_some())?;
+        if self.records[index].remote != remote {
             // We don't bother searching further because we expect that the off-path response will
             // get drained in the immediate future by a call to `pop_off_path`
             return None;
         }
-        self.pending.pop();
-        Some(response.token)
+        self.records.remove(index).response.map(|(_, token)| token)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.records.iter().all(|x| x.response.is_none())
     }
 }
 
 #[derive(Copy, Clone)]
 struct PathResponse {
-    /// The packet number the corresponding PATH_CHALLENGE was received in
-    packet: u64,
-    token: u64,
-    /// The address the corresponding PATH_CHALLENGE was received from
+    /// The address the datagrams and the PATH_CHALLENGE came from
     remote: SocketAddr,
+    /// The unanswered PATH_CHALLENGE: the packet number it was received in, and its token
+    response: Option<(u64, u64)>,
+    /// Concord: bytes that may still be sent to `remote` while it is not validated
+    allowance: usize,
 }
 
 /// Summary statistics of packets that have been sent on a particular path, but which have not yet

@@ -219,6 +219,65 @@ async fn an_http_provider_reports_every_fetch_whatever_started_it() {
 }
 
 #[tokio::test]
+async fn an_unchanged_body_rewrites_a_cache_that_differs_from_what_is_published() {
+    let rig = Rig::new(HTTP_PROVIDER);
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &list(&["n1"]));
+    let provider = rig.out.provider("p").unwrap();
+    provider.update().await.unwrap();
+    write_file(&rig, &list(&["stale"]));
+    provider.update().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(provider.path()).unwrap(),
+        list(&["n1"])
+    );
+}
+
+#[tokio::test]
+async fn a_node_that_fails_to_parse_reports_its_field_and_reason_but_not_the_value() {
+    concord_test_support::in_test_process(
+        "tests::providers::a_node_that_fails_to_parse_reports_its_field_and_reason_but_not_the_value",
+        exercise_parse_error_with_a_secret(),
+    )
+    .await;
+}
+
+async fn exercise_parse_error_with_a_secret() {
+    let warns = WarnCapture::default();
+    tracing::subscriber::set_global_default(warns.clone()).unwrap();
+    let rig = Rig::new(HTTP_PROVIDER);
+    rig.fetcher.serve_with(
+        "http://sub.test/list",
+        200,
+        &[],
+        "proxies:\n  - {name: n, type: ss, server: a.test, port: 1, cipher: aes-128-gcm, \
+         password: hunter2-pw, plugin: obfs, plugin-opts: {mode: hunter2-pw}}\n",
+    );
+    let provider = rig.out.provider("p").unwrap();
+    let api = provider.update().await.unwrap_err().to_string();
+    provider.update_with_log().await;
+    let event = phases(&rig)
+        .into_iter()
+        .find_map(|phase| match phase {
+            ResourcePhase::Failed(message) => Some(message.to_string()),
+            _ => None,
+        })
+        .expect("a failed phase");
+    let log = warns
+        .messages()
+        .into_iter()
+        .find(|message| message.contains("pull error"))
+        .expect("a logged pull error");
+    for text in [api, event, log] {
+        assert!(!text.contains("hunter2-pw"), "{text}");
+        assert!(
+            text.contains("proxy 0") && text.contains("'plugin-opts.mode': obfs mode error"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_inline_provider_is_ready_at_build_and_takes_no_side_load() {
     let rig = Rig::new(
         "proxy-providers:
@@ -292,6 +351,10 @@ async fn bad_content_is_refused_and_the_old_nodes_stay() {
     let err = provider.side_load(b"proxies: []").await.unwrap_err();
     assert!(matches!(err, ProviderError::Content(_)), "{err}");
     assert_eq!(names(&rig, "g"), ["n1"]);
+    assert_eq!(
+        std::fs::read_to_string(provider.path()).unwrap(),
+        list(&["n1"])
+    );
 }
 
 #[tokio::test]
@@ -761,7 +824,7 @@ async fn exercise_oversized_cache_warning() {
     assert_eq!(names(&rig, "g"), ["from-http"]);
     assert!(
         warns.messages().iter().any(|m| {
-            m.contains("local cache unreadable") && m.contains(&DEFAULT_RESOURCE_LIMIT.to_string())
+            m.contains("local cache unusable") && m.contains(&DEFAULT_RESOURCE_LIMIT.to_string())
         }),
         "expected oversized cache warning, got {:?}",
         warns.messages()
@@ -790,7 +853,7 @@ async fn exercise_bad_cache_warning() {
         warns
             .messages()
             .iter()
-            .filter(|m| m.contains("[Provider] p read local file:"))
+            .filter(|m| m.contains("[Provider] p local cache unusable"))
             .count(),
         1,
         "{:?}",
@@ -1081,10 +1144,41 @@ fn proxy_provider_file_and_initial_reads_do_not_regress_concurrent_side_load() {
             assert_eq!(
                 provider.version(),
                 ver,
-                "is_initial={is_initial}: cached hash must remain md5(B)"
+                "is_initial={is_initial}: cached digest must remain B's"
             );
         });
     }
+}
+
+#[tokio::test]
+async fn a_scheduled_pull_is_left_out_while_a_manual_update_runs() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let (entered_f, release_f) = (entered.clone(), release.clone());
+    let rig = Rig::with_factory(HTTP_PROVIDER, move |book| {
+        Arc::new(PauseFactory {
+            inner: FakeFactory { book },
+            pause_name: "n1",
+            entered: entered_f,
+            release: release_f,
+        })
+    });
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &list(&["n1"]));
+    let provider = rig.out.provider("p").unwrap().clone();
+    let manual = tokio::spawn({
+        let provider = provider.clone();
+        async move { provider.update().await }
+    });
+    entered.notified().await;
+
+    let scheduled = tokio::time::timeout(Duration::from_secs(5), provider.scheduled_pull()).await;
+    // Released before asserting: a failure would otherwise wait on the paused build for ever.
+    *lock(&release.0) = true;
+    release.1.notify_all();
+    manual.await.unwrap().unwrap();
+    assert!(matches!(scheduled, Ok(false)), "{scheduled:?}");
+    assert_eq!(lock(&rig.fetcher.requests).len(), 1);
 }
 
 #[tokio::test]

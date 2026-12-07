@@ -87,12 +87,17 @@ Share links use a compact host and port:
 
 ```text
 nowhere://KEY@HOST:PORT
-nowhere://KEY@HOST:PORT?net=udp&morph=1&grade=core&cipher=aes#NAME
+nowhere://KEY@HOST:PORT?net=udp#NAME
+nowhere://KEY@HOST:PORT?grade=full&cipher=chacha#NAME
 ```
 
 Share links do not accept carrier paths. Use a concrete DNS name, IPv4 address
 or bracketed IPv6 address. A display name as `#NAME` is recommended.
 Percent-encode spaces and reserved characters in names.
+
+Omit parameters that use their defaults. Leave out the `?` when there are
+no query parameters. With Morph disabled, share links need only `morph=0`
+and the carrier if it differs from the default.
 
 Optional parameters:
 
@@ -100,12 +105,12 @@ Optional parameters:
 |---|---|---|---|
 | `net` | `tcp` or `udp` | `tcp` | Client carrier: TLS or QUIC |
 | `morph` | `0` or `1` | `1` | Morph enable switch. Peers must agree. |
-| `grade` | `full` or `core` | `full` | [Masking grade](grade.md#configuration) for enabled Morph |
-| `cipher` | `chacha` or `aes` | `chacha` | [Masking algorithm](cipher.md) for enabled Morph |
+| `grade` | `full` or `core` | `core` | [Masking grade](grade.md#configuration) for enabled Morph |
+| `cipher` | `chacha` or `aes` | `aes` | [Masking algorithm](cipher.md) for enabled Morph |
 
-The `fingerprint` command additionally accepts `sni` and requires an explicit
-`morph=0` or `morph=1`. Match Portal's switch and, when enabled, its Grade
-and Cipher. Inspection uses TCP/TLS even when the link specifies `net=udp`.
+The `fingerprint` command uses the defaults above and additionally accepts
+`sni`. Match Portal's Morph switch and, when enabled, its Grade and Cipher.
+Inspection uses TCP/TLS even when the link specifies `net=udp`.
 With Morph enabled, inspection validates `NOW_MORPH_TCP_PRELUDE`. See
 [Operations](operations.md#diagnose-target-setup). Client applications define
 their own support for additional share-link parameters.
@@ -128,8 +133,8 @@ Portal listens on `ENDPOINT` and uses one fixed `out` for all Flows.
 | `dial4` | IPv4 literal or `auto` | `auto` | IPv4 outbound source binding |
 | `dial6` | IPv6 literal or `auto` | `auto` | IPv6 outbound source binding; IPv4-mapped addresses are invalid |
 | `morph` | `0` or `1` | `1` | Morph enable switch. Peers must agree. |
-| `grade` | `full` or `core` | `full` | [Masking grade](grade.md#configuration) for enabled Morph |
-| `cipher` | `chacha` or `aes` | `chacha` | [Masking algorithm](cipher.md) for enabled Morph |
+| `grade` | `full` or `core` | `core` | [Masking grade](grade.md#configuration) for enabled Morph |
+| `cipher` | `chacha` or `aes` | `aes` | [Masking algorithm](cipher.md) for enabled Morph |
 | `rate` | `0..=2147483647` Mbps | `0` | Vector-to-Target upload limit; `0` disables it |
 | `etar` | `0..=2147483647` Mbps | `0` | Target-to-Vector download limit; `0` disables it |
 
@@ -140,9 +145,10 @@ behavior.
 ### Target source selection
 
 `dial` is mutually exclusive with `dial4` and `dial6`. In the family-specific
-form, an omitted family uses `auto`. Explicit source binding errors fail the
-dial; they do not trigger an unbound retry. Portal applies these settings to
-its own outbound work, including connections to a SOCKS5 upstream.
+form, an omitted family uses `auto`. An outbound socket with an explicit
+source uses that address. A bind failure makes that source unavailable.
+Direct UDP setup succeeds with at least one bound family. Portal applies the
+dial policy to its outbound sockets, including connections to a SOCKS5 upstream.
 
 A SOCKS5 upstream must support UDP ASSOCIATE to carry UDP Flows. Failure to
 establish that association fails the affected Flow.
@@ -174,8 +180,8 @@ Vector connects to Portal over the carrier selected by `ENDPOINT`.
 | `sni` | ASCII DNS name, empty or `none` | Endpoint host | Verified server name; empty or `none` uses the host |
 | `pin` | 64 lowercase hexadecimal characters, empty or `none` | System CA and hostname verification | Exact certificate SHA-256; empty or `none` uses normal verification |
 | `morph` | `0` or `1` | `1` | Morph enable switch. Peers must agree. |
-| `grade` | `full` or `core` | `full` | [Masking grade](grade.md#configuration) for enabled Morph |
-| `cipher` | `chacha` or `aes` | `chacha` | [Masking algorithm](cipher.md) for enabled Morph |
+| `grade` | `full` or `core` | `core` | [Masking grade](grade.md#configuration) for enabled Morph |
+| `cipher` | `chacha` or `aes` | `aes` | [Masking algorithm](cipher.md) for enabled Morph |
 | `rate` | `0..=2147483647` Mbps | `0` | Vector-to-Target upload limit; `0` disables it |
 | `etar` | `0..=2147483647` Mbps | `0` | Target-to-Vector download limit; `0` disables it |
 
@@ -186,12 +192,12 @@ of which transport peer establishes the connection.
 
 ### SOCKS5 ingress
 
-Vector supports SOCKS5 CONNECT and UDP ASSOCIATE; BIND is unsupported. It drops
-SOCKS UDP packets with a nonzero fragmentation field. A UDP association uses a
-separate ephemeral UDP socket and remains tied to its TCP control connection.
-The requested UDP source must be an unspecified IP or the TCP peer's IP; a
-domain source constraint is unsupported. If the request does not specify a
-port, the first accepted UDP packet selects the source port for that association.
+Vector supports SOCKS5 CONNECT and UDP ASSOCIATE. It drops SOCKS UDP packets
+with a nonzero fragmentation field. Each association owns an ephemeral UDP
+socket tied to its TCP control connection and carries up to one active NW3
+UDP Flow. The requested UDP source address must be an unspecified IP or the
+TCP peer's IP. An association with no requested port uses the source port of
+its first accepted datagram.
 
 Without `USER:PASS@`, the listener accepts unauthenticated SOCKS5 clients. SOCKS5
 credentials and traffic on this application-to-Vector hop are not encrypted by
@@ -215,8 +221,8 @@ target access. The `HOST:PORT` shorthand selects QUIC.
 | `dial4` | IPv4 literal or `auto` | `auto` | IPv4 target source binding |
 | `dial6` | IPv6 literal or `auto` | `auto` | IPv6 target source binding; IPv4-mapped addresses are invalid |
 | `morph` | `0` or `1` | `1` | Morph enable switch. Peers must agree. |
-| `grade` | `full` or `core` | `full` | [Masking grade](grade.md#configuration) for enabled Morph |
-| `cipher` | `chacha` or `aes` | `chacha` | [Masking algorithm](cipher.md) for enabled Morph |
+| `grade` | `full` or `core` | `core` | [Masking grade](grade.md#configuration) for enabled Morph |
+| `cipher` | `chacha` or `aes` | `aes` | [Masking algorithm](cipher.md) for enabled Morph |
 | `rate` | `0..=2147483647` Mbps | `0` | Vector-to-Target upload limit; `0` disables it |
 | `etar` | `0..=2147483647` Mbps | `0` | Target-to-Vector download limit; `0` disables it |
 
@@ -251,18 +257,18 @@ A dash means that the role does not recognize the parameter.
 | `dial4` | IPv4 literal, `auto` | `auto` | Yes | — | Yes |
 | `dial6` | IPv6 literal, `auto` | `auto` | Yes | — | Yes |
 | `morph` | `0`, `1` | `1` | Yes | Yes | Yes |
-| `grade` | `full`, `core` | `full` | Yes | Yes | Yes |
-| `cipher` | `chacha`, `aes` | `chacha` | Yes | Yes | Yes |
+| `grade` | `full`, `core` | `core` | Yes | Yes | Yes |
+| `cipher` | `chacha`, `aes` | `aes` | Yes | Yes | Yes |
 | `rate` | `0..=2147483647` Mbps | `0` | Yes | Yes | Yes |
 | `etar` | `0..=2147483647` Mbps | `0` | Yes | Yes | Yes |
 
 ## Rate limits
 
-Each role applies `rate` and `etar` to the aggregate business payload it
-handles across its TCP and UDP Flows. Values are decimal megabits per second;
-`0` disables the corresponding limit. Each service has its own limits, so a
-Flow passing through Vector, Portal and Egress can encounter limits at each hop.
-These limits do not account for transport headers, encryption or retransmissions.
+Each role applies `rate` and `etar` to the aggregate bytes it handles across
+its Flows. TCP counts payload bytes. UDP counts the encoded address plus the
+payload. Values are decimal megabits per second. A value of `0` disables the
+corresponding limit. Each service applies its own limits. Carrier framing,
+SOCKS relay prefixes, encryption overhead and retransmissions are excluded.
 
 ## Runtime environment
 
@@ -278,7 +284,8 @@ Only unset variables use defaults.
 including TLS-only configurations. It accepts positive integer byte counts up to
 the smaller of `Semaphore::MAX_PERMITS` and `u32::MAX`. The saved value bounds each
 QUIC connection's UDP queue and reassembly reservations, and Vector's separate
-local UDP queue budget. Invalid values fail startup with the variable name.
+budget for local UDP packets. Both budgets account for the encoded address
+and payload. Invalid values fail startup with the variable name.
 `NOW_TCP_DATA_BUF_SIZE` is likewise validated at startup by all three roles and
 must be in `1..=isize::MAX`. `NOW_PORTAL_TLS_IDLE_MAX` is validated by Portal
 and Egress, including configurations that do not use TLS Egress registrations.
@@ -286,7 +293,8 @@ and Egress, including configurations that do not use TLS Egress registrations.
 | Variable | Default | Purpose |
 |---|---|---|
 | `NOW_TCP_DATA_BUF_SIZE` | `32768` | TCP copy buffer bytes |
-| `NOW_TCP_DIAL_TIMEOUT`, `NOW_UDP_DIAL_TIMEOUT` | `15s` | Target dial limits |
+| `NOW_TCP_DIAL_TIMEOUT` | `15s` | TCP target dial limit |
+| `NOW_UDP_DIAL_TIMEOUT` | `15s` | SOCKS UDP Association setup and per-datagram Direct send limit, including any DNS lookup |
 | `NOW_HANDSHAKE_TIMEOUT` | Shared Key-derived `3s`–`30s` | Transport/authentication limit |
 | `NOW_FLOW_SETUP_TIMEOUT` | `20s` | Complete Flow setup operation deadline |
 | `NOW_TCP_READ_TIMEOUT` | `30s` | TCP half-close completion limit |

@@ -30,7 +30,7 @@ fn opts(mode: &str) -> XhttpServerOptions {
 fn carriers(server: Arc<XhttpServer>) -> HttpCarriers {
     HttpCarriers {
         ws_path: None,
-        grpc_path: None,
+        grpc_service_name: None,
         xhttp: Some(server),
     }
 }
@@ -399,7 +399,7 @@ async fn client_and_server_round_trip_all_modes_over_h2_and_h1() {
         };
 
         let client = XhttpClient::new(c_opts, dial, None, tasks.clone()).unwrap();
-        let mut client_stream = client.dial().await.unwrap();
+        let mut client_stream = client.dial(&Default::default()).await.unwrap();
         let payload = vec![0x5a; 32 * 1024];
         let payload_copy = payload.clone();
         let echo = tokio::spawn(async move {
@@ -428,7 +428,7 @@ async fn xhttp_coexists_with_ws_on_h1_and_grpc_on_h2() {
     let server = XhttpServer::new(opts("auto"));
     let both = HttpCarriers {
         ws_path: Some("/ws".into()),
-        grpc_path: Some(crate::gun::service_path("svc")),
+        grpc_service_name: Some("svc".to_owned()),
         xhttp: Some(server),
     };
     assert_eq!(both.alpn(), vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
@@ -528,27 +528,6 @@ async fn a_connected_and_authenticated_orphan_outlives_its_deadline() {
     assert!(!session.queue.closed_token().is_cancelled());
     upload(1).await.unwrap();
     assert_eq!(server.session_count(), 1);
-}
-
-#[tokio::test]
-async fn an_upload_that_outgrows_its_reservation_after_authentication_settles_nothing() {
-    let server = XhttpServer::new(opts("packet-up"));
-    let tasks = Tasks::current(Default::default(), Default::default());
-    let mut upload = server
-        .store
-        .begin_packet_up(
-            b"late"[..].into(),
-            PRE_AUTH_SESSION_OVERHEAD,
-            [Vec::new(), Vec::new()],
-            0,
-            &tasks,
-        )
-        .unwrap();
-    let session = server.store.connect(b"late"[..].into()).unwrap();
-    server.auth_handle(&session).mark_authenticated();
-    upload.append(&[0; 2 * PRE_AUTH_SESSION_OVERHEAD]).unwrap();
-    upload.push(0).await.unwrap();
-    assert_eq!(server.pre_auth_snapshot(), (0, 0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -702,7 +681,7 @@ async fn pre_auth_fifo_eviction_never_returns_503_and_auth_releases_budget() {
     let (sta, _ca) = ha.await.unwrap();
     assert_eq!(sta, 200);
     let (mut atk_stream, _atk_auth) = rx.recv().await.unwrap();
-    // s2 was evicted; legit & atk remain in pre-auth; orphan_expiries is now 0!
+    // s2 was evicted; legit & atk remain in pre-auth; no download is still awaited.
     assert_eq!(server.pre_auth_snapshot().0, 2);
     assert_eq!(server.pre_auth_snapshot().2, 0);
 
@@ -772,21 +751,26 @@ async fn removed_packet_upload_uses_the_original_sessions_authentication() {
         if authenticated {
             server.auth_handle(&session).mark_authenticated();
         }
+        let before = server.pre_auth_snapshot().1;
         let mut upload = server
             .store
             .begin_packet_up(
                 b"old"[..].into(),
                 PRE_AUTH_SESSION_OVERHEAD,
                 Default::default(),
-                0,
+                4,
                 &tasks,
             )
             .unwrap();
-        let before = server.pre_auth_snapshot().1;
-        upload.append(b"data").unwrap();
+        upload.append(b"data");
         assert_eq!(
             server.pre_auth_snapshot().1,
-            before + if authenticated { 0 } else { 4 }
+            before
+                + if authenticated {
+                    0
+                } else {
+                    PRE_AUTH_SESSION_OVERHEAD + 4
+                }
         );
         server.store.delete_if_same(&session);
         let response = finish_packet_up(upload, 0, Vec::new()).await;
@@ -807,7 +791,7 @@ async fn an_evicted_upload_and_auth_handle_cannot_touch_a_recreated_session() {
     let sid = Arc::<[u8]>::from(&b"same"[..]);
     let old = server.store.connect(sid.clone()).unwrap();
     let auth = server.auth_handle(&old);
-    let mut stale = server
+    let stale = server
         .store
         .begin_packet_up(
             sid.clone(),
@@ -822,8 +806,7 @@ async fn an_evicted_upload_and_auth_handle_cannot_touch_a_recreated_session() {
     let replacement = server.store.connect(sid).unwrap();
     let before = server.pre_auth_snapshot();
     auth.mark_authenticated();
-    assert_eq!(stale.append(b"x"), Err(super::ChargeError::Evicted));
-    drop(stale);
+    assert_eq!(stale.push(0).await, Err(super::PacketPushError::Evicted));
     server.store.delete_if_same(&old);
 
     assert_eq!(server.pre_auth_snapshot(), before);
@@ -891,6 +874,22 @@ async fn failed_uploads_refund_their_bytes_and_leave_the_orphan_to_expire() {
         Some(super::ConnectError::AlreadyConnected)
     );
     assert!(!connected.queue.closed_token().is_cancelled());
+}
+
+#[tokio::test]
+async fn a_header_payload_past_the_post_limit_returns_413_without_a_session() {
+    let mut o = opts("packet-up");
+    o.uplink_data_placement = "header".into();
+    o.uplink_data_key = "X-Data".into();
+    o.sc_max_each_post_bytes = post_limit(8);
+    let server = XhttpServer::new(o);
+    let tasks = Tasks::current(Default::default(), Default::default());
+    let on_stream: OnStream = Arc::new(|_, _| {});
+
+    // Nine bytes, in an encoding short enough to be decoded.
+    let req = b"POST /xh/shdr/0 HTTP/1.1\r\nHost: x\r\nReferer: https://x/xh/?x_padding=XXXXXXXXXXXX\r\nX-Data-0: MDEyMzQ1Njc4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert_eq!(send_h1(&server, &tasks, &on_stream, req).await.0, 413);
+    assert_eq!(server.pre_auth_snapshot(), (0, 0, 0));
 }
 
 #[tokio::test]
@@ -1658,18 +1657,19 @@ async fn h2_in_flight_packet_up_streams_respect_pre_auth_byte_budget() {
     assert_eq!(server.pre_auth_snapshot(), (0, 0, 0));
     drop((known_stream, get_response));
 
-    // The two partial request bodies are still charged before either POST completes.
-    let open_post = |send_req: &mut h2::client::SendRequest<Bytes>, uri: &str| {
+    // Both declared lengths stay charged while neither POST completes.
+    let open_post = |send_req: &mut h2::client::SendRequest<Bytes>, uri: &str, length: usize| {
         let req = http::Request::builder()
             .method("POST")
             .uri(uri)
             .header("referer", "https://x/xh/?x_padding=XXXXXXXXXXXX")
+            .header("content-length", length)
             .body(())
             .unwrap();
         send_req.send_request(req, false).unwrap()
     };
-    let (resp1, mut send1) = open_post(&mut send_req, "https://x/xh/u1/0");
-    let (resp2, mut send2) = open_post(&mut send_req, "https://x/xh/u2/0");
+    let (resp1, mut send1) = open_post(&mut send_req, "https://x/xh/u1/0", 6000);
+    let (resp2, mut send2) = open_post(&mut send_req, "https://x/xh/u2/0", 6000);
     send1
         .send_data(Bytes::from(vec![b'1'; 6000]), false)
         .unwrap();
@@ -1723,7 +1723,7 @@ async fn h2_in_flight_packet_up_streams_respect_pre_auth_byte_budget() {
 
     // Already-authenticated session bypasses the in-flight pre-auth byte cap (> limit).
     auth_handle.mark_authenticated();
-    let (resp_ap, mut send_ap) = open_post(&mut send_req, "https://x/xh/auth1/0");
+    let (resp_ap, mut send_ap) = open_post(&mut send_req, "https://x/xh/auth1/0", 20_000);
     send_ap
         .send_data(Bytes::from(vec![b'k'; 20_000]), true)
         .unwrap();
@@ -1768,12 +1768,12 @@ async fn h1_multi_conn_slow_packet_up_posts_respect_pre_auth_byte_budget() {
         })
     };
     c1.write_all(
-        b"POST /xh/h1a/0 HTTP/1.1\r\nHost: x\r\nReferer: https://x/xh/?x_padding=XXXXXXXXXXXX\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1770\r\n",
+        b"POST /xh/h1a/0 HTTP/1.1\r\nHost: x\r\nReferer: https://x/xh/?x_padding=XXXXXXXXXXXX\r\nContent-Length: 7000\r\nConnection: close\r\n\r\n",
     )
     .await
     .unwrap();
     c1.write_all(&vec![b'a'; 6000]).await.unwrap();
-    let min_first = PRE_AUTH_SESSION_OVERHEAD * 2 + 6000;
+    let min_first = PRE_AUTH_SESSION_OVERHEAD * 2 + 7000;
     assert!(wait_for_pre_auth_bytes(&server, |bytes| bytes >= min_first).await <= limit);
 
     // Second slow H1 POST pushes 8000 B -> evicts oldest (h1a) FIFO, closes h1a without 500,
@@ -1838,6 +1838,7 @@ async fn large_origin_and_large_sid_zero_byte_streams_accounted_in_budget() {
         .uri(format!("https://x/xh/{big_sid_1}/0"))
         .header("referer", "https://x/xh/?x_padding=XXXXXXXXXXXX")
         .header("origin", &valid_origin)
+        .header("content-length", 1)
         .body(())
         .unwrap();
     let (resp1, _send1) = send_req.send_request(req1, false).unwrap();
@@ -1854,6 +1855,7 @@ async fn large_origin_and_large_sid_zero_byte_streams_accounted_in_budget() {
         .uri(format!("https://x/xh/{big_sid_2}/0"))
         .header("referer", "https://x/xh/?x_padding=XXXXXXXXXXXX")
         .header("origin", &valid_origin)
+        .header("content-length", 1)
         .body(())
         .unwrap();
     let (resp2, mut send2) = send_req.send_request(req2, false).unwrap();
@@ -2227,6 +2229,50 @@ async fn h1_stream_one_dates_the_final_head_after_continue() {
         date == before || date == after,
         "unexpected final Date: {date}"
     );
+}
+
+const EXPECTING_UPLOADS: [&[u8]; 2] = [
+    b"POST /xh/held/0 HTTP/1.1\r\nHost: x\r\nReferer: https://x/xh/?x_padding=XXXXXXXXXXXX\r\nExpect: 100-continue\r\nContent-Length: 8\r\n\r\n",
+    b"POST /xh/held HTTP/1.1\r\nHost: x\r\nReferer: https://x/xh/?x_padding=XXXXXXXXXXXX\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n",
+];
+
+#[tokio::test]
+async fn an_upload_is_charged_while_its_100_continue_is_blocked() {
+    for request in EXPECTING_UPLOADS {
+        let server = XhttpServer::with_pre_auth_limit(opts("auto"), 6_000);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        // The peer never reads, so the interim reply stops after eight bytes.
+        let (mut peer, stream) = duplex(8);
+        let writing = tokio::spawn(async move {
+            peer.write_all(request).await.unwrap();
+            peer
+        });
+        accept(
+            Box::new(stream),
+            &carriers(server.clone()),
+            &tasks,
+            Arc::new(|_, _| {}),
+        )
+        .await
+        .unwrap();
+        let mut peer = writing.await.unwrap();
+        wait_for_pre_auth_bytes(&server, |bytes| bytes >= PRE_AUTH_SESSION_OVERHEAD).await;
+
+        server.store.connect(vec![b'n'; 3_900].into()).unwrap();
+        // The evicted upload gives up the blocked write and the connection with it.
+        let sent = tokio::time::timeout(Duration::from_secs(2), peer.write_all(&[0; 64])).await;
+        assert!(matches!(sent, Ok(Err(_))), "{sent:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_upload_is_not_told_to_continue() {
+    for request in EXPECTING_UPLOADS {
+        let server = XhttpServer::with_pre_auth_limit(opts("auto"), 100);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let on_stream: OnStream = Arc::new(|_, _| {});
+        assert_eq!(send_h1(&server, &tasks, &on_stream, request).await.0, 500);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2964,4 +3010,28 @@ async fn a_refused_upload_sends_head_no_body() {
     client.read_to_string(&mut reply).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 500 "), "{reply}");
     assert_eq!(reply.find("\r\n\r\n"), Some(reply.len() - 4), "{reply}");
+}
+
+#[tokio::test]
+async fn an_upload_of_unknown_length_reserves_the_whole_post_before_its_body() {
+    let mut o = opts("packet-up");
+    o.sc_max_each_post_bytes = post_limit(5_000);
+    let server = XhttpServer::new(o);
+    let tasks = Tasks::current(Default::default(), Default::default());
+    let on_stream: OnStream = Arc::new(|_, _| {});
+    let (mut client, srv) = duplex(1 << 16);
+    client
+        .write_all(b"POST /xh/chunked/0 HTTP/1.1\r\nHost: x\r\nReferer: https://x/xh/?x_padding=XXXXXXXXXXXX\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    accept(Box::new(srv), &carriers(server.clone()), &tasks, on_stream)
+        .await
+        .unwrap();
+    let reserved = wait_for_pre_auth_bytes(&server, |bytes| bytes >= 5_000).await;
+
+    client.write_all(b"2\r\nhi\r\n0\r\n\r\n").await.unwrap();
+    assert_eq!(read_h1_response(&mut client).await.0, 200);
+    let stored = PRE_AUTH_SESSION_OVERHEAD + "chunked".len() + 2;
+    assert_eq!(server.pre_auth_snapshot().1, stored);
+    assert!(reserved >= stored - 2 + 5_000);
 }

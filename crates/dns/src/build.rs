@@ -10,7 +10,7 @@ use concord_config::dns::{
 };
 use concord_config::hosts::HostsConfig;
 
-use crate::client::{ClientRef, DisableTypes, EcsClient, Params, RcodeClient};
+use crate::client::{ClientRef, DisableTypes, EcsClient, Params, RcodeClient, host_port};
 use crate::dialer::{Connector, Shared, Via};
 use crate::doh::{DohClient, DohTarget};
 use crate::doh3::{Doh3Client, PreferH3Client};
@@ -34,6 +34,13 @@ fn wrapper_only(key: &str) -> bool {
         key,
         "ecs" | "ecs-override" | "disable-ipv4" | "disable-ipv6"
     ) || key.starts_with("disable-qtype-")
+}
+
+/// A client that could not be built, named by the transport the entry was read as: the entry
+/// itself may carry an access token in its path.
+fn unbuilt(scheme: &str, up: &Upstream, err: std::io::Error) -> DnsError {
+    let at = host_port(&up.host, up.port);
+    DnsError::config(format!("{scheme}://{at}: {err}"))
 }
 
 struct Builder<'a> {
@@ -71,7 +78,6 @@ impl Builder<'_> {
             self.bootstrap.clone(),
         ));
         let params = Params(up);
-        let io = |err: std::io::Error| DnsError::config(format!("{}: {err}", up.text));
         let client: ClientRef = match &up.scheme {
             UpstreamScheme::Udp => Arc::new(PlainClient::new(
                 Transport::Udp,
@@ -85,9 +91,10 @@ impl Builder<'_> {
                 up.port,
                 connector,
             )),
-            UpstreamScheme::Tls => {
-                Arc::new(DotClient::new(up.host.clone(), up.port, connector, &params).map_err(io)?)
-            }
+            UpstreamScheme::Tls => Arc::new(
+                DotClient::new(up.host.clone(), up.port, connector, &params)
+                    .map_err(|err| unbuilt("tls", up, err))?,
+            ),
             UpstreamScheme::Https | UpstreamScheme::Http => {
                 let secure = up.scheme == UpstreamScheme::Https;
                 let target = DohTarget {
@@ -96,6 +103,8 @@ impl Builder<'_> {
                     port: up.port,
                     path: up.path.clone(),
                 };
+                let scheme = target.scheme();
+                let failed = |err| unbuilt(scheme, up, err);
                 let h3_only = secure && params.is_true("h3");
                 let h3_target = || DohTarget {
                     secure,
@@ -104,23 +113,24 @@ impl Builder<'_> {
                     path: target.path.clone(),
                 };
                 if h3_only {
-                    Arc::new(Doh3Client::new(target, connector, &params).map_err(io)?)
+                    Arc::new(Doh3Client::new(target, connector, &params).map_err(failed)?)
                 } else if secure && self.prefer_h3 {
                     let h3 = Arc::new(
                         Doh3Client::new(h3_target(), Arc::clone(&connector), &params)
-                            .map_err(io)?,
+                            .map_err(failed)?,
                     );
-                    let h2 = Arc::new(DohClient::new(target, connector, &params).map_err(io)?);
+                    let h2 = Arc::new(DohClient::new(target, connector, &params).map_err(failed)?);
                     Arc::new(PreferH3Client::new(h3, h2))
                 } else {
-                    Arc::new(DohClient::new(target, connector, &params).map_err(io)?)
+                    Arc::new(DohClient::new(target, connector, &params).map_err(failed)?)
                 }
             }
             UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(&self.system_client),
             UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
-            UpstreamScheme::Quic => {
-                Arc::new(DoqClient::new(up.host.clone(), up.port, connector, &params).map_err(io)?)
-            }
+            UpstreamScheme::Quic => Arc::new(
+                DoqClient::new(up.host.clone(), up.port, connector, &params)
+                    .map_err(|err| unbuilt("quic", up, err))?,
+            ),
         };
         self.raw.insert(key, Arc::clone(&client));
         self.all.push(Arc::clone(&client));
@@ -276,11 +286,15 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
     ) -> Result<Arc<Self>, DnsError> {
+        let system = Arc::new(SystemServers::new(deps.platform.clone()));
         let own = match &deps.mesh {
-            Some(_) => Some(Self::assemble(config, hosts, deps.for_own_lookups(), None)?),
+            Some(_) => {
+                let own = deps.for_own_lookups();
+                Some(Self::assemble(config, hosts, own, None, system.clone())?)
+            }
             None => None,
         };
-        Self::assemble(config, hosts, deps, own)
+        Self::assemble(config, hosts, deps, own, system)
     }
 
     fn assemble(
@@ -288,10 +302,10 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
         own: Option<Arc<Self>>,
+        system: Arc<SystemServers>,
     ) -> Result<Arc<Self>, DnsError> {
         let shared = Arc::new(Shared::of(&deps));
         let tasks = shared.tasks.clone();
-        let system = Arc::new(SystemServers::new(deps.platform));
         let default_ns = if config.enable {
             Vec::new()
         } else {

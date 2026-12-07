@@ -235,10 +235,10 @@ impl PacketBuilder {
         self,
         now: Instant,
         conn: &mut Connection,
-        sent: Option<SentFrames>,
+        sent: SentFrames,
         buffer: &mut Vec<u8>,
     ) {
-        self.finish_and_track(now, conn, sent, buffer);
+        self.finish_and_track(now, conn, Some(sent), buffer);
     }
 
     fn finish_and_track(

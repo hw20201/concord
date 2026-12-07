@@ -28,26 +28,19 @@ pub trait FlowHandler: Send + Sync + 'static {
         round();
     }
 
-    /// Opens an explicit UDP association handle whose flows and sessions are torn down
-    /// immediately on [`UdpAssoc::close`]. Handlers that do not track associations return `None`.
+    /// Opens an explicit UDP association handle whose flows and sessions end on
+    /// [`UdpAssoc::close`]. Handlers that do not track associations return `None`.
     fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
         None
     }
 }
 
 /// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
-/// ASSOCIATE). Closing it synchronously revokes admission for new work and signals active
-/// flows and outbound sessions to stop.
+/// ASSOCIATE). Every flow handed to it carries a `conn` that is this association's alone.
 ///
-/// Callbacks the tunnel makes while it sends, receives, closes or reports events (`UdpReply`,
-/// `PacketSession`, `EventSink`) must not block on another thread's `close` of any association:
-/// a close waits for the first announcements and failed dials queued for its association and for
-/// the `closed` events it queues itself, and those are handed over in order, after the callback
-/// that is running returns. A `closed` queued by a session that ended on its own has no owner and
-/// is not waited for. A callback holding admission for its own association revokes it without
-/// waiting. Callbacks and drops of the last association handle must not form a cycle of
-/// synchronous closes across associations. `UdpReply::adopt` must not close its own association
-/// synchronously.
+/// Closing or dropping it refuses further packets and starts no further send or reply write. It
+/// waits for nothing, so it is safe from any callback; work another thread is already running
+/// may finish, and the sessions, their connection events included, end shortly after.
 pub trait UdpAssoc: Send + Sync + 'static {
     fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
     fn close(&self);
@@ -80,8 +73,6 @@ pub trait UdpReply: Send + Sync + 'static {
     /// Hands the receiving side of the session behind this reply to whoever writes its
     /// replies, which then polls `source` instead of the session running a receive task.
     /// `Err` gives `source` back for the session to receive itself.
-    ///
-    /// Implementations must not synchronously close the owning [`UdpAssoc`] during `adopt`.
     fn adopt(&self, source: Arc<dyn ReplySource>) -> Result<(), Arc<dyn ReplySource>> {
         Err(source)
     }

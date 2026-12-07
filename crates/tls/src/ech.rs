@@ -19,10 +19,6 @@ use crate::tls13::wire::EXT_ECH;
 
 const KEM_X25519_HKDF_SHA256: u16 = 0x0020;
 const ECH_CONFIG_HEADER_LEN: usize = 7;
-const PEM_BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
-const PEM_END_PREFIX: &[u8] = b"\n-----END ";
-const PEM_TRAILER: &[u8] = b"-----";
-const ECH_KEYS_TYPE: &[u8] = b"ECH KEYS";
 const GO_PEM_BASE64: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
     GeneralPurposeConfig::new()
@@ -75,135 +71,23 @@ fn parse_config_kem(config: &[u8]) -> Result<u16, EchKeyError> {
     Ok(u16::from_be_bytes([k0, k1]))
 }
 
-fn get_line(data: &[u8]) -> (&[u8], &[u8], usize) {
-    let (line_end, next_start) = match data.iter().position(|&b| b == b'\n') {
-        Some(nl) => {
-            let trimmed = if nl > 0 && data.get(nl - 1) == Some(&b'\r') {
-                nl - 1
-            } else {
-                nl
-            };
-            (trimmed, nl + 1)
-        }
-        None => (data.len(), data.len()),
-    };
-    let mut line = data.get(..line_end).unwrap_or_default();
-    while let Some((&last, prefix)) = line.split_last() {
-        if matches!(last, b' ' | b'\t') {
-            line = prefix;
-        } else {
-            break;
-        }
+/// The `ECH KEYS` block, which must be the first block and the last thing in `pem_bytes`.
+/// No ECH key generator writes the headers Go's `pem.Decode` also takes.
+fn decode_pem(pem_bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = String::from_utf8_lossy(pem_bytes);
+    let (_, block) = text.split_once("-----BEGIN ")?;
+    let (body, tail) = block
+        .strip_prefix("ECH KEYS-----")?
+        .split_once("-----END ECH KEYS-----")?;
+    if !matches!(tail.trim_start_matches([' ', '\t', '\r']), "" | "\n") {
+        return None;
     }
-    let rest = data.get(next_start..).unwrap_or_default();
-    (line, rest, next_start)
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
-/// Decodes the first valid PEM block in `data`, matching Go's `encoding/pem.Decode`
-/// (`encoding/pem/pem.go:89-198`).
-fn decode_pem_block(data: &[u8]) -> Option<(&[u8], Vec<u8>, &[u8])> {
-    let mut rest = data;
-    let mut end_trailer_index: isize = 0;
-    loop {
-        let skip = usize::try_from(end_trailer_index).ok()?;
-        rest = rest.get(skip..)?;
-
-        let end_pos = find_bytes(rest, PEM_END_PREFIX)?;
-        end_trailer_index = isize::try_from(end_pos + PEM_END_PREFIX.len()).ok()?;
-        let before_end = rest.get(..end_pos)?;
-        let Some(begin_pos) = rfind_bytes(before_end, PEM_BEGIN_PREFIX) else {
-            continue;
-        };
-        if begin_pos > 0 && rest.get(begin_pos - 1) != Some(&b'\n') {
-            continue;
-        }
-        let advance = begin_pos + PEM_BEGIN_PREFIX.len();
-        rest = rest.get(advance..)?;
-        let mut end_index = isize::try_from(end_pos).ok()? - isize::try_from(advance).ok()?;
-        end_trailer_index -= isize::try_from(advance).ok()?;
-
-        let (type_line, next, consumed) = get_line(rest);
-        rest = next;
-        let consumed_i = isize::try_from(consumed).ok()?;
-        end_index -= consumed_i;
-        end_trailer_index -= consumed_i;
-        let Some(block_type) = type_line.strip_suffix(PEM_TRAILER) else {
-            continue;
-        };
-
-        let mut has_headers = false;
-        loop {
-            if rest.is_empty() {
-                return None;
-            }
-            let (line, next, consumed) = get_line(rest);
-            if !line.contains(&b':') {
-                break;
-            }
-            has_headers = true;
-            rest = next;
-            let consumed_i = isize::try_from(consumed).ok()?;
-            end_index -= consumed_i;
-            end_trailer_index -= consumed_i;
-        }
-        if has_headers && end_index < 0 {
-            continue;
-        }
-
-        let Ok(trailer_off) = usize::try_from(end_trailer_index) else {
-            continue;
-        };
-        let Some(end_trailer) = rest.get(trailer_off..) else {
-            continue;
-        };
-        let Some(after_type) = end_trailer.strip_prefix(block_type) else {
-            continue;
-        };
-        let Some(rest_of_end_line) = after_type.strip_prefix(PEM_TRAILER) else {
-            continue;
-        };
-        if !get_line(rest_of_end_line).0.is_empty() {
-            continue;
-        }
-
-        let decoded = if end_index > 0 {
-            let body_len = usize::try_from(end_index).ok()?;
-            let body = rest.get(..body_len)?;
-            let clean: Vec<u8> = body
-                .iter()
-                .copied()
-                .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                .collect();
-            let Ok(bytes) = GO_PEM_BASE64.decode(&clean) else {
-                continue;
-            };
-            bytes
-        } else {
-            Vec::new()
-        };
-
-        let end_line_start =
-            usize::try_from(end_index + isize::try_from(PEM_END_PREFIX.len()).ok()? - 1).ok()?;
-        let (_, tail, _) = get_line(rest.get(end_line_start..)?);
-        return Some((block_type, decoded, tail));
-    }
+    let body: String = body.split_ascii_whitespace().collect();
+    GO_PEM_BASE64.decode(body).ok()
 }
 
 pub(crate) fn parse_ech_keys_pem(pem_bytes: &[u8]) -> Result<Vec<RawEchKey>, EchKeyError> {
-    let Some((block_type, raw, rest)) = decode_pem_block(pem_bytes) else {
-        return Err(EchKeyError::InvalidPem);
-    };
-    if block_type != ECH_KEYS_TYPE || !rest.is_empty() {
-        return Err(EchKeyError::InvalidPem);
-    }
+    let raw = decode_pem(pem_bytes).ok_or(EchKeyError::InvalidPem)?;
     let mut cursor = raw.as_slice();
     let mut keys = Vec::new();
     while !cursor.is_empty() {

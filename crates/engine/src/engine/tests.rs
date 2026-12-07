@@ -775,6 +775,139 @@ pub(crate) fn minimal_mmdb_bytes() -> Vec<u8> {
     out
 }
 
+fn fake_ip_resolver(engine: &Engine, ipv6: bool) -> Arc<concord_dns::Resolver> {
+    use concord_dns::{NoRules, Resolver, ResolverDeps};
+
+    let profile = concord_config::load_str(
+        "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  ipv6: true\n  \
+         fake-ip-range6: fdfe:dcba:9876::1/64\n  nameserver: [127.0.0.1]\n",
+        &Default::default(),
+    )
+    .unwrap();
+    let upstreams = engine.shared.tunnel.dns_upstreams();
+    Resolver::new(
+        &profile.dns,
+        &profile.hosts,
+        ResolverDeps {
+            sockets: engine.shared.sockets.clone(),
+            trust: concord_tls::TrustStore::new(&[], Vec::new()),
+            events: engine.shared.events.clone(),
+            platform: engine.shared.platform.clone(),
+            rules: Arc::new(NoRules),
+            dialer: upstreams.general(),
+            sock_opts: Default::default(),
+            ipv6,
+            store_fake_ip: true,
+            tasks: engine.shared.proxy_tasks.tasks(),
+            scripts: engine.shared.scripts.clone(),
+            mesh: None,
+            own_dialer: upstreams.own(),
+        },
+    )
+    .unwrap()
+}
+
+fn allocate_in_each_pool(dns: &concord_dns::Resolver, host: &str) -> Vec<std::net::IpAddr> {
+    let pools = dns.fake_ip_pools();
+    pools.map(|(_, pool)| pool.lookup(host).unwrap()).collect()
+}
+
+fn look_back_in_each_pool(
+    dns: &concord_dns::Resolver,
+    ips: &[std::net::IpAddr],
+) -> Vec<Option<String>> {
+    let pools = dns.fake_ip_pools().zip(ips);
+    pools.map(|((_, pool), &ip)| pool.look_back(ip)).collect()
+}
+
+#[tokio::test]
+async fn a_restore_saves_what_is_pending_into_the_home_it_came_from() {
+    use crate::fake_ip_store::{self, FakeIpStore};
+
+    let engine = Engine::new(quiet_config());
+    let resolver = || fake_ip_resolver(&engine, true);
+    let both = |host: &str| vec![Some(host.to_string()); 2];
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [from, to] = dirs
+        .each_ref()
+        .map(|dir| Arc::new(HomeDir::new(dir.path())));
+    let kept = resolver();
+    let held = allocate_in_each_pool(&kept, "kept.test");
+    for (name, pool) in kept.fake_ip_pools() {
+        to.write_atomic(to.join(name), &pool.pending().unwrap().1)
+            .unwrap();
+    }
+
+    let store = Arc::new(FakeIpStore::default());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let saving = resolver();
+    let pending = allocate_in_each_pool(&saving, "pending.test");
+    fake_ip_store::start(
+        store.clone(),
+        &engine.shared.proxy_tasks.tasks(),
+        from.clone(),
+        saving,
+        stop.clone(),
+    );
+    tokio::task::yield_now().await;
+
+    let restored = resolver();
+    store.restore(&to, &restored);
+    assert_eq!(look_back_in_each_pool(&restored, &held), both("kept.test"));
+    let written = resolver();
+    store.restore(&from, &written);
+    let read = look_back_in_each_pool(&written, &pending);
+    assert_eq!(read, both("pending.test"));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_saver_writes_only_once_the_one_before_it_has_made_its_last_write() {
+    use crate::fake_ip_store::{self, FakeIpStore};
+
+    let engine = Engine::new(quiet_config());
+    let dir = tempfile::tempdir().unwrap();
+    let home = Arc::new(HomeDir::new(dir.path()));
+    let store = Arc::new(FakeIpStore::default());
+    let start = |dns| {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let tasks = engine.shared.proxy_tasks.tasks();
+        let (store, home) = (store.clone(), home.clone());
+        fake_ip_store::start(store, &tasks, home, dns, stop.clone());
+        stop
+    };
+    let old = fake_ip_resolver(&engine, true);
+    let held = allocate_in_each_pool(&old, "old.test");
+    let new = fake_ip_resolver(&engine, false);
+    let moved = allocate_in_each_pool(&new, "new.test");
+    assert_eq!((held.len(), moved.len()), (2, 1));
+    let old = start(old);
+    let new = start(new);
+
+    new.cancel();
+    // A saver that does not wait for the one before it has written within this.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    old.cancel();
+    let expected = [Some("new.test".to_string()), Some("old.test".to_string())];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let read = fake_ip_resolver(&engine, true);
+            for (name, pool) in read.fake_ip_pools() {
+                if let Ok(bytes) = std::fs::read(dir.path().join(name)) {
+                    pool.restore(&bytes);
+                }
+            }
+            if look_back_in_each_pool(&read, &[moved[0], held[1]]) == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the later config's snapshot did not land last");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn elevated_engine_geo_store_and_file_digest_reject_links_while_unprivileged_allows_symlinks()
@@ -1058,12 +1191,16 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
             store_meta.gid(),
         ));
         let store_mitm_dir = store_dir.path().join("mitm");
-        let res_dir = store_mitm_dir.join("resources");
-        std::fs::create_dir_all(&res_dir).unwrap();
-        std::fs::write(res_dir.join("x.js"), b"x-body").unwrap();
+        let managed = store_dir
+            .path()
+            .join(concord_config::mitm::modules::MANAGED_DIR);
+        std::fs::create_dir_all(&managed).unwrap();
+        let name = concord_config::mitm::modules::stored_name("https://a.test/x", b"x-body");
+        std::fs::write(managed.join(&name), b"x-body").unwrap();
         let index_file = store_mitm_dir.join("module-resources.json");
-        let index_body = r#"{"urls":{"https://a.test/x":{"file":"x.js"}}}"#;
-        std::fs::write(store_dir.path().join("orig_index.json"), index_body).unwrap();
+        let index_body =
+            format!(r#"{{"version":2,"urls":{{"https://a.test/x":{{"file":"{name}"}}}}}}"#);
+        std::fs::write(store_dir.path().join("orig_index.json"), &index_body).unwrap();
         std::fs::hard_link(store_dir.path().join("orig_index.json"), &index_file).unwrap();
         let hard_store = ModuleResources::open(super::mitm::StoreHandles {
             home: store_home.clone(),
@@ -1071,7 +1208,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
             events: engine.ordered_events.clone(),
             table: engine.table.clone(),
             io_tasks: engine.shared.proxy_tasks.tasks(),
-            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+            gate: Arc::default(),
         });
         assert_eq!(
             hard_store.stored("https://a.test/x"),
@@ -1080,19 +1217,18 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         );
         drop(hard_store);
         std::fs::remove_file(&index_file).unwrap();
-        std::fs::write(&index_file, index_body).unwrap();
+        std::fs::write(&index_file, &index_body).unwrap();
+        // The open that could not read the index swept the file it named.
+        std::fs::write(managed.join(&name), b"x-body").unwrap();
         let ok_store = ModuleResources::open(super::mitm::StoreHandles {
             home: store_home,
             fetcher: engine.shared.fetcher.clone(),
             events: engine.ordered_events.clone(),
             table: engine.table.clone(),
             io_tasks: engine.shared.proxy_tasks.tasks(),
-            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+            gate: Arc::default(),
         });
-        let expected = format!(
-            "managed/{}",
-            concord_config::mitm::modules::stored_name("https://a.test/x", b"x-body")
-        );
+        let expected = format!("managed/{name}");
         assert_eq!(
             ok_store.stored("https://a.test/x").as_deref(),
             Some(expected.as_str())

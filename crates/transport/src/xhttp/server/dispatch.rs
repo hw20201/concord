@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
@@ -21,10 +21,11 @@ use super::parse::{
 use super::session::StreamUpError;
 use super::upload_queue::PushError;
 use super::{
-    ChargeError, ConnectError, HttpSession, PRE_AUTH_SESSION_OVERHEAD, PacketPushError,
-    PacketUpload, XhttpServer,
+    ConnectError, HttpSession, PRE_AUTH_SESSION_OVERHEAD, PacketPushError, PacketUpload,
+    XhttpServer,
 };
 use crate::http1::SimpleResponse;
+use crate::simple_obfs_server::rfc1123_utc;
 use concord_common::xhttp::XhttpServerOptions;
 
 pub(crate) enum Route {
@@ -44,30 +45,13 @@ pub(crate) struct PacketUpData {
     pub seq: u64,
     pub header_payload: Vec<u8>,
     pub cookie_payload: Vec<u8>,
-    body_limit: Option<usize>,
-    prepaid: usize,
+    /// The most its body may hold, when the upload comes in the body.
+    body_len: Option<usize>,
 }
 
 pub(crate) struct Classified {
     pub route: Route,
     pub resp_headers: Headers,
-}
-
-impl Route {
-    pub(crate) fn reads_body(&self) -> bool {
-        match self {
-            Route::StreamOne | Route::StreamUp { .. } => true,
-            Route::PacketUp(data) => data.body_limit.is_some(),
-            _ => false,
-        }
-    }
-}
-
-enum BodyRead {
-    Complete,
-    TooLarge,
-    Charge(ChargeError),
-    Err,
 }
 
 pub(super) enum PacketBody<'a> {
@@ -94,35 +78,38 @@ impl PacketBody<'_> {
         }
     }
 
-    async fn read_bounded(mut self, max_bytes: usize, upload: &mut PacketUpload<'_>) -> BodyRead {
+    /// The error is the reply that refuses the upload, or none for one that was evicted.
+    async fn read_bounded(
+        mut self,
+        max_bytes: usize,
+        upload: &mut PacketUpload<'_>,
+    ) -> Result<(), Option<SimpleResponse>> {
+        let failed = || Some(bad_request("failed to read body\n"));
         let initial_len = upload.len();
         timeout(HANDSHAKE_TIMEOUT, async {
             loop {
                 let mut frame = Bytes::new();
                 let next = tokio::select! {
                     biased;
-                    () = upload.cancelled() => return BodyRead::Charge(ChargeError::Evicted),
+                    () = upload.cancelled() => return Err(None),
                     next = self.next_chunk(&mut frame) => next,
                 };
-                let bytes = match next {
-                    None => return BodyRead::Complete,
-                    Some(Err(())) => return BodyRead::Err,
-                    Some(Ok(bytes)) => bytes,
+                let Some(next) = next else {
+                    return Ok(());
                 };
+                let bytes = next.map_err(|()| failed())?;
                 let len = bytes.len();
                 if (upload.len() - initial_len).saturating_add(len) > max_bytes {
-                    return BodyRead::TooLarge;
+                    return Err(Some(payload_too_large()));
                 }
-                if let Err(error) = upload.append(bytes) {
-                    return BodyRead::Charge(error);
-                }
+                upload.append(bytes);
                 if let Self::H2(body) = &mut self {
                     let _ = body.flow_control().release_capacity(len);
                 }
             }
         })
         .await
-        .unwrap_or(BodyRead::Err)
+        .unwrap_or_else(|_| Err(failed()))
     }
 }
 
@@ -224,17 +211,16 @@ fn classify_packet_up(
         }
         Err(PayloadError::TooLarge) => return Err(payload_too_large()),
     };
-    let (body_limit, prepaid) = if needs_body_payload(cfg) {
+    // The declared length, or the whole post when there is none, is reserved before the read.
+    let body_len = if needs_body_payload(cfg) {
         let limit = cfg.sc_max_each_post_bytes.max() - header_payload.len() - cookie_payload.len();
-        let Ok(prepaid) = usize::try_from(content_length.unwrap_or_default()) else {
-            return Err(payload_too_large());
-        };
-        if prepaid > limit {
+        let declared = content_length.map(|length| usize::try_from(length).unwrap_or(usize::MAX));
+        if declared.is_some_and(|length| length > limit) {
             return Err(payload_too_large());
         }
-        (Some(limit), prepaid)
+        Some(declared.unwrap_or(limit))
     } else {
-        (None, 0)
+        None
     };
     let seq = std::str::from_utf8(seq_str)
         .ok()
@@ -248,8 +234,7 @@ fn classify_packet_up(
         seq,
         header_payload,
         cookie_payload,
-        body_limit,
-        prepaid,
+        body_len,
     }))
 }
 
@@ -269,40 +254,57 @@ fn payload_too_large() -> SimpleResponse {
     SimpleResponse::error(413, "Payload Too Large", b"body too large\n")
 }
 
-/// Protocol-agnostic `packet-up` pipeline shared by HTTP/1.1 and HTTP/2.
-pub(super) async fn process_packet_up(
+/// A `packet-up` request charged to the budget, its body still unread.
+pub(super) struct Admitted<'a> {
+    upload: PacketUpload<'a>,
+    seq: u64,
+    body_len: Option<usize>,
+    resp_headers: Headers,
+}
+
+/// The error is the reply to an upload the budget refuses.
+pub(super) fn admit_packet_up<'a>(
     data: PacketUpData,
     resp_headers: Headers,
-    server: &XhttpServer,
+    server: &'a XhttpServer,
     tasks: &Tasks,
-    body: PacketBody<'_>,
-) -> Option<SimpleResponse> {
+) -> Result<Admitted<'a>, SimpleResponse> {
     let overhead = PRE_AUTH_SESSION_OVERHEAD.saturating_add(headers_bytes(&resp_headers));
-    let Some(mut upload) = server.store.begin_packet_up(
-        data.session_id,
-        overhead,
-        [data.header_payload, data.cookie_payload],
-        data.prepaid,
-        tasks,
-    ) else {
-        return Some(pre_auth_rejected());
-    };
-    if let Some(body_limit) = data.body_limit {
-        match body.read_bounded(body_limit, &mut upload).await {
-            BodyRead::Complete => {}
-            BodyRead::TooLarge => {
-                return Some(payload_too_large().after(resp_headers));
-            }
-            BodyRead::Charge(ChargeError::BudgetExceeded) => {
-                return Some(pre_auth_rejected());
-            }
-            BodyRead::Charge(ChargeError::Evicted) => return None,
-            BodyRead::Err => {
-                return Some(bad_request("failed to read body\n").after(resp_headers));
-            }
-        }
+    let upload = server
+        .store
+        .begin_packet_up(
+            data.session_id,
+            overhead,
+            [data.header_payload, data.cookie_payload],
+            data.body_len.unwrap_or(0),
+            tasks,
+        )
+        .ok_or_else(pre_auth_rejected)?;
+    Ok(Admitted {
+        upload,
+        seq: data.seq,
+        body_len: data.body_len,
+        resp_headers,
+    })
+}
+
+impl Admitted<'_> {
+    pub(super) fn reads_body(&self) -> bool {
+        self.body_len.is_some()
     }
-    finish_packet_up(upload, data.seq, resp_headers).await
+
+    pub(super) async fn cancelled(&self) {
+        self.upload.cancelled().await;
+    }
+
+    pub(super) async fn complete(mut self, body: PacketBody<'_>) -> Option<SimpleResponse> {
+        if let Some(body_len) = self.body_len
+            && let Err(refusal) = body.read_bounded(body_len, &mut self.upload).await
+        {
+            return refusal.map(|reply| reply.after(self.resp_headers));
+        }
+        finish_packet_up(self.upload, self.seq, self.resp_headers).await
+    }
 }
 
 pub(super) async fn finish_packet_up(
@@ -386,39 +388,8 @@ fn append_stream_headers(headers: &mut Headers, sse: bool) {
 
 pub(crate) fn push_date_if_absent(headers: &mut Headers) {
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("date")) {
-        headers.push(("Date".to_string(), http_date_now().into()));
+        headers.push(("Date".to_string(), rfc1123_utc(SystemTime::now()).into()));
     }
-}
-
-fn http_date_now() -> String {
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    let dow = usize::try_from(days.rem_euclid(7)).unwrap_or(0);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let day_name = DAYS.get(dow).copied().unwrap_or("Thu");
-    let month_name = MONTHS
-        .get(usize::try_from(month - 1).unwrap_or(0))
-        .copied()
-        .unwrap_or("Jan");
-    format!("{day_name}, {day:02} {month_name} {year:04} {hour:02}:{min:02}:{sec:02} GMT")
 }
 
 pub(crate) async fn write_keepalive<W: AsyncWrite + Unpin>(

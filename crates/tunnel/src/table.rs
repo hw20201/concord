@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -99,106 +98,25 @@ impl RateCursor {
     }
 }
 
-/// Why a connection retires; one `Revoked` before it was heard of is never announced.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Retire {
-    Ended,
-    Revoked,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NotifyState {
-    Pending,
-    Announcing,
-    Listed,
-    Done,
-}
-
-struct Notify {
-    state: NotifyState,
-    retired: bool,
-}
-
-/// A first announcement, `Request` or a failed dial, is committed once its turn finds its owner
-/// not revoked and dropped otherwise.
+/// What the sink is to hear about connections, in the order it happened.
 enum Note {
-    Request(Arc<Tracked>, Option<Arc<dyn Owner>>),
+    Request(Arc<ConnRecord>),
     Closed(Arc<ConnRecord>),
-    Failed(Arc<ConnRecord>, Option<Arc<dyn Owner>>),
+    Failed(Arc<ConnRecord>),
     Traffic(Vec<Arc<Tracked>>),
-}
-
-/// What a first announcement was made for; a close may return between its commit and the sink
-/// call.
-pub(crate) trait Owner: Send + Sync {
-    fn revoked(&self) -> bool;
-    /// Told under the queue lock the sequence of each note queued for it.
-    fn queued(&self, seq: u64);
-}
-
-fn revoked(owner: Option<&dyn Owner>) -> bool {
-    owner.is_some_and(Owner::revoked)
 }
 
 mod delivery;
 
 use delivery::Delivery;
 
-/// Revokes connections and, when it drops, waits for the notes owed so far, the `closed` notes it
-/// queued included, and no other.
-pub(crate) struct Revoking<'a> {
-    table: &'a ConnTable,
-    owed: Cell<u64>,
-}
-
-impl<'a> Revoking<'a> {
-    pub(crate) fn new(table: &'a ConnTable) -> Self {
-        Self::owing(table, 0)
-    }
-
-    pub(crate) fn owing(table: &'a ConnTable, seq: u64) -> Self {
-        Self {
-            table,
-            owed: Cell::new(seq),
-        }
-    }
-
-    pub(crate) fn revoke(&self, tracked: &Tracked) {
-        if let Some(note) = self.table.settle(tracked, Retire::Revoked) {
-            self.owed.set(self.table.delivery.push(note));
-        }
-    }
-
-    /// The sequence of the last note owed so far, 0 when none is.
-    pub(crate) fn owed(&self) -> u64 {
-        self.owed.get()
-    }
-}
-
-impl Drop for Revoking<'_> {
-    fn drop(&mut self) {
-        deliver_on_drop(|| self.table.flush_to(self.owed.get()));
-    }
-}
-
-/// A destructor may deliver events while its caller's panic is still unwinding.
-fn deliver_on_drop(deliver: impl FnOnce()) {
-    if std::thread::panicking() {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(deliver)) {
-            // Dropping a custom payload can panic again.
-            std::mem::forget(payload);
-        }
-    } else {
-        deliver();
-    }
-}
-
 /// Reporting state of one connection, kept beside the record so the data path
 /// touches two atomics and never a map.
 pub struct Tracked {
     pub record: Arc<ConnRecord>,
+    /// Set once the `Request` is queued; written only under `retired`.
     listed: AtomicBool,
-    notify: Mutex<Notify>,
+    retired: Mutex<bool>,
     dirty: AtomicBool,
     table: Arc<ConnTable>,
 }
@@ -216,13 +134,6 @@ impl Tracked {
         self.table
             .push(Direction::Download, self.record.direct, bytes);
         self.mark_dirty();
-    }
-
-    pub(crate) fn announcement_settled(&self) -> bool {
-        matches!(
-            lock(&self.notify).state,
-            NotifyState::Listed | NotifyState::Done
-        )
     }
 
     fn mark_dirty(self: &Arc<Self>) {
@@ -255,8 +166,20 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.tracked.table.usage.leave(&self.tracked.record);
-        deliver_on_drop(|| self.tracked.table.retire_listed(&self.tracked));
+        let table = &self.tracked.table;
+        table.usage.leave(&self.tracked.record);
+        self.tracked.record.settle_end();
+        self.tracked.record.close();
+        table.retire(&self.tracked);
+        // A destructor may deliver events while its caller's panic is still unwinding.
+        if std::thread::panicking() {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| table.hand_over())) {
+                // Dropping a custom payload can panic again.
+                std::mem::forget(payload);
+            }
+        } else {
+            table.hand_over();
+        }
     }
 }
 
@@ -320,16 +243,6 @@ impl ConnTable {
         record: Arc<ConnRecord>,
         closes: u64,
     ) -> Option<Registration> {
-        let reg = self.register_since_deferred(record, closes)?;
-        self.announce_listed(reg.tracked());
-        Some(reg)
-    }
-
-    pub fn register_since_deferred(
-        self: &Arc<Self>,
-        record: Arc<ConnRecord>,
-        closes: u64,
-    ) -> Option<Registration> {
         if self.closes() != closes {
             return None;
         }
@@ -341,7 +254,7 @@ impl ConnTable {
         if self.closes() != closes {
             return None;
         }
-        self.insert_open(reg.tracked());
+        self.list(reg.tracked());
         Some(reg)
     }
 
@@ -368,10 +281,7 @@ impl ConnTable {
             tracked: Arc::new(Tracked {
                 record,
                 listed: AtomicBool::new(false),
-                notify: Mutex::new(Notify {
-                    state: NotifyState::Pending,
-                    retired: false,
-                }),
+                retired: Mutex::new(false),
                 dirty: AtomicBool::new(false),
                 table: self.clone(),
             }),
@@ -385,130 +295,57 @@ impl ConnTable {
             .insert(tracked.record.id.clone(), tracked.record.clone());
     }
 
-    fn deliver(&self, note: Note) {
-        let seq = self.delivery.push(note);
-        self.flush_to(seq);
-    }
-
-    /// Returns once everything queued up to `seq` was handled; see [`Delivery::flush_to`].
-    pub(crate) fn flush_to(&self, seq: u64) {
-        self.delivery.flush_to(seq, |note| self.dispatch(note));
+    /// Hands the queued events to the sink, unless a thread is already doing so; call it with
+    /// no lock held.
+    fn hand_over(&self) {
+        self.delivery.drain(|note| self.dispatch(note));
     }
 
     fn dispatch(&self, note: Note) {
         match note {
-            Note::Request(tracked, owner) => self.publish_request(&tracked, owner.as_deref()),
+            Note::Request(record) if self.events.enabled() => {
+                self.events.publish(CoreEvent::Request(record));
+            }
             Note::Closed(record) if self.events.enabled() => self.events.closed(&record),
-            Note::Closed(_) => {}
-            Note::Failed(record, owner) if !revoked(owner.as_deref()) => self.events.failed(record),
-            Note::Failed(..) => {}
+            Note::Request(_) | Note::Closed(_) => {}
+            Note::Failed(record) => self.events.failed(record),
             Note::Traffic(batch) => self.offer_traffic(batch),
         }
     }
 
-    /// Commits the announcement under the record's lock after asking the sink, so a revoke
-    /// that lands before the commit, even from inside `enabled`, keeps the `Request` unsent; one
-    /// that is not committed, unwinding included, is settled unsent.
-    fn publish_request(&self, tracked: &Arc<Tracked>, owner: Option<&dyn Owner>) {
-        let wanted = catch_unwind(AssertUnwindSafe(|| self.events.enabled()));
-        let listed = {
-            let mut notify = lock(&tracked.notify);
-            let announcing = notify.state == NotifyState::Announcing;
-            let listed = announcing && wanted.is_ok() && !revoked(owner);
-            if announcing {
-                notify.state = if listed {
-                    NotifyState::Listed
-                } else {
-                    NotifyState::Done
-                };
-                tracked.listed.store(listed, Ordering::Release);
-            }
-            listed
-        };
-        let wanted = wanted.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        if !listed {
-            return;
-        }
-        if wanted {
-            self.events
-                .publish(CoreEvent::Request(tracked.record.clone()));
-        }
-        if tracked.record.is_closed() {
-            if let Some(note) = self.retire(tracked, Retire::Ended) {
-                self.deliver(note);
-            }
-        } else {
-            tracked.mark_dirty();
-        }
-    }
-
-    /// Moves a pending announcement on. `then` runs under the record's lock and learns whether
-    /// the record already retired, so what it indexes a retire either finds or never sees.
-    fn claim_announce(&self, tracked: &Arc<Tracked>, then: impl FnOnce(bool)) -> bool {
-        let mut notify = lock(&tracked.notify);
-        if notify.state != NotifyState::Pending {
-            return false;
-        }
-        notify.state = NotifyState::Announcing;
-        then(notify.retired);
-        true
-    }
-
-    fn settle(&self, tracked: &Tracked, why: Retire) -> Option<Note> {
-        tracked.record.settle_end();
-        tracked.record.close();
-        self.retire(tracked, why)
-    }
-
     /// The one transition of a closed connection: takes it out of `open`, records it in closed
-    /// history once, and returns the `closed` it owes if it was listed.
-    fn retire(&self, tracked: &Tracked, why: Retire) -> Option<Note> {
-        let mut notify = lock(&tracked.notify);
-        let listed = notify.state == NotifyState::Listed;
-        if listed || why == Retire::Revoked {
-            notify.state = NotifyState::Done;
+    /// history once, and queues the `closed` it owes if it was listed.
+    fn retire(&self, tracked: &Tracked) {
+        let mut retired = lock(&tracked.retired);
+        let first = !std::mem::replace(&mut *retired, true);
+        if first && tracked.listed.load(Ordering::Relaxed) {
+            self.delivery.push(Note::Closed(tracked.record.clone()));
         }
-        let first = !std::mem::replace(&mut notify.retired, true);
-        drop(notify);
+        drop(retired);
         self.remove_open(&tracked.record);
         if first {
             self.remember_closed(&tracked.record);
         }
-        listed.then(|| Note::Closed(tracked.record.clone()))
     }
 
-    fn retire_listed(&self, tracked: &Tracked) {
-        if let Some(note) = self.settle(tracked, Retire::Ended) {
-            self.deliver(note);
-        }
-    }
-
-    /// Queues the `Request` without handing it over and returns its sequence, 0 when it was not
-    /// pending; the caller [`flush_to`](Self::flush_to)es it once it holds no lock of its own.
-    pub(crate) fn queue_announce(
-        &self,
-        tracked: &Arc<Tracked>,
-        owner: Option<Arc<dyn Owner>>,
-    ) -> u64 {
-        if !self.claim_announce(tracked, |_| {}) {
-            return 0;
-        }
-        self.delivery.push(Note::Request(tracked.clone(), owner))
-    }
-
-    pub fn announce_listed(&self, tracked: &Arc<Tracked>) {
-        self.flush_to(self.queue_announce(tracked, None));
-    }
-
+    /// Puts a prepared connection into `connection.list` and announces it, once. One that
+    /// already retired is announced as opened and closed.
     pub fn list(&self, tracked: &Arc<Tracked>) {
-        let index = |retired: bool| {
-            if !retired {
-                self.insert_open(tracked);
-            }
-        };
-        if self.claim_announce(tracked, index) {
-            self.deliver(Note::Request(tracked.clone(), None));
+        let retired = lock(&tracked.retired);
+        if tracked.listed.load(Ordering::Relaxed) {
+            return;
         }
+        if !*retired {
+            self.insert_open(tracked);
+        }
+        self.delivery.push(Note::Request(tracked.record.clone()));
+        if *retired {
+            self.delivery.push(Note::Closed(tracked.record.clone()));
+        }
+        tracked.listed.store(true, Ordering::Release);
+        drop(retired);
+        tracked.mark_dirty();
+        self.hand_over();
     }
 
     fn remove_open(&self, record: &ConnRecord) {
@@ -528,21 +365,14 @@ impl ConnTable {
     /// Lists a connection whose dial failed as opened and closed at once, to watchers only:
     /// it never enters `connection.list`, and nothing is built while no one watches.
     pub fn failed(&self, record: impl FnOnce() -> Arc<ConnRecord>) {
-        self.flush_to(self.queue_failed(None, record));
-    }
-
-    pub(crate) fn queue_failed(
-        &self,
-        owner: Option<Arc<dyn Owner>>,
-        record: impl FnOnce() -> Arc<ConnRecord>,
-    ) -> u64 {
         if !self.events.enabled() {
-            return 0;
+            return;
         }
         let record = record();
         record.set_end(ConnEnd::new(EndReason::Failed));
         record.close();
-        self.delivery.push(Note::Failed(record, owner))
+        self.delivery.push(Note::Failed(record));
+        self.hand_over();
     }
 
     pub fn is_open(&self, id: &str) -> bool {
@@ -712,7 +542,8 @@ impl ConnTable {
         {
             return false;
         }
-        self.deliver(Note::Traffic(batch));
+        self.delivery.push(Note::Traffic(batch));
+        self.hand_over();
         true
     }
 
@@ -792,8 +623,6 @@ mod tests {
         during_request: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Runs inside the next accepted traffic offer.
         during_offer: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// Runs inside the next interest check.
-        during_enabled: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
         panic_on_request: AtomicBool,
         panic_on_closed: AtomicBool,
     }
@@ -808,10 +637,6 @@ mod tests {
 
     impl EventSink for Sink {
         fn enabled(&self) -> bool {
-            let during = lock(&self.during_enabled).take();
-            if let Some(during) = during {
-                during();
-            }
             true
         }
 
@@ -962,25 +787,11 @@ mod tests {
         registration.tracked().uploaded(5);
         *lock(&sink.during_offer) = Some(Box::new(move || {
             registration.tracked().downloaded(2);
-            let (dropped, was_dropped) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                drop(registration);
-                let _ = dropped.send(());
-            });
-            assert!(
-                was_dropped
-                    .recv_timeout(std::time::Duration::from_millis(200))
-                    .is_err(),
-                "the close waits for the report being offered"
-            );
+            std::thread::spawn(move || drop(registration))
+                .join()
+                .expect("a close does not wait for the report being offered");
         }));
         assert!(table.report_once());
-        for _ in 0..200 {
-            if !lock(&sink.closed).is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
         assert_eq!(*lock(&sink.heard), [("counters", seq), ("closed", seq)]);
         assert_eq!(lock(&sink.traffic)[0][0].upload, 5);
         assert_eq!(*lock(&sink.closed), [(seq, 5, 2)]);
@@ -1565,50 +1376,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notify_state_revokes_pending_and_deduplicates_announce() {
+    async fn listing_twice_announces_once_and_never_reopens_a_closed_entry() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-
-        // 1. Revoking a deferred record before announce suppresses Request and closed.
-        let reg = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered");
+        let reg = table.prepare(record(false), 0);
         let tracked = reg.tracked().clone();
-        Revoking::new(&table).revoke(&tracked);
-        assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
-        table.announce_listed(&tracked);
-        drop(reg);
-        assert_eq!(sink.requests.load(Ordering::Relaxed), 0);
-        assert!(lock(&sink.closed).is_empty());
-
-        // 2. Duplicate list/announce_listed calls are idempotent and never re-open a closed entry.
-        let reg2 = table.prepare(record(false), 0);
-        let tracked2 = reg2.tracked().clone();
-        table.list(&tracked2);
-        table.list(&tracked2);
+        table.list(&tracked);
+        table.list(&tracked);
         assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
-        drop(reg2);
-        table.list(&tracked2);
+        drop(reg);
+        table.list(&tracked);
         assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
         assert_eq!(lock(&sink.closed).len(), 1);
-        assert!(table.open.is_empty());
-
-        // 3. Revoking while Request callback is already in flight still pairs one closed on return.
-        let reg3 = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered");
-        let tracked3 = reg3.tracked().clone();
-        let cb_table = table.clone();
-        let cb_tracked = tracked3.clone();
-        *lock(&sink.during_request) = Some(Box::new(move || {
-            cb_tracked.record.close();
-            Revoking::new(&cb_table).revoke(&cb_tracked);
-        }));
-        table.announce_listed(&tracked3);
-        drop(reg3);
-        assert_eq!(sink.requests.load(Ordering::Relaxed), 2);
-        assert_eq!(lock(&sink.closed).len(), 2);
         assert!(table.open.is_empty());
     }
 
@@ -1642,13 +1421,11 @@ mod tests {
         for _ in 0..64 {
             let table = table.clone();
             handles.push(tokio::spawn(async move {
-                let reg = table
-                    .register_since_deferred(record(false), table.closes())
-                    .expect("registered");
+                let reg = table.prepare(record(false), 0);
                 let tracked = reg.tracked().clone();
                 let t2 = table.clone();
                 let ann = tokio::spawn(async move {
-                    t2.announce_listed(&tracked);
+                    t2.list(&tracked);
                 });
                 drop(reg);
                 ann.await.unwrap();
@@ -1669,26 +1446,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retire_listed_records_closed_id_once_when_registration_drops_later() {
+    async fn a_retire_records_the_closed_id_once_when_registration_drops_later() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink, crate::test_tasks());
         table.set_closed_capacity(1);
 
-        let reg_a = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered a");
+        let reg_a = table.register(record(false), 0);
         let seq_a = reg_a.tracked().record.seq;
         let id_a = reg_a.tracked().record.id.clone();
-        table.announce_listed(reg_a.tracked());
-        Revoking::new(&table).revoke(reg_a.tracked());
+        table.retire(reg_a.tracked());
         assert_eq!(table.id_of(seq_a), Some(id_a));
 
-        let reg_b = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered b");
+        let reg_b = table.register(record(false), 0);
         let seq_b = reg_b.tracked().record.seq;
         let id_b = reg_b.tracked().record.id.clone();
-        table.announce_listed(reg_b.tracked());
         drop(reg_b);
         assert_eq!(table.id_of(seq_b), Some(id_b.clone()));
         assert_eq!(table.id_of(seq_a), None);
@@ -1775,23 +1546,6 @@ mod tests {
         assert_eq!(*lock(&sink.heard), [("closed", seq)]);
     }
 
-    #[tokio::test]
-    async fn an_interest_check_that_unwinds_settles_the_request_unsent() {
-        let sink = Arc::new(Sink::default());
-        let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let reg = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered");
-        *lock(&sink.during_enabled) = Some(Box::new(|| panic!("enabled unwinds")));
-        let announced = catch_unwind(AssertUnwindSafe(|| table.announce_listed(reg.tracked())));
-        assert!(announced.is_err());
-        assert!(reg.tracked().announcement_settled());
-        drop(reg);
-        assert!(table.open.is_empty());
-        assert_eq!(sink.requests.load(Ordering::Relaxed), 0);
-        assert!(lock(&sink.closed).is_empty());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_sink_panic_on_the_reporter_still_leaves_traffic_reported() {
         let sink = Arc::new(Sink::default());
@@ -1819,7 +1573,10 @@ mod tests {
         registration.tracked().uploaded(5);
         let inner = table.clone();
         let tracked = registration.tracked().clone();
-        *lock(&sink.during_offer) = Some(Box::new(move || inner.retire_listed(&tracked)));
+        *lock(&sink.during_offer) = Some(Box::new(move || {
+            inner.retire(&tracked);
+            inner.hand_over();
+        }));
         let (done, finished) = std::sync::mpsc::channel();
         let reporter = table.clone();
         std::thread::spawn(move || {
@@ -1835,81 +1592,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_revoke_from_the_interest_check_keeps_the_request_unsent() {
+    async fn a_registration_dropped_while_its_request_is_queued_leaves_the_open_index() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let reg = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered");
         let inner = table.clone();
-        let tracked = reg.tracked().clone();
-        *lock(&sink.during_enabled) =
-            Some(Box::new(move || Revoking::new(&inner).revoke(&tracked)));
-        table.announce_listed(reg.tracked());
-        drop(reg);
-        assert_eq!(sink.requests.load(Ordering::Relaxed), 0);
-        assert!(lock(&sink.closed).is_empty());
-        assert!(table.open.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_registration_dropped_while_announcing_leaves_the_open_index() {
-        let sink = Arc::new(Sink::default());
-        let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let reg = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered");
-        let tracked = reg.tracked().clone();
-        let seq = table.queue_announce(&tracked, None);
-        assert_ne!(seq, 0);
-        drop(reg);
-        assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
-        table.flush_to(seq);
-        assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
+        *lock(&sink.during_request) = Some(Box::new(move || {
+            drop(inner.register(record(false), 0));
+            assert_eq!(inner.queued(), 2);
+            assert_eq!(inner.len(), 1);
+        }));
+        let first = table.register(record(false), 0);
+        assert_eq!(sink.requests.load(Ordering::Relaxed), 2);
         assert_eq!(lock(&sink.closed).len(), 1);
+        drop(first);
+        assert!(table.by_seq.is_empty());
     }
 
     #[tokio::test]
     async fn another_drainer_can_hand_over_what_a_panicking_sink_queued() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
-        let first = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered first");
-        let second = table
-            .register_since_deferred(record(false), table.closes())
-            .expect("registered second");
+        let first = table.prepare(record(false), 0);
+        let second = table.prepare(record(false), 0);
         let (inner, queued) = (table.clone(), second.tracked().clone());
         *lock(&sink.during_request) = Some(Box::new(move || {
-            inner.announce_listed(&queued);
+            inner.list(&queued);
             panic!("sink unwinds");
         }));
-        let first_seq = table.queue_announce(first.tracked(), None);
-        assert!(catch_unwind(AssertUnwindSafe(|| table.flush_to(first_seq))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| table.list(first.tracked()))).is_err());
         assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
-        let queued_seq = {
-            let queue = lock(&table.delivery.queue);
-            assert!(queue.drainer.is_none());
-            queue.enqueued
-        };
-        std::thread::spawn({
-            let (table, sink) = (table.clone(), sink.clone());
-            move || {
-                table.flush_to(first_seq);
-                assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
-                table.flush_to(queued_seq);
-            }
-        })
-        .join()
-        .unwrap();
+        let other = table.clone();
+        std::thread::spawn(move || other.hand_over())
+            .join()
+            .unwrap();
         assert_eq!(sink.requests.load(Ordering::Relaxed), 2);
         assert!(lock(&table.delivery.queue).notes.is_empty());
-        assert!(lock(&table.delivery.queue).drainer.is_none());
+        assert!(!lock(&table.delivery.queue).draining);
     }
 
     #[tokio::test]
-    async fn a_late_listed_close_is_heard_after_what_its_request_queued() {
+    async fn a_late_listed_close_is_heard_before_what_its_request_queued() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
         let late = table.prepare(record(false), 0);
@@ -1917,12 +1639,15 @@ mod tests {
         drop(late);
         let other = table.register(record(false), 0);
         let (inner, closing) = (table.clone(), other.tracked().clone());
-        *lock(&sink.during_request) = Some(Box::new(move || inner.retire_listed(&closing)));
+        *lock(&sink.during_request) = Some(Box::new(move || {
+            inner.retire(&closing);
+            inner.hand_over();
+        }));
         table.list(&tracked);
         let (late_seq, other_seq) = (tracked.record.seq, other.tracked().record.seq);
         assert_eq!(
             *lock(&sink.heard),
-            [("closed", other_seq), ("closed", late_seq)]
+            [("closed", late_seq), ("closed", other_seq)]
         );
         assert!(table.open.is_empty());
     }

@@ -63,19 +63,8 @@ fn plan(options: &TunOptions, iface: &IfaceInfo, android: bool) -> io::Result<Pl
         }
         return Ok(plan);
     };
-    if android && (!options.inet4_address.is_empty() || !options.inet6_address.is_empty()) {
-        for dest in ["0.0.0.0/0", "::/0"]
-            .into_iter()
-            .filter(|dest| !options.inet4_address.is_empty() || dest.contains(':'))
-            .filter_map(Prefix::parse)
-        {
-            plan.steps.push(Step::Route(RouteSpec {
-                dest,
-                gateway: None,
-                if_index: iface.index,
-                table: Some(dns_table(options)),
-            }));
-        }
+    if android {
+        android::push_dns_routes(options, iface, &mut plan);
     }
     plan.rule_clearing = RuleClearing::Range(range);
     plan.steps.extend(
@@ -637,7 +626,8 @@ mod netlink {
         }
     }
 
-    fn rp_filter(ifname: &str) -> io::Result<()> {
+    /// A read-only `/proc/sys` leaves it as it is, as sing-tun does (`tun_linux.go:390-392`).
+    fn rp_filter(ifname: &str) {
         let read = |path: String| -> Option<i32> {
             std::fs::read_to_string(path).ok()?.trim().parse().ok()
         };
@@ -646,10 +636,12 @@ mod netlink {
             .chain(read(format!("/proc/sys/net/ipv4/conf/{ifname}/rp_filter")))
             .max()
             .unwrap_or(0);
-        if effective == 1 {
-            std::fs::write(format!("/proc/sys/net/ipv4/conf/{ifname}/rp_filter"), "2")?;
+        if effective == 1
+            && let Err(err) =
+                std::fs::write(format!("/proc/sys/net/ipv4/conf/{ifname}/rp_filter"), "2")
+        {
+            tracing::warn!("rp_filter of {ifname} stays strict: {err}");
         }
-        Ok(())
     }
 
     #[async_trait]
@@ -696,7 +688,10 @@ mod netlink {
                 )
                 .map(drop),
                 (op, Step::Dns { ifname, servers }) => dns(op, ifname, servers).await,
-                (Op::Add, Step::RpFilter { ifname }) => rp_filter(ifname),
+                (Op::Add, Step::RpFilter { ifname }) => {
+                    rp_filter(ifname);
+                    Ok(())
+                }
                 (Op::Delete, Step::RpFilter { .. }) | (_, Step::StrictRoute(_)) => Ok(()),
             }
         }

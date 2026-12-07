@@ -1,82 +1,40 @@
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::PollSender;
 
-use super::{meta, underlay::broken};
+use super::meta;
+use super::underlay::{Event, Out, broken};
 use crate::util::lock;
 
-/// An underlay's sessions and the closes they owe the writer. An id stays taken until its
-/// stream lets go and the close this end owes is flushed; frames the peer already sent are
-/// not covered.
-pub(crate) struct Sessions<V> {
-    table: Mutex<Table<V>>,
-    wake: Notify,
+/// A TCP underlay's sessions. An id stays taken until its stream lets go and every close
+/// queued for it has been written; frames the peer already sent are not covered.
+pub(crate) struct Sessions {
+    table: Mutex<Table>,
 }
 
-struct Table<V> {
-    slots: HashMap<u32, Slot<V>>,
-    marked: Vec<(u32, CloseFrame)>,
+struct Table {
+    slots: HashMap<u32, Slot>,
     ended: bool,
 }
 
-struct Slot<V> {
-    events: Option<V>,
+struct Slot {
+    /// Gone once the peer has closed the session.
+    events: Option<mpsc::Sender<Event>>,
     held: bool,
-    pending: u8,
+    /// Closes queued for the writer.
+    owed: u8,
+    /// Whether this session's data goes out in low entropy, where the pattern has it.
+    low: bool,
 }
 
-impl<V> Slot<V> {
-    fn target(&self) -> Option<&V> {
+impl Slot {
+    fn target(&self) -> Option<&mpsc::Sender<Event>> {
         self.held.then_some(self.events.as_ref()).flatten()
     }
-}
-
-/// What a stream's end leaves its peer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Farewell {
-    Close,
-    Silent,
-    ReadEnded,
-}
-
-impl Farewell {
-    pub(crate) fn after_read(ended: bool) -> Self {
-        if ended { Self::ReadEnded } else { Self::Close }
-    }
-
-    pub(crate) fn packet_close(self) -> bool {
-        self == Self::Close
-    }
-}
-
-/// How a stream's explicit close goes out.
-pub(crate) enum CloseBy {
-    /// The stream queues the frame behind its data.
-    Queue,
-    /// The underlay took it, or refused.
-    Handled(io::Result<()>),
-}
-
-impl CloseBy {
-    pub(crate) fn for_packet(farewell: Farewell) -> Self {
-        if farewell.packet_close() {
-            Self::Queue
-        } else {
-            Self::Handled(Ok(()))
-        }
-    }
-}
-
-enum SlotEvent {
-    Shutdown,
-    PeerClosed(CloseFrame),
-    Released(Farewell),
-    Flushed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,53 +53,17 @@ impl CloseFrame {
     }
 }
 
-impl<V> Sessions<V> {
-    fn settle(&self, table: &mut Table<V>, id: u32, event: SlotEvent) -> Option<V> {
-        let Entry::Occupied(mut entry) = table.slots.entry(id) else {
-            return None;
-        };
-        let slot = entry.get_mut();
-        let mut receiver = None;
-        let frame = match event {
-            SlotEvent::Shutdown => slot.events.is_some().then_some(CloseFrame::Request),
-            SlotEvent::PeerClosed(received) => {
-                receiver = slot.events.take();
-                (receiver.is_some() && received == CloseFrame::Request)
-                    .then_some(CloseFrame::Response)
-            }
-            SlotEvent::Released(farewell) => {
-                slot.held = false;
-                let live = slot.events.is_some();
-                (live && slot.pending == 0 && farewell != Farewell::Silent)
-                    .then_some(CloseFrame::Request)
-            }
-            SlotEvent::Flushed => {
-                slot.pending -= 1;
-                None
-            }
-        };
-        if let Some(frame) = frame {
-            slot.pending += 1;
-            table.marked.push((id, frame));
-            self.wake.notify_one();
-        } else if !slot.held && slot.pending == 0 {
-            entry.remove();
-        }
-        receiver
-    }
-
+impl Sessions {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Sessions {
             table: Mutex::new(Table {
                 slots: HashMap::new(),
-                marked: Vec::new(),
                 ended: false,
             }),
-            wake: Notify::new(),
         })
     }
 
-    pub(crate) fn insert(&self, id: u32, events: V) -> io::Result<()> {
+    pub(crate) fn insert(&self, id: u32, events: mpsc::Sender<Event>, low: bool) -> io::Result<()> {
         let mut table = lock(&self.table);
         if table.ended {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -152,18 +74,29 @@ impl<V> Sessions<V> {
                 slot.insert(Slot {
                     events: Some(events),
                     held: true,
-                    pending: 0,
+                    owed: 0,
+                    low,
                 });
                 Ok(())
             }
         }
     }
 
-    pub(crate) fn get(&self, id: u32) -> Option<V>
-    where
-        V: Clone,
-    {
+    pub(crate) fn get(&self, id: u32) -> Option<mpsc::Sender<Event>> {
         lock(&self.table).slots.get(&id)?.target().cloned()
+    }
+
+    pub(crate) fn takes_low(&self, id: u32) -> bool {
+        lock(&self.table)
+            .slots
+            .get(&id)
+            .is_some_and(|slot| slot.low)
+    }
+
+    pub(crate) fn set_low(&self, id: u32) {
+        if let Some(slot) = lock(&self.table).slots.get_mut(&id) {
+            slot.low = true;
+        }
     }
 
     pub(crate) fn none_live(&self) -> bool {
@@ -173,176 +106,103 @@ impl<V> Sessions<V> {
             .any(|slot| slot.target().is_some())
     }
 
-    pub(crate) fn peer_close(&self, id: u32, received: CloseFrame) -> Option<V> {
-        self.settle(&mut lock(&self.table), id, SlotEvent::PeerClosed(received))
+    /// Queues a data frame, refusing a session that no longer takes writes. Under the table
+    /// lock, so nothing follows the answer to the peer's close.
+    pub(crate) fn submit(
+        &self,
+        id: u32,
+        sink: &mut PollSender<Out>,
+        frame: Option<Out>,
+    ) -> io::Result<()> {
+        let table = lock(&self.table);
+        if table.slots.get(&id).and_then(Slot::target).is_none() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        frame.map_or(Ok(()), |frame| sink.send_item(frame).map_err(broken))
     }
 
-    /// A held stream's explicit close, left to the writer.
-    pub(crate) fn close(&self, id: u32, farewell: Farewell) -> io::Result<()> {
+    /// Queues the held stream's close unless the peer closed first. False when the
+    /// underlay has ended.
+    pub(crate) fn submit_close(&self, id: u32, sink: &mut PollSender<Out>) -> bool {
         let mut table = lock(&self.table);
         if table.ended {
-            return if farewell == Farewell::ReadEnded {
-                Ok(())
-            } else {
-                Err(io::ErrorKind::BrokenPipe.into())
-            };
+            return false;
         }
-        self.settle(&mut table, id, SlotEvent::Shutdown);
-        Ok(())
+        if let Some(slot) = table.slots.get_mut(&id)
+            && slot.events.is_some()
+        {
+            if sink.send_item(Out::Close { id }).is_err() {
+                return false;
+            }
+            slot.owed += 1;
+        }
+        true
     }
 
-    /// The stream is gone. A close it owes is left to the writer, since `Drop` cannot wait
-    /// for room in the writer's queue.
-    pub(crate) fn release(&self, id: u32, farewell: Farewell) {
-        self.settle(&mut lock(&self.table), id, SlotEvent::Released(farewell));
+    /// The events to tell of the peer's close, and whether it is to be answered.
+    pub(crate) fn peer_close(
+        &self,
+        id: u32,
+        received: CloseFrame,
+    ) -> Option<(mpsc::Sender<Event>, bool)> {
+        let mut table = lock(&self.table);
+        let slot = table.slots.get_mut(&id)?;
+        let events = slot.events.take()?;
+        let answer = received == CloseFrame::Request;
+        slot.owed += u8::from(answer);
+        Some((events, answer))
+    }
+
+    /// Where data for `id` goes. When nothing takes it, the same step claims the close the
+    /// caller is to queue, which holds the id like any other until it is written.
+    pub(crate) fn target_or_owe(&self, id: u32) -> Option<mpsc::Sender<Event>> {
+        let mut table = lock(&self.table);
+        let slot = table.slots.entry(id).or_insert(Slot {
+            events: None,
+            held: false,
+            owed: 0,
+            low: false,
+        });
+        let target = slot.target().cloned();
+        if target.is_none() {
+            slot.owed += 1;
+        }
+        target
+    }
+
+    /// The stream is gone. True when the caller is to queue its close.
+    pub(crate) fn release(&self, id: u32, close: bool) -> bool {
+        let mut table = lock(&self.table);
+        let Entry::Occupied(mut entry) = table.slots.entry(id) else {
+            return false;
+        };
+        let slot = entry.get_mut();
+        slot.held = false;
+        let owes = close && slot.events.is_some() && slot.owed == 0;
+        if owes {
+            slot.owed = 1;
+        } else if slot.owed == 0 {
+            entry.remove();
+        }
+        owes
+    }
+
+    /// One of the id's closes has been written.
+    pub(crate) fn written(&self, id: u32) {
+        let mut table = lock(&self.table);
+        let Entry::Occupied(mut entry) = table.slots.entry(id) else {
+            return;
+        };
+        let slot = entry.get_mut();
+        slot.owed = slot.owed.saturating_sub(1);
+        if !slot.held && slot.owed == 0 {
+            entry.remove();
+        }
     }
 
     pub(crate) fn end(&self) {
         let mut table = lock(&self.table);
         table.ended = true;
         table.slots.clear();
-        table.marked.clear();
     }
-}
-
-/// What an underlay's writer takes: its queue, and each marked close after what was queued
-/// when the writer picked the mark up. Dropping it ends the sessions, also when the writer
-/// is cancelled before its first poll.
-pub(crate) struct Outbox<T, V> {
-    queue: mpsc::Receiver<T>,
-    sessions: Arc<Sessions<V>>,
-    frame: fn(u32, CloseFrame) -> T,
-    due: VecDeque<(u32, CloseFrame)>,
-    ahead: usize,
-    unflushed: Vec<u32>,
-}
-
-impl<T, V> Outbox<T, V> {
-    pub(crate) fn new(
-        queue: mpsc::Receiver<T>,
-        sessions: Arc<Sessions<V>>,
-        frame: fn(u32, CloseFrame) -> T,
-    ) -> Self {
-        Outbox {
-            queue,
-            sessions,
-            frame,
-            due: VecDeque::new(),
-            ahead: 0,
-            unflushed: Vec::new(),
-        }
-    }
-
-    pub(crate) fn try_next(&mut self) -> Option<T> {
-        if self.due.is_empty() {
-            self.due.extend(lock(&self.sessions.table).marked.drain(..));
-            self.ahead = self.queue.len();
-        }
-        if self.ahead > 0 || self.due.is_empty() {
-            if let Ok(frame) = self.queue.try_recv() {
-                self.ahead = self.ahead.saturating_sub(1);
-                return Some(frame);
-            }
-            self.ahead = 0;
-        }
-        let (id, frame) = self.due.pop_front()?;
-        self.unflushed.push(id);
-        Some((self.frame)(id, frame))
-    }
-
-    /// The closes taken since the last flush are on the wire.
-    pub(crate) fn flushed(&mut self) {
-        if self.unflushed.is_empty() {
-            return;
-        }
-        let mut table = lock(&self.sessions.table);
-        for id in self.unflushed.drain(..) {
-            self.sessions.settle(&mut table, id, SlotEvent::Flushed);
-        }
-    }
-
-    pub(crate) async fn next(&mut self) -> Option<T> {
-        loop {
-            if let Some(frame) = self.try_next() {
-                return Some(frame);
-            }
-            tokio::select! {
-                frame = self.queue.recv() => return frame.or_else(|| self.try_next()),
-                () = self.sessions.wake.notified() => {}
-            }
-        }
-    }
-}
-
-impl<T, V> Drop for Outbox<T, V> {
-    fn drop(&mut self) {
-        self.sessions.end();
-    }
-}
-
-pub(crate) trait SendGate<T: Send> {
-    fn submit(&self, _id: u32, sink: &mut PollSender<T>, frame: Option<T>) -> io::Result<()> {
-        send_reserved(sink, frame)
-    }
-}
-
-impl<T: Send, V> SendGate<T> for Sessions<V> {
-    fn submit(&self, id: u32, sink: &mut PollSender<T>, frame: Option<T>) -> io::Result<()> {
-        let table = lock(&self.table);
-        if table.slots.get(&id).and_then(Slot::target).is_none() {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        send_reserved(sink, frame)
-    }
-}
-
-fn send_reserved<T: Send>(sink: &mut PollSender<T>, frame: Option<T>) -> io::Result<()> {
-    frame.map_or(Ok(()), |frame| sink.send_item(frame).map_err(broken))
-}
-
-pub(crate) fn poll_send<T: Send>(
-    gate: &(impl SendGate<T> + ?Sized),
-    id: u32,
-    sink: &mut PollSender<T>,
-    cx: &mut Context<'_>,
-    frame: Option<impl FnOnce() -> T>,
-) -> Poll<io::Result<()>> {
-    let Some(frame) = frame else {
-        return Poll::Ready(gate.submit(id, sink, None));
-    };
-    let reserved = sink.poll_reserve(cx).map_err(broken)?;
-    gate.submit(id, sink, reserved.is_ready().then(frame))?;
-    reserved.map(Ok)
-}
-
-pub(crate) fn finish_write<T: Send>(
-    sink: &mut PollSender<T>,
-    sent: io::Result<()>,
-    bytes: usize,
-) -> Poll<io::Result<usize>> {
-    if sent.is_err() {
-        sink.abort_send();
-    }
-    Poll::Ready(sent.map(|()| bytes))
-}
-
-pub(crate) fn poll_close<T: Send>(
-    by: CloseBy,
-    sink: &mut PollSender<T>,
-    frame: impl FnOnce() -> T,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<()>> {
-    let done = match by {
-        CloseBy::Handled(done) => done,
-        CloseBy::Queue => {
-            return Poll::Ready(match ready!(sink.poll_reserve(cx)) {
-                Ok(()) => sink.send_item(frame()).map_err(broken),
-                // The session stopped sending, so nothing is left to close; mieru's repeated
-                // `Close` returns nil too.
-                Err(_) => Ok(()),
-            });
-        }
-    };
-    sink.abort_send();
-    Poll::Ready(done)
 }

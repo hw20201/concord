@@ -63,13 +63,17 @@ async fn pending_first_flow_does_not_block_a_second_target_on_the_same_connectio
                 });
                 let opening = client.clone();
                 let first = tokio::spawn(async move {
+                    let target = Target::domain("example.com", 53).unwrap();
                     opening
-                        .open_quic_flow(first_kind, &Target::domain("example.com", 53).unwrap())
+                        .open_quic_flow(match first_kind {
+                            FlowKind::Tcp => FlowRequest::Tcp(&target),
+                            FlowKind::Udp => FlowRequest::Udp,
+                        })
                         .await
                 });
                 first_seen.await.unwrap();
                 let mut second = client
-                    .open_quic_flow(FlowKind::Tcp, &second_target)
+                    .open_quic_flow(FlowRequest::Tcp(&second_target))
                     .await
                     .unwrap();
                 assert_eq!(u64::from(second.send.id()), 4);
@@ -145,11 +149,7 @@ async fn cancelling_a_pending_first_flow_preserves_the_connection_for_a_second_t
             connection.closed().await;
         });
         let opening = client.clone();
-        let first = tokio::spawn(async move {
-            opening
-                .open_quic_flow(FlowKind::Udp, &Target::domain("example.com", 53).unwrap())
-                .await
-        });
+        let first = tokio::spawn(async move { opening.open_quic_flow(FlowRequest::Udp).await });
         first_seen.await.unwrap();
         let cached = client.quic.lock().await.as_ref().unwrap().1.clone();
         first.abort();
@@ -160,7 +160,9 @@ async fn cancelling_a_pending_first_flow_preserves_the_connection_for_a_second_t
                 .expect("cancelled first flow retained its UDP route"),
         );
         let mut flow = client
-            .open_quic_flow(FlowKind::Tcp, &Target::domain("example.net", 443).unwrap())
+            .open_quic_flow(FlowRequest::Tcp(
+                &Target::domain("example.net", 443).unwrap(),
+            ))
             .await
             .unwrap();
         body_buffered.await.unwrap();
@@ -209,19 +211,12 @@ async fn connection_failure_during_the_first_result_requires_fresh_authenticatio
             next.closed().await;
         });
         let opening = client.clone();
-        let first = tokio::spawn(async move {
-            opening
-                .open_quic_flow(FlowKind::Udp, &Target::domain("example.com", 53).unwrap())
-                .await
-        });
+        let first = tokio::spawn(async move { opening.open_quic_flow(FlowRequest::Udp).await });
         first_seen.await.unwrap();
         let stale = client.quic.lock().await.as_ref().unwrap().1.clone();
         release.send(()).unwrap();
         assert!(first.await.unwrap().is_err());
-        let flow = client
-            .open_quic_flow(FlowKind::Udp, &Target::domain("example.com", 53).unwrap())
-            .await
-            .unwrap();
+        let flow = client.open_quic_flow(FlowRequest::Udp).await.unwrap();
         assert_eq!(u64::from(flow.send.id()), 0);
         assert!(stale.connection.close_reason().is_some());
         assert!(!Arc::ptr_eq(
@@ -257,10 +252,6 @@ async fn rejected_udp_setup_releases_its_route_and_reuses_the_authenticated_conn
                 crate::protocol::read_flow_start(&mut recv).await.unwrap(),
                 Some(FlowKind::Udp)
             );
-            assert_eq!(
-                read_request(&mut recv).await.unwrap(),
-                Target::domain("example.com", 53).unwrap()
-            );
             write_flow_result(&mut send, FlowResult::Ready)
                 .await
                 .unwrap();
@@ -268,9 +259,8 @@ async fn rejected_udp_setup_releases_its_route_and_reuses_the_authenticated_conn
         }
         connection.closed().await;
     });
-    let target = Target::domain("example.com", 53).unwrap();
     assert!(matches!(
-        client.open_quic_flow(FlowKind::Udp, &target).await,
+        client.open_quic_flow(FlowRequest::Udp).await,
         Err(OpenFlowError::Setup(SetupResult::FlowLimit))
     ));
     let cached = client.quic.lock().await.as_ref().unwrap().1.clone();
@@ -282,9 +272,8 @@ async fn rejected_udp_setup_releases_its_route_and_reuses_the_authenticated_conn
     let mut requests = tokio::task::JoinSet::new();
     for _ in 0..4 {
         let client = client.clone();
-        let target = target.clone();
         requests.spawn(async move {
-            let flow = client.open_quic_flow(FlowKind::Udp, &target).await.unwrap();
+            let flow = client.open_quic_flow(FlowRequest::Udp).await.unwrap();
             let id = flow.udp.as_ref().unwrap().0.id;
             drop(flow);
             id
@@ -346,7 +335,9 @@ async fn normal_tcp_and_udp_first_flows_pipeline_on_stream_zero_and_reuse_withou
                 let mut flow_start = [0xff];
                 recv.read_exact(&mut flow_start).await.unwrap();
                 assert_eq!(flow_start, [kind as u8]);
-                assert_eq!(read_request(&mut recv).await.unwrap(), expected);
+                if kind == FlowKind::Tcp {
+                    assert_eq!(read_request(&mut recv).await.unwrap(), expected);
+                }
                 write_flow_result(&mut send, FlowResult::Ready)
                     .await
                     .unwrap();
@@ -377,7 +368,7 @@ async fn normal_tcp_and_udp_first_flows_pipeline_on_stream_zero_and_reuse_withou
                     .await
                     .unwrap();
             } else {
-                let mut flow = crate::vector::udp_flow::open_udp(client.clone(), &target)
+                let mut flow = crate::vector::udp_flow::open_udp(client.clone())
                     .await
                     .unwrap();
                 flow.close().await;

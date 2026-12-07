@@ -1,28 +1,25 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fmt::{self, Write as _};
-use std::io::{self, Read};
+use std::io::Read;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::display::Base64Display;
-use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use concord_common::ScriptNotification;
 use concord_config::mitm::text::canonical_header;
 use concord_tls::TrustStore;
 use rand::Rng;
 
-use super::bytecode::Thrown;
-use crate::body_pool::{BodyLease, BodyPool, reserve_charged};
+use crate::body_pool::{BodyLease, BodyPool};
+use rquickjs::function::Func;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Object, Runtime, Value,
+    CatchResultExt, CaughtError, Context, Ctx, Exception, FromJs, Function, IntoJs, Object,
+    Runtime, TypedArray, Value,
 };
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use url::Url;
@@ -38,17 +35,28 @@ pub(super) const POLYFILL: &str = include_str!("polyfill.js");
 pub(super) const PRELUDE: &str = include_str!("prelude.js");
 pub(super) const QUANTUMULT: &str = include_str!("quantumult.js");
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_LOG_LINE: usize = 4096;
+const MAX_REQUESTS: usize = 20;
+const MAX_TIMERS: usize = 64;
+const MAX_TIMER_DELAY: Duration = Duration::from_secs(24 * 3600);
 const NO_DONE: &str = "the script ended without calling $done";
 const CANCELLED: &str = "the script was cancelled";
 
 enum Msg {
-    Http { id: u32, json: Input },
+    Http { id: u32, reply: CallbackArgs },
     Stop,
 }
 
 struct HttpJob {
     id: u32,
     json: String,
+    body: Option<Vec<u8>>,
+}
+
+/// What `$httpClient` hands its callback: the response's head, or why there is none, and its body.
+struct CallbackArgs {
+    head: String,
+    body: Option<Body>,
 }
 
 struct Cancel {
@@ -65,7 +73,8 @@ impl Drop for Cancel {
 
 struct Setup {
     program: Arc<Compiled>,
-    input: Input,
+    input: String,
+    body: Option<Body>,
     store: Arc<Store>,
     name: String,
     console: Option<ConsoleSink>,
@@ -110,78 +119,69 @@ fn os_name() -> &'static str {
     }
 }
 
-#[derive(Serialize)]
-enum BodyPayload<'a> {
-    #[serde(rename = "b", serialize_with = "as_base64")]
-    Binary(&'a [u8]),
-    #[serde(rename = "s", serialize_with = "as_text")]
-    Text(&'a [u8]),
-}
+/// Bytes the engine takes as a `Uint8Array` of its own, within its memory limit.
+struct Octets<T>(T);
 
-impl<'a> BodyPayload<'a> {
-    fn of(data: &'a [u8], binary: bool) -> Self {
-        if binary {
-            BodyPayload::Binary(data)
-        } else {
-            BodyPayload::Text(data)
-        }
-    }
-}
-
-// Both stream into the input, so a body has no copy beside it.
-fn as_base64<S: Serializer>(data: &&[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(&Base64Display::new(data, &STANDARD))
-}
-
-fn as_text<S: Serializer>(data: &&[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(&fmt::from_fn(|out| {
-        data.utf8_chunks().try_for_each(|chunk| {
-            out.write_str(chunk.valid())?;
-            if chunk.invalid().is_empty() {
-                Ok(())
-            } else {
-                out.write_char(char::REPLACEMENT_CHARACTER)
-            }
-        })
-    }))
-}
-
-/// A script's input, and the quota for the body in it until JavaScript has its own copy.
-#[derive(Default)]
-pub(super) struct Input {
-    pub(super) text: String,
-    _lease: Option<BodyLease>,
-}
-
-/// Dropped, with its quota, once the engine holds the string.
-impl<'js> IntoJs<'js> for Input {
+impl<'js, T: AsRef<[u8]>> IntoJs<'js> for Octets<T> {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-        self.text.as_str().into_js(ctx)
+        TypedArray::new_copy(ctx.clone(), self.0).map(TypedArray::into_value)
     }
 }
 
-/// The input as it is written, which `lease` has to cover before it grows.
-struct Charged {
-    buf: Vec<u8>,
-    lease: Option<BodyLease>,
+/// A body on its way into the engine, which sees it as bytes or as text, with the quota for
+/// the host's copy until the engine has its own.
+pub(super) struct Body {
+    data: Bytes,
+    binary: bool,
+    _lease: BodyLease,
 }
 
-impl io::Write for Charged {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let need = self.buf.len() + data.len();
-        if let Some(lease) = self.lease.as_mut()
-            && !reserve_charged(&mut self.buf, need, usize::MAX, |target| {
-                lease.ensure(target)
-            })
-        {
-            return Err(io::Error::other("the MITM memory budget is full"));
+impl Body {
+    /// Repairing text that is not UTF-8 takes a copy, charged to `lease` on top of what it holds.
+    fn new(mut data: Bytes, binary: bool, mut lease: BodyLease) -> Result<Body, ScriptError> {
+        if !binary && std::str::from_utf8(&data).is_err() {
+            let pieces = || {
+                data.utf8_chunks().flat_map(|chunk| {
+                    let bad = !chunk.invalid().is_empty();
+                    [chunk.valid(), if bad { "\u{FFFD}" } else { "" }]
+                })
+            };
+            let length = pieces().map(str::len).sum();
+            if !lease.ensure(lease.accounted() + length) {
+                return Err(ScriptError("the MITM memory budget is full".to_string()));
+            }
+            let mut text = String::with_capacity(length);
+            text.extend(pieces());
+            data = text.into();
         }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
+        Ok(Body {
+            data,
+            binary,
+            _lease: lease,
+        })
     }
+}
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+impl<'js> IntoJs<'js> for Body {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        if self.binary {
+            Octets(&self.data).into_js(ctx)
+        } else {
+            std::str::from_utf8(&self.data)?.into_js(ctx)
+        }
+    }
+}
+
+/// Bytes the script hands over, as a string or a `Uint8Array`.
+struct Given(Vec<u8>);
+
+impl<'js> FromJs<'js> for Given {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Self> {
+        if let Some(text) = value.as_string() {
+            return Ok(Given(text.to_string()?.into_bytes()));
+        }
+        let array = TypedArray::<u8>::from_js(ctx, value)?;
+        Ok(Given(super::bytecode::copy_bytes(&array)))
     }
 }
 
@@ -195,16 +195,12 @@ struct RequestPayload<'a> {
     scheme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<BodyPayload<'a>>,
 }
 
 #[derive(Serialize)]
 struct ResponsePayload<'a, H = HeaderList> {
     status: u16,
     headers: &'a H,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<BodyPayload<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trailers: Option<&'a HeaderList>,
 }
@@ -234,10 +230,7 @@ struct InputPayload<'a> {
     response: Option<ResponsePayload<'a>>,
 }
 
-pub(super) fn build_input(
-    invocation: &ScriptInvocation,
-    pool: &Arc<BodyPool>,
-) -> Result<Input, ScriptError> {
+pub(super) fn build_input(invocation: &ScriptInvocation) -> Result<String, ScriptError> {
     let mut session = [0u8; 4];
     rand::rng().fill_bytes(&mut session);
     let started = SystemTime::now()
@@ -262,10 +255,6 @@ pub(super) fn build_input(
             headers: &request.header,
             scheme,
             path,
-            body: request
-                .body
-                .as_deref()
-                .map(|data| BodyPayload::of(data, invocation.binary_body)),
         }
     });
     let response = invocation
@@ -274,10 +263,6 @@ pub(super) fn build_input(
         .map(|response| ResponsePayload {
             status: response.status,
             headers: &response.header,
-            body: response
-                .body
-                .as_deref()
-                .map(|data| BodyPayload::of(data, invocation.binary_body)),
             trailers: response.trailers.as_ref(),
         });
     let payload = InputPayload {
@@ -297,51 +282,29 @@ pub(super) fn build_input(
         request,
         response,
     };
-    let carries_body = payload.request.as_ref().is_some_and(|it| it.body.is_some())
-        || payload
-            .response
-            .as_ref()
-            .is_some_and(|it| it.body.is_some());
-    let lease = carries_body.then(|| BodyLease::empty(pool.clone()));
-    encode(&payload, lease)
+    serde_json::to_string(&payload).map_err(|err| ScriptError(err.to_string()))
 }
 
-fn encode(payload: &impl Serialize, lease: Option<BodyLease>) -> Result<Input, ScriptError> {
-    let mut input = Charged {
-        buf: Vec::new(),
-        lease,
+/// The one body the prelude shows: the response's to a response script, else the request's.
+fn input_body(
+    invocation: &ScriptInvocation,
+    pool: &Arc<BodyPool>,
+) -> Result<Option<Body>, ScriptError> {
+    let body = if invocation.kind == "http-response" {
+        invocation.response.as_ref().and_then(|it| it.body.as_ref())
+    } else {
+        invocation.request.as_ref().and_then(|it| it.body.as_ref())
     };
-    serde_json::to_writer(&mut input, payload).map_err(|err| ScriptError(err.to_string()))?;
-    Ok(Input {
-        text: String::from_utf8(input.buf).map_err(|err| ScriptError(err.to_string()))?,
-        _lease: input.lease,
+    body.map(|data| {
+        let lease = BodyLease::empty(pool.clone());
+        Body::new(data.clone(), invocation.binary_body, lease)
     })
+    .transpose()
 }
 
-/// A script's source and, once a run has compiled it, its bytecode.
 pub(super) struct Compiled {
-    source: String,
+    pub(super) bytecode: Vec<u8>,
     pub(super) quantumult: bool,
-    bytecode: std::sync::Mutex<Option<Arc<[u8]>>>,
-}
-
-impl Compiled {
-    pub(super) fn new(quantumult: bool, source: String) -> Compiled {
-        Compiled {
-            source,
-            quantumult,
-            bytecode: std::sync::Mutex::new(None),
-        }
-    }
-
-    fn bytecode(&self, memory_limit: usize) -> Result<Arc<[u8]>, Thrown> {
-        if let Some(cached) = concord_common::sync::lock(&self.bytecode).clone() {
-            return Ok(cached);
-        }
-        let compiled: Arc<[u8]> = super::bytecode::compile(&self.source, memory_limit)?.into();
-        let mut guard = concord_common::sync::lock(&self.bytecode);
-        Ok(guard.get_or_insert_with(|| Arc::clone(&compiled)).clone())
-    }
 }
 
 pub(super) async fn execute(
@@ -363,7 +326,8 @@ pub(super) async fn execute(
     };
     let setup = Setup {
         program,
-        input: build_input(&invocation, pool)?,
+        input: build_input(&invocation)?,
+        body: input_body(&invocation, pool)?,
         store,
         name: invocation.name.clone(),
         console: invocation.console.clone(),
@@ -402,8 +366,8 @@ pub(super) async fn execute(
             Some(job) = requests.recv() => {
                 let (client, wake) = (client.clone(), wake.clone());
                 fetches.spawn(async move {
-                    let json = answer(&client, &job.json).await;
-                    let _ = wake.send(Msg::Http { id: job.id, json });
+                    let reply = answer(&client, &job.json, job.body).await;
+                    let _ = wake.send(Msg::Http { id: job.id, reply });
                 });
             }
         }
@@ -415,7 +379,6 @@ struct RequestJson {
     method: String,
     url: String,
     headers: Vec<(String, Vec<String>)>,
-    body: Option<BodyJson>,
     timeout: Option<f64>,
     redirect: bool,
     #[serde(default)]
@@ -423,24 +386,8 @@ struct RequestJson {
     insecure: bool,
 }
 
-#[derive(Deserialize, Default)]
-struct BodyJson {
-    s: Option<String>,
-    b: Option<String>,
-}
-
-impl BodyJson {
-    fn bytes(&self) -> Option<Vec<u8>> {
-        match (&self.b, &self.s) {
-            (Some(encoded), _) => STANDARD.decode(encoded).ok(),
-            (None, Some(text)) => Some(text.clone().into_bytes()),
-            (None, None) => None,
-        }
-    }
-}
-
 /// The request a script's `$httpClient` call sent, as the prelude wrote it.
-pub(super) fn fetch_of(json: &str) -> serde_json::Result<Fetch> {
+pub(super) fn fetch_of(json: &str, body: Option<Vec<u8>>) -> serde_json::Result<Fetch> {
     let request: RequestJson = serde_json::from_str(json)?;
     let timeout = request
         .timeout
@@ -451,7 +398,7 @@ pub(super) fn fetch_of(json: &str) -> serde_json::Result<Fetch> {
         method: request.method,
         url: request.url,
         headers: request.headers,
-        body: request.body.as_ref().and_then(BodyJson::bytes),
+        body,
         timeout,
         redirect: request.redirect,
         binary: request.binary,
@@ -459,143 +406,148 @@ pub(super) fn fetch_of(json: &str) -> serde_json::Result<Fetch> {
     })
 }
 
-async fn answer(client: &Client, json: &str) -> Input {
-    let failed = |message: String| Input {
-        text: json!({ "error": message }).to_string(),
-        ..Input::default()
+async fn answer(client: &Client, json: &str, body: Option<Vec<u8>>) -> CallbackArgs {
+    let reply = async {
+        let fetch = fetch_of(json, body).map_err(|err| err.to_string())?;
+        let binary = fetch.binary;
+        let fetched = client.fetch(fetch).await?;
+        let head = serde_json::to_string(&ResponsePayload {
+            status: fetched.status,
+            headers: &fetched.headers,
+            trailers: None,
+        })
+        .map_err(|err| err.to_string())?;
+        let body = Body::new(fetched.body, binary, fetched.lease).map_err(|err| err.0)?;
+        Ok::<_, String>(CallbackArgs {
+            head,
+            body: Some(body),
+        })
     };
-    let fetch = match fetch_of(json) {
-        Ok(fetch) => fetch,
-        Err(err) => return failed(err.to_string()),
-    };
-    let binary = fetch.binary;
-    match client.fetch(fetch).await {
-        Ok(fetched) => {
-            let payload = ResponsePayload {
-                status: fetched.status,
-                headers: &fetched.headers,
-                body: Some(BodyPayload::of(&fetched.body, binary)),
-                trailers: None,
-            };
-            encode(&payload, Some(fetched.lease.sibling()))
-                .unwrap_or_else(|err| failed(err.to_string()))
-        }
-        Err(message) => failed(message),
-    }
+    reply.await.unwrap_or_else(|message| CallbackArgs {
+        head: json!({ "error": message }).to_string(),
+        body: None,
+    })
 }
 
 struct State {
     timers: RefCell<HashMap<u32, Instant>>,
     http: Cell<usize>,
-    done: RefCell<Option<String>>,
+    done: RefCell<Option<(String, Option<Vec<u8>>)>>,
 }
 
 fn install(
     ctx: &Ctx<'_>,
     state: &Rc<State>,
     setup: &Rc<Setup>,
-    input: Input,
+    input: String,
+    body: Option<Body>,
 ) -> rquickjs::Result<()> {
     let native = Object::new(ctx.clone())?;
-    let input = RefCell::new(Some(input));
+    let input = Cell::new(Some(input));
     native.set(
         "input",
-        Function::new(ctx.clone(), move || {
-            input.borrow_mut().take().unwrap_or_default()
-        })?,
+        Func::from(move || input.take().unwrap_or_default()),
     )?;
+    let body = Cell::new(body);
+    native.set("body", Func::from(move || body.take()))?;
     let done = state.clone();
+    let on_done = move |json: String, body: Option<Given>| {
+        let body = body.map(|given| given.0);
+        done.done.borrow_mut().get_or_insert((json, body));
+    };
+    native.set("done", Func::from(on_done))?;
     native.set(
-        "done",
-        Function::new(ctx.clone(), move |json: String| {
-            done.done.borrow_mut().get_or_insert(json);
-        })?,
+        "utf8Encode",
+        Func::from(|text: String| Octets(text.into_bytes())),
     )?;
+    let decode = |data: Given, fatal: bool| {
+        if fatal {
+            String::from_utf8(data.0).ok()
+        } else {
+            Some(String::from_utf8_lossy(&data.0).into_owned())
+        }
+    };
+    native.set("utf8Decode", Func::from(decode))?;
     let timers = state.clone();
-    native.set(
-        "timer",
-        Function::new(ctx.clone(), move |id: u32, ms: f64| {
-            let delay = if ms.is_finite() && ms > 0.0 {
-                Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX)
-            } else {
-                Duration::ZERO
-            };
-            if let Some(due) = Instant::now().checked_add(delay) {
-                timers.timers.borrow_mut().insert(id, due);
-            }
-        })?,
-    )?;
+    let timer = move |ctx: Ctx<'_>, id: u32, ms: f64| {
+        if timers.timers.borrow().len() >= MAX_TIMERS {
+            let full = format!("more than {MAX_TIMERS} timers are pending");
+            return Err(Exception::throw_message(&ctx, &full));
+        }
+        // `max` first: it turns a NaN into no delay, where `clamp` would keep it.
+        let secs = (ms / 1000.0).max(0.0).min(MAX_TIMER_DELAY.as_secs_f64());
+        let due = Instant::now() + Duration::from_secs_f64(secs);
+        timers.timers.borrow_mut().insert(id, due);
+        Ok(())
+    };
+    native.set("timer", Func::from(timer))?;
     let timers = state.clone();
-    native.set(
-        "cancel",
-        Function::new(ctx.clone(), move |id: u32| {
-            timers.timers.borrow_mut().remove(&id);
-        })?,
-    )?;
+    let cancel = move |id: u32| {
+        timers.timers.borrow_mut().remove(&id);
+    };
+    native.set("cancel", Func::from(cancel))?;
     let log = setup.clone();
-    native.set(
-        "log",
-        Function::new(ctx.clone(), move |level: String, line: String| {
-            match level.as_str() {
-                "debug" => tracing::debug!("[MITM] {}: {line}", log.name),
-                "warn" => tracing::warn!("[MITM] {}: {line}", log.name),
-                "error" => tracing::error!("[MITM] {}: {line}", log.name),
-                _ => tracing::info!("[MITM] {}: {line}", log.name),
-            }
-            if let Some(console) = &log.console {
-                console(&line);
-            }
-        })?,
-    )?;
+    let line = move |level: String, text: rquickjs::CString<'_>| {
+        let line = console_line(super::bytecode::string_bytes(&text));
+        match level.as_str() {
+            "debug" => tracing::debug!("[MITM] {}: {line}", log.name),
+            "warn" => tracing::warn!("[MITM] {}: {line}", log.name),
+            "error" => tracing::error!("[MITM] {}: {line}", log.name),
+            _ => tracing::info!("[MITM] {}: {line}", log.name),
+        }
+        if let Some(console) = &log.console {
+            console(&line);
+        }
+    };
+    native.set("log", Func::from(line))?;
     let notify = setup.clone();
-    native.set(
-        "notify",
-        Function::new(
-            ctx.clone(),
-            move |title: String, subtitle: String, body: String, url: String| {
-                emit_notification(&notify, title, subtitle, body, url);
-            },
-        )?,
-    )?;
+    let post = move |title: String, subtitle: String, body: String, url: String| {
+        emit_notification(&notify, title, subtitle, body, url);
+    };
+    native.set("notify", Func::from(post))?;
     let store = setup.store.clone();
-    native.set(
-        "read",
-        Function::new(ctx.clone(), move |key: String| store.read(&key))?,
-    )?;
+    native.set("read", Func::from(move |key: String| store.read(&key)))?;
     let store = setup.store.clone();
-    native.set(
-        "write",
-        Function::new(ctx.clone(), move |key: String, value: String| {
-            store.write(&key, &value)
-        })?,
-    )?;
+    let write = move |key: String, value: String| store.write(&key, &value);
+    native.set("write", Func::from(write))?;
     let store = setup.store.clone();
-    native.set(
-        "remove",
-        Function::new(ctx.clone(), move |key: String| store.remove(&key))?,
-    )?;
+    native.set("remove", Func::from(move |key: String| store.remove(&key)))?;
     let limit = setup.max_body;
-    native.set(
-        "ungzip",
-        Function::new(ctx.clone(), move |encoded: String| ungzip(&encoded, limit))?,
-    )?;
+    let gunzip = move |data: Given| ungzip(&data.0, limit).map(Octets);
+    native.set("ungzip", Func::from(gunzip))?;
     let http = state.clone();
     let jobs = setup.jobs.clone();
-    native.set(
-        "http",
-        Function::new(ctx.clone(), move |id: u32, json: String| {
-            http.http.set(http.http.get() + 1);
-            let _ = jobs.send(HttpJob { id, json });
-        })?,
-    )?;
+    let send = move |ctx: Ctx<'_>, id: u32, json: String, body: Option<Given>| {
+        if http.http.get() >= MAX_REQUESTS {
+            let full = format!("more than {MAX_REQUESTS} requests are running");
+            return Err(Exception::throw_message(&ctx, &full));
+        }
+        http.http.set(http.http.get() + 1);
+        let body = body.map(|given| given.0);
+        let _ = jobs.send(HttpJob { id, json, body });
+        Ok(())
+    };
+    native.set("http", Func::from(send))?;
     ctx.globals().set("__native", native)
 }
 
+/// QuickJS hands over each lone surrogate as three bytes that are not UTF-8; the surrogate becomes
+/// one U+FFFD, and one scalar value of the cut.
+fn console_line(bytes: &[u8]) -> String {
+    let mut chars = bytes.utf8_chunks().flat_map(|chunk| {
+        let lead = chunk.invalid().first().filter(|byte| *byte & 0xC0 != 0x80);
+        let lone = lead.map(|_| char::REPLACEMENT_CHARACTER);
+        chunk.valid().chars().chain(lone)
+    });
+    let mut line: String = chars.by_ref().take(MAX_LOG_LINE).collect();
+    if chars.next().is_some() {
+        line.push('…');
+    }
+    line
+}
+
 fn emit_notification(setup: &Setup, title: String, subtitle: String, body: String, url: String) {
-    tracing::info!(
-        "[MITM] {} notifies {title:?} {subtitle:?} {body:?}",
-        setup.name
-    );
+    tracing::info!("[MITM] {} posted a notification", setup.name);
     if let Some(console) = &setup.console {
         let parts: Vec<&str> = [title.as_str(), subtitle.as_str(), body.as_str()]
             .into_iter()
@@ -617,21 +569,20 @@ fn emit_notification(setup: &Setup, title: String, subtitle: String, body: Strin
     }
 }
 
-fn ungzip(encoded: &str, limit: i64) -> Option<String> {
-    let data = STANDARD.decode(encoded).ok()?;
+fn ungzip(data: &[u8], limit: i64) -> Option<Vec<u8>> {
     let cap = u64::try_from(limit).ok()?;
     let mut out = Vec::new();
-    flate2::read::MultiGzDecoder::new(data.as_slice())
+    flate2::read::MultiGzDecoder::new(data)
         .take(cap + 1)
         .read_to_end(&mut out)
         .ok()?;
-    (out.len() as u64 <= cap).then(|| STANDARD.encode(out))
+    (out.len() as u64 <= cap).then_some(out)
 }
 
-fn call(ctx: &Ctx<'_>, name: &str, id: u32, json: Option<Input>) -> Result<(), String> {
+fn call(ctx: &Ctx<'_>, name: &str, id: u32, reply: Option<CallbackArgs>) -> Result<(), String> {
     let function: Function<'_> = ctx.globals().get(name).map_err(|err| err.to_string())?;
-    let result = match json {
-        Some(json) => function.call::<_, Value<'_>>((id, json)),
+    let result = match reply {
+        Some(reply) => function.call::<_, Value<'_>>((id, reply.head, reply.body)),
         None => function.call::<_, Value<'_>>((id,)),
     };
     result.catch(ctx).map(|_| ()).map_err(|err| describe(&err))
@@ -639,17 +590,11 @@ fn call(ctx: &Ctx<'_>, name: &str, id: u32, json: Option<Input>) -> Result<(), S
 
 fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
     let fail = |message: String| ScriptError(message);
-    let limit = usize::try_from(setup.memory_limit).unwrap_or(0);
-    // Compile bytecode before constructing the execution runtime so two runtimes never coexist
-    // inside one concurrency slot, and enforce the same per-slot memory limit during compile.
-    let prelude =
-        super::bytecode::prelude(setup.program.quantumult, limit).map_err(|e| fail(e.into()))?;
-    let program = setup.program.bytecode(limit).map_err(|e| fail(e.into()))?;
+    let prelude = super::bytecode::prelude(setup.program.quantumult).map_err(|e| fail(e.into()))?;
 
     let runtime = Runtime::new().map_err(|err| fail(err.to_string()))?;
-    if limit > 0 {
-        runtime.set_memory_limit(limit);
-    }
+    // `Program::run` keeps it within a script slot, which is a `usize`.
+    runtime.set_memory_limit(setup.memory_limit as usize);
     let flag = setup.cancel.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || flag.load(Ordering::Relaxed))));
     let context = Context::full(&runtime).map_err(|err| fail(err.to_string()))?;
@@ -659,12 +604,13 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
         done: RefCell::new(None),
     });
     let input = std::mem::take(&mut setup.input);
+    let body = setup.body.take();
     let setup = Rc::new(setup);
 
     let started = context.with(|ctx| -> Result<(), String> {
-        install(&ctx, &state, &setup, input).map_err(|err| err.to_string())?;
-        super::bytecode::run(&ctx, &prelude)?;
-        match super::bytecode::run(&ctx, &program) {
+        install(&ctx, &state, &setup, input, body).map_err(|err| err.to_string())?;
+        super::bytecode::run(&ctx, prelude)?;
+        match super::bytecode::run(&ctx, &setup.program.bytecode) {
             Err(thrown) if state.done.borrow().is_none() => Err(thrown.into()),
             _ => Ok(()),
         }
@@ -691,8 +637,8 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
         if setup.cancel.load(Ordering::Relaxed) {
             return Err(fail(CANCELLED.to_string()));
         }
-        if let Some(json) = state.done.borrow_mut().take() {
-            return parse_result(&json).map_err(fail);
+        if let Some((json, body)) = state.done.borrow_mut().take() {
+            return parse_result(&json, body).map_err(fail);
         }
         let next = state.timers.borrow().values().min().copied();
         if next.is_none() && state.http.get() == 0 {
@@ -711,9 +657,9 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 return Err(fail(CANCELLED.to_string()));
             }
-            Ok(Msg::Http { id, json }) => {
+            Ok(Msg::Http { id, reply }) => {
                 state.http.set(state.http.get().saturating_sub(1));
-                context.with(|ctx| call(&ctx, "__httpDone", id, Some(json)))
+                context.with(|ctx| call(&ctx, "__httpDone", id, Some(reply)))
             }
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
@@ -746,7 +692,6 @@ struct DoneJson {
     url: Option<String>,
     status: Option<i64>,
     header: Option<Vec<(String, Vec<String>)>>,
-    body: Option<BodyJson>,
     trailers: Option<Vec<(String, Vec<String>)>>,
     response: Option<ResponseJson>,
     abort: Option<bool>,
@@ -757,7 +702,6 @@ struct DoneJson {
 struct ResponseJson {
     status: Option<i64>,
     header: Option<Vec<(String, Vec<String>)>>,
-    body: Option<BodyJson>,
 }
 
 fn to_list(header: Vec<(String, Vec<String>)>) -> HeaderList {
@@ -770,26 +714,24 @@ fn to_list(header: Vec<(String, Vec<String>)>) -> HeaderList {
     list
 }
 
-fn parse_result(json: &str) -> Result<ScriptResult, String> {
-    let done: DoneJson = serde_json::from_str(json)
-        .map_err(|err| format!("the script's result is unreadable: {err}"))?;
+/// `body` is the answer's when the result carries one, else the message's.
+fn parse_result(json: &str, mut body: Option<Vec<u8>>) -> Result<ScriptResult, String> {
+    let done: DoneJson =
+        serde_json::from_str(json).map_err(|_| "the script's result is unreadable".to_string())?;
     let status = |value: Option<i64>| value.and_then(|n| u16::try_from(n).ok()).unwrap_or(0);
+    let response = done.response.map(|answer| ScriptResponse {
+        status: status(answer.status),
+        header: answer.header.map(to_list).unwrap_or_default(),
+        body: body.take().map(Bytes::from),
+        trailers: None,
+    });
     Ok(ScriptResult {
         url: done.url.unwrap_or_default(),
         status: status(done.status),
         header: done.header.map(to_list),
-        body: done.body.as_ref().and_then(BodyJson::bytes),
+        body,
         trailers: done.trailers.map(to_list),
-        response: done.response.map(|answer| ScriptResponse {
-            status: status(answer.status),
-            header: answer.header.map(to_list).unwrap_or_default(),
-            body: answer
-                .body
-                .as_ref()
-                .and_then(BodyJson::bytes)
-                .map(Bytes::from),
-            trailers: None,
-        }),
+        response,
         abort: done.abort.unwrap_or(false),
         value: done.value.unwrap_or_default().into_bytes(),
     })
@@ -815,32 +757,16 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn http_callback_charges_the_body_while_it_encodes_the_json() {
-        let server = start_server(false, &[], Arc::new(|_| Reply::ok("callback"))).await;
-        let client = callback_client(server.addr);
-        let collected = client.fetch(fetch_of(GET).unwrap()).await.unwrap();
-        let body_charge = collected.lease.accounted();
-        assert_eq!(body_charge, collected.body.len());
-        assert!(body_charge > 0);
-        drop(collected);
-
-        let json = answer(&client, GET).await;
-        assert!(json.text.contains("callback"));
-        let json_charge = client.pool.used();
-        assert_eq!(json_charge, json.text.capacity());
-        drop(json);
-
-        client.pool.set_limit(body_charge.max(json_charge));
-        let json = answer(&client, GET).await;
-        assert_eq!(json.text, r#"{"error":"the MITM memory budget is full"}"#);
-        drop(json);
-        assert_eq!(client.pool.used(), 0);
-
-        client.pool.set_limit(body_charge + json_charge);
-        let json = answer(&client, GET).await;
-        assert!(json.text.contains("callback"));
-        assert_eq!(client.pool.used(), json_charge);
+    #[test]
+    fn a_repaired_text_body_is_charged_its_repaired_length() {
+        for bytes in [&b"abc\xff"[..], b"\xffabc", b"a\xe4\xb8"] {
+            let pool = BodyPool::new(64);
+            let lease = BodyLease::empty(pool.clone());
+            let body = Body::new(Bytes::from_static(bytes), false, lease).unwrap();
+            let repaired = String::from_utf8_lossy(bytes);
+            assert_eq!(body.data, repaired.as_bytes());
+            assert_eq!(pool.used(), repaired.len());
+        }
     }
 
     #[tokio::test]
@@ -848,40 +774,31 @@ mod tests {
         let server = start_server(
             false,
             &[],
-            Arc::new(|_| Reply::ok("").with("X-Callback", "present")),
+            Arc::new(|_| Reply::ok("callback").with("X-Callback", "present")),
         )
         .await;
         let client = callback_client(server.addr);
-        client.pool.set_limit(1);
-        let denied = answer(&client, GET).await;
-        assert_eq!(denied.text, r#"{"error":"the MITM memory budget is full"}"#);
-        assert_eq!(client.pool.used(), 0);
-
-        client.pool.set_limit(1 << 16);
         for deliver in [true, false] {
-            let json = answer(&client, GET).await;
-            let len = json.text.len();
-            let payload: serde_json::Value = serde_json::from_str(&json.text).unwrap();
-            assert_eq!(payload["body"]["s"], "");
-            assert!(json.text.contains("present"));
+            let reply = answer(&client, GET, None).await;
+            assert!(reply.head.contains("present"));
             let (send, receive) = mpsc::channel();
-            assert!(send.send(Msg::Http { id: 1, json }).is_ok());
-            assert!(client.pool.used() >= len);
+            assert!(send.send(Msg::Http { id: 1, reply }).is_ok());
+            assert_eq!(client.pool.used(), "callback".len());
             if deliver {
-                let Msg::Http { id, json } = receive.recv().unwrap() else {
+                let Msg::Http { id, reply } = receive.recv().unwrap() else {
                     panic!("expected the queued HTTP result");
                 };
                 let runtime = Runtime::new().unwrap();
                 let context = Context::full(&runtime).unwrap();
                 context.with(|ctx| {
                     ctx.eval::<(), _>(
-                        "globalThis.accept = (_, json) => { globalThis.saved = json; }",
+                        "globalThis.accept = (_, head, body) => { globalThis.saved = body; }",
                     )
                     .unwrap();
-                    call(&ctx, "accept", id, Some(json)).unwrap();
+                    call(&ctx, "accept", id, Some(reply)).unwrap();
                     assert_eq!(client.pool.used(), 0);
                     let saved: String = ctx.globals().get("saved").unwrap();
-                    assert!(saved.contains("present"));
+                    assert_eq!(saved, "callback");
                 });
             }
             drop(receive);

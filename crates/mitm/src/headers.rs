@@ -44,17 +44,11 @@ pub(crate) fn parse_header_list(list: &HeaderList) -> (HeaderMap, bool) {
     (map, invalid_framing)
 }
 
-/// What frames the message is the body sent's to decide.
+/// What frames the message is the body sent's to decide, and what describes one hop is not
+/// the script's to pass on.
 pub(crate) fn script_header(mut map: HeaderMap) -> HeaderMap {
-    for name in [
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-    ] {
-        map.remove(name);
-    }
+    remove_hop_by_hop(&mut map);
+    map.remove(CONTENT_LENGTH);
     map
 }
 
@@ -149,9 +143,9 @@ const HOP_BY_HOP: [&str; 7] = [
     "transfer-encoding",
 ];
 
-/// Removes the headers that describe one hop, as a reverse proxy does; `upgrade`
-/// stays when the exchange is a protocol switch, and `te: trailers` for gRPC.
-pub(crate) fn remove_hop_by_hop(map: &mut HeaderMap, keep_upgrade: bool) {
+/// Removes the headers that describe one hop, as a reverse proxy does; `te: trailers`
+/// stays for gRPC.
+pub(crate) fn remove_hop_by_hop(map: &mut HeaderMap) {
     let named: Vec<String> = map
         .get_all(http::header::CONNECTION)
         .iter()
@@ -171,14 +165,9 @@ pub(crate) fn remove_hop_by_hop(map: &mut HeaderMap, keep_upgrade: bool) {
         .copied()
         .chain(named.iter().map(String::as_str))
     {
-        if keep_upgrade && name == "connection" {
-            continue;
-        }
         map.remove(name);
     }
-    if !keep_upgrade {
-        map.remove(http::header::UPGRADE);
-    }
+    map.remove(http::header::UPGRADE);
     if trailers {
         map.insert(http::header::TE, HeaderValue::from_static("trailers"));
     }
@@ -222,7 +211,8 @@ mod tests {
     fn script_headers_drop_what_frames_the_message() {
         let list = HeaderList::from([
             ("Content-Length".to_string(), vec!["9".to_string()]),
-            ("Connection".to_string(), vec!["close".to_string()]),
+            ("Connection".to_string(), vec!["close, x-hop".to_string()]),
+            ("X-Hop".to_string(), vec!["1".to_string()]),
             ("X-A".to_string(), vec!["b".to_string()]),
         ]);
         let map = script_header(from_list(&list));
@@ -242,15 +232,12 @@ mod tests {
             map
         };
         let mut plain = build();
-        remove_hop_by_hop(&mut plain, false);
+        remove_hop_by_hop(&mut plain);
         assert!(plain.contains_key("x-keep") && plain.contains_key("te"));
         assert!(
             !plain.contains_key("connection")
                 && !plain.contains_key("x-private")
                 && !plain.contains_key("upgrade")
         );
-        let mut switching = build();
-        remove_hop_by_hop(&mut switching, true);
-        assert!(switching.contains_key("upgrade") && switching.contains_key("connection"));
     }
 }

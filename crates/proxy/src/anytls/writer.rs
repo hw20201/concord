@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use super::frame::{
     CMD_FIN, CMD_PSH, CMD_SYN, Framer, HEADER, MAX_FRAME, data_frames, frame, header,
 };
-use super::owner::{FinRequest, QueuedLease, SessionCloseGuard};
+use super::owner::{FinRequest, SessionCloseGuard};
 use super::session::{ClientSession, Session};
 use crate::util::lock;
 
@@ -25,7 +25,7 @@ pub(super) enum OwnedWrite {
 
 pub(super) enum OwnedWriteTry {
     Done,
-    Queue(QueuedLease),
+    Queue,
     Stale,
 }
 
@@ -39,7 +39,6 @@ pub(super) struct ControlOut {
     deadline: Instant,
     done: oneshot::Sender<()>,
     end: ControlEnd,
-    queued: QueuedLease,
 }
 
 pub(super) enum Payload {
@@ -48,11 +47,10 @@ pub(super) enum Payload {
         head: Vec<u8>,
         client: ClientSession,
     },
-    Data(Vec<u8>, QueuedLease),
+    Data(Vec<u8>),
     OwnedFrame {
         frame: StreamBuffer,
         kind: OwnedWrite,
-        queued: QueuedLease,
     },
 }
 
@@ -178,12 +176,10 @@ impl FrameWriter {
                 client.arm_synack_watch(sid);
                 self.send_open(sid, head).await
             }
-            Payload::OwnedFrame {
-                frame,
-                queued: _queued,
-                ..
-            } => self.write_data(Cow::Borrowed(frame.as_slice())).await,
-            Payload::Data(bytes, _queued) => self.write_data(Cow::Owned(bytes)).await,
+            Payload::OwnedFrame { frame, .. } => {
+                self.write_data(Cow::Borrowed(frame.as_slice())).await
+            }
+            Payload::Data(bytes) => self.write_data(Cow::Owned(bytes)).await,
         }
     }
 }
@@ -193,7 +189,6 @@ impl Session {
         self: &Arc<Self>,
         bytes: Vec<u8>,
         end: ControlEnd,
-        queued: QueuedLease,
         deadline: Instant,
     ) -> bool {
         let guard = SessionCloseGuard::new(self.clone());
@@ -203,7 +198,6 @@ impl Session {
             deadline,
             done: done_tx,
             end,
-            queued,
         });
         let sent = tokio::time::timeout_at(deadline, async {
             let permit = tokio::select! {
@@ -232,7 +226,6 @@ async fn write_control(writer: &mut FrameWriter, ctrl: ControlOut, session: &Ses
         deadline,
         done,
         end,
-        queued,
     } = ctrl;
     let ok = tokio::select! {
         biased;
@@ -246,7 +239,6 @@ async fn write_control(writer: &mut FrameWriter, ctrl: ControlOut, session: &Ses
             io::Result::Ok(())
         }) => res.is_ok_and(|res| res.is_ok()),
     };
-    drop(queued);
     if ok {
         let _ = done.send(());
         matches!(end, ControlEnd::KeepOpen)
@@ -279,16 +271,11 @@ pub(super) async fn run_fin_loop(session: Arc<Session>, mut fin_rx: mpsc::Receiv
             () = session.die.cancelled() => None,
             next = fin_rx.recv() => next,
         };
-        let Some((sid, deadline, queued)) = next else {
+        let Some((sid, deadline, end)) = next else {
             return;
         };
         let sent = session
-            .send_control(
-                frame(CMD_FIN, sid, &[]),
-                ControlEnd::KeepOpen,
-                queued,
-                deadline,
-            )
+            .send_control(frame(CMD_FIN, sid, &[]), end, deadline)
             .await;
         if !sent {
             return;

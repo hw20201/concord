@@ -4,15 +4,9 @@ use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel};
 
-pub(crate) struct NoopGuard;
-impl Drop for NoopGuard {
-    fn drop(&mut self) {}
-}
 pub(crate) struct ResolvedLimits;
 pub(crate) struct ActiveTerm;
 pub(crate) struct PreparedApply(bool);
-pub(crate) struct PersistedApply(bool);
-
 pub(crate) struct PostCommitWork;
 
 /// Stands in for the MITM engine in a build without the `mitm` feature: the engine's own
@@ -58,10 +52,6 @@ impl MitmService {
         ResolvedLimits
     }
 
-    pub(crate) async fn lock_apply_owned(&self) -> NoopGuard {
-        NoopGuard
-    }
-
     pub(crate) async fn prepare_apply(
         &self,
         _term: ActiveTerm,
@@ -74,19 +64,12 @@ impl MitmService {
         Ok(PreparedApply(section.enable))
     }
 
-    pub(crate) async fn persist_prepared(
-        &self,
-        prepared: PreparedApply,
-    ) -> Result<PersistedApply, crate::error::Failure> {
-        Ok(PersistedApply(prepared.0))
-    }
-
     pub(crate) fn commit_apply_locked(
         &self,
-        persisted: PersistedApply,
+        prepared: PreparedApply,
         _trusted_ca: Option<String>,
     ) -> PostCommitWork {
-        if persisted.0 {
+        if prepared.0 {
             tracing::warn!("[MITM] this build has no MITM; the section is ignored");
         }
         PostCommitWork

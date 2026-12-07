@@ -5,15 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use concord_common::backoff::{Attempt, retry_until_loaded};
-use concord_common::budget::DEFAULT_MRS_INFLATE_LIMIT;
+use concord_common::budget::{ByteBudget, DEFAULT_MRS_INFLATE_LIMIT, DEFAULT_RESOURCE_LIMIT};
 use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
 use concord_config::provider::{HttpSource, RuleBehavior, RuleProviderDef, RuleSource};
 use concord_group::{
-    CacheGate, CacheSync, FetchBudget, FetchRequest, Fetcher, LocalMiss, PayloadRef, PayloadSource,
-    is_stale,
+    CacheGate, CacheGuard, Claim, FetchRequest, Fetcher, Payload, commit_cache, is_stale,
+    warn_unusable_cache,
 };
 use concord_platform::HomeDir;
 use concord_rules::{
@@ -38,13 +38,13 @@ pub(crate) fn rule_set_request(url: &str) -> FetchRequest {
         url: url.to_string(),
         headers: Vec::new(),
         via_proxy: None,
-        budget: FetchBudget::for_provider(None),
+        limit: DEFAULT_RESOURCE_LIMIT,
         timeout: PROVIDER_TIMEOUT,
     }
 }
 
 fn parse_rule_source(
-    source: &PayloadRef,
+    source: &Payload,
     behavior: Behavior,
     format: Format,
     env: &CompileEnv,
@@ -76,15 +76,8 @@ pub(crate) struct RuleProvider {
     pub handle: Arc<RuleSetHandle>,
     path: Option<PathBuf>,
     updated_at: Mutex<Option<SystemTime>>,
-    updating: AtomicBool,
-    gate: Arc<tokio::sync::Mutex<CacheGate>>,
-}
-
-enum RuleLoad<'a> {
-    InitialCache(&'a Path, Option<ParsedRuleSet>),
-    InitialDownload(PayloadSource),
-    FileRefresh(&'a Path),
-    Update(PayloadSource),
+    updating: Arc<AtomicBool>,
+    gate: Arc<CacheGate>,
 }
 
 pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
@@ -144,8 +137,8 @@ impl RuleProvider {
         }
     }
 
-    fn budget(&self) -> FetchBudget {
-        FetchBudget::for_provider(self.size_limit())
+    fn limit(&self) -> u64 {
+        self.size_limit().unwrap_or(DEFAULT_RESOURCE_LIMIT)
     }
 
     fn mrs_inflate_limit(&self) -> u64 {
@@ -196,8 +189,8 @@ impl RuleProviders {
                 handle,
                 path,
                 updated_at: Mutex::new(None),
-                updating: AtomicBool::new(false),
-                gate: Arc::new(tokio::sync::Mutex::new(CacheGate::default())),
+                updating: Arc::default(),
+                gate: Arc::default(),
             }));
         }
         Ok(RuleProviders {
@@ -268,11 +261,11 @@ impl RuleProviders {
     async fn parse(
         &self,
         provider: &RuleProvider,
-        source: PayloadRef,
+        source: Arc<Payload>,
     ) -> Result<ParsedRuleSet, RuleLoadError> {
         let behavior = behavior_of(provider.def.behavior);
         let format = Format::from(provider.def.format);
-        let read_limit = provider.budget().decoded_bytes;
+        let read_limit = provider.limit();
         let mrs_limit = provider.mrs_inflate_limit();
         let env = self.env.clone();
         tokio::task::spawn_blocking(move || {
@@ -285,72 +278,70 @@ impl RuleProviders {
     async fn load(
         &self,
         provider: &RuleProvider,
-        load: RuleLoad<'_>,
-    ) -> Result<Refresh, LocalMiss<RuleLoadError>> {
-        let initial = matches!(
-            load,
-            RuleLoad::InitialCache(..) | RuleLoad::InitialDownload(_)
-        );
-        let gate = provider.gate.clone().lock_owned().await;
-        if initial && provider.updated_at().is_some() {
-            return Ok(Refresh::Unchanged);
-        }
-        let (body, modified) = match load {
-            RuleLoad::InitialCache(path, fallback) => {
-                if let Some(parsed) = fallback {
-                    provider.publish(parsed);
-                }
-                self.read_local(provider, path).await?
-            }
-            RuleLoad::FileRefresh(path) => (self.read_local(provider, path).await?.0, None),
-            RuleLoad::InitialDownload(body) | RuleLoad::Update(body) => (body, None),
+        gate: CacheGuard,
+        body: Payload,
+        updated_at: Option<SystemTime>,
+    ) -> Result<Refresh, RuleLoadError> {
+        let body = Arc::new(body);
+        let digest = body.sha256();
+        let parsed = if *gate == Some(digest) {
+            None
+        } else {
+            let parsed = self
+                .parse_repairing(|| self.parse(provider, body.clone()))
+                .await?;
+            Some(parsed)
         };
-        let prepared = body
-            .prepare(gate.committed(), async |payload| {
-                self.parse_repairing(|| self.parse(provider, payload.clone()))
-                    .await
-            })
+        let mut gate = commit_cache(&provider.def.name, gate, &self.home, body)
             .await
-            .map_err(LocalMiss::Failed)?;
-        prepared
-            .sync_cache(
-                &provider.def.name,
-                gate,
-                &self.home,
-                |outcome| match outcome {
-                    CacheSync::Unchanged => {
-                        provider.set_updated_at(SystemTime::now());
-                        Refresh::Unchanged
-                    }
-                    CacheSync::Updated(parsed) => {
-                        provider.publish(parsed);
-                        provider.set_updated_at(modified.unwrap_or_else(SystemTime::now));
-                        self.route.moved();
-                        Refresh::Updated
-                    }
-                },
-                RuleLoadError::from_io,
-            )
-            .await
-            .map_err(LocalMiss::Failed)
+            .map_err(RuleLoadError::from_io)?;
+        let refresh = match parsed {
+            None => {
+                provider.set_updated_at(SystemTime::now());
+                Refresh::Unchanged
+            }
+            Some(parsed) => {
+                provider.publish(parsed);
+                provider.set_updated_at(updated_at.unwrap_or_else(SystemTime::now));
+                self.route.moved();
+                Refresh::Updated
+            }
+        };
+        *gate = Some(digest);
+        Ok(refresh)
     }
 
     async fn read_local(
         &self,
         provider: &RuleProvider,
         path: &Path,
-    ) -> Result<(PayloadSource, Option<SystemTime>), LocalMiss<RuleLoadError>> {
-        let (home, limit, path) = (
-            self.home.clone(),
-            provider.budget().decoded_bytes,
-            path.to_path_buf(),
-        );
+    ) -> Result<(Payload, Option<SystemTime>), RuleLoadError> {
+        let (home, limit, path) = (self.home.clone(), provider.limit(), path.to_path_buf());
         let (bytes, modified) =
             tokio::task::spawn_blocking(move || home.read_bounded_with_mtime(path, limit))
-                .await
-                .map_err(|err| LocalMiss::Unreadable(std::io::Error::other(err)))?
-                .map_err(LocalMiss::from_io)?;
-        Ok((PayloadSource::local(bytes), modified))
+                .await?
+                .map_err(RuleLoadError::from_io)?;
+        Ok((Payload::Read(bytes), modified))
+    }
+
+    /// True means the cache was published and is due for an update.
+    async fn load_cache(
+        &self,
+        provider: &RuleProvider,
+        path: &Path,
+        fallback: Option<ParsedRuleSet>,
+    ) -> Result<bool, RuleLoadError> {
+        let gate = provider.gate.clone().lock_owned().await;
+        if provider.updated_at().is_some() {
+            return Ok(false);
+        }
+        if let Some(parsed) = fallback {
+            provider.publish(parsed);
+        }
+        let (body, modified) = self.read_local(provider, path).await?;
+        let refresh = self.load(provider, gate, body, modified).await?;
+        let interval = Duration::from_secs(u64::from(provider.def.interval));
+        Ok(matches!(refresh, Refresh::Updated) && is_stale(provider.updated_at(), interval))
     }
 
     /// True means what is on disk is older than the update interval.
@@ -368,19 +359,12 @@ impl RuleProviders {
             None
         };
         if let Some(path) = provider.path.as_deref() {
-            match self
-                .load(provider, RuleLoad::InitialCache(path, fallback))
-                .await
-            {
-                Ok(refresh) => {
-                    let interval = Duration::from_secs(u64::from(provider.def.interval));
-                    return Ok(matches!(refresh, Refresh::Updated)
-                        && is_stale(provider.updated_at(), interval));
-                }
-                Err(miss) => {
-                    miss.warn(&provider.def.name, path);
+            match self.load_cache(provider, path, fallback).await {
+                Ok(stale) => return Ok(stale),
+                Err(err) => {
+                    warn_unusable_cache(&provider.def.name, path, &err);
                     if matches!(provider.def.source, RuleSource::File { .. }) {
-                        return Err(miss.into_error(RuleLoadError::from_io));
+                        return Err(err);
                     }
                 }
             }
@@ -389,37 +373,46 @@ impl RuleProviders {
             return Err(ResourceError::Other("no path".to_string()).into());
         };
         let body = self.download(provider, http).await?;
-        self.load(provider, RuleLoad::InitialDownload(body))
-            .await
-            .map_err(|miss| miss.into_error(RuleLoadError::from_io))?;
+        let gate = provider.gate.clone().lock_owned().await;
+        if provider.updated_at().is_none() {
+            self.load(provider, gate, body, None).await?;
+        }
         Ok(false)
     }
 
     /// mihomo's `Fetcher.Update`.
     pub async fn pull(&self, provider: &RuleProvider) -> Result<Refresh, ResourceError> {
-        let load = match &provider.def.source {
-            RuleSource::Inline { .. } => {
-                provider.set_updated_at(SystemTime::now());
-                return Ok(Refresh::Unchanged);
-            }
-            RuleSource::File { .. } => RuleLoad::FileRefresh(
-                provider
-                    .path
-                    .as_deref()
-                    .ok_or_else(|| ResourceError::Other("no path".to_string()))?,
-            ),
-            RuleSource::Http(http) => RuleLoad::Update(self.download(provider, http).await?),
-        };
-        self.load(provider, load)
-            .await
-            .map_err(|miss| ResourceError::Load(Box::new(miss.into_error(RuleLoadError::from_io))))
+        if let RuleSource::Inline { .. } = provider.def.source {
+            provider.set_updated_at(SystemTime::now());
+            return Ok(Refresh::Unchanged);
+        }
+        let load_error = |err| ResourceError::Load(Box::new(err));
+        if let RuleSource::Http(http) = &provider.def.source {
+            let body = self.download(provider, http).await?;
+            let gate = provider.gate.clone().lock_owned().await;
+            return self
+                .load(provider, gate, body, None)
+                .await
+                .map_err(load_error);
+        }
+        let path = provider
+            .path
+            .as_deref()
+            .ok_or_else(|| ResourceError::Other("no path".to_string()))?;
+        let gate = provider.gate.clone().lock_owned().await;
+        async {
+            let (body, _) = self.read_local(provider, path).await?;
+            self.load(provider, gate, body, None).await
+        }
+        .await
+        .map_err(load_error)
     }
 
     async fn download(
         &self,
         provider: &RuleProvider,
         http: &HttpSource,
-    ) -> Result<PayloadSource, ResourceError> {
+    ) -> Result<Payload, ResourceError> {
         let path = provider
             .path
             .clone()
@@ -439,14 +432,14 @@ impl RuleProviders {
                 url: http.url.clone(),
                 headers,
                 via_proxy: Some(http.proxy.clone()).filter(|proxy| !proxy.is_empty()),
-                budget: provider.budget(),
+                limit: provider.limit(),
                 timeout: PROVIDER_TIMEOUT,
             },
             &self.home,
             self.home.root(),
         )
         .await?;
-        Ok(PayloadSource::downloaded(spilled, path))
+        Ok(Payload::Downloaded(spilled, path))
     }
 
     pub async fn side_load(
@@ -460,13 +453,12 @@ impl RuleProviders {
                 "not external provider",
             )));
         };
-        let limit = provider.budget().decoded_bytes;
+        let limit = provider.limit();
         self.reported(provider, async {
-            let source =
-                PayloadSource::side_load(bytes, limit, dest).map_err(RuleLoadError::Budget)?;
-            self.load(provider, RuleLoad::Update(source))
+            ByteBudget::ensure_len(bytes.len(), limit)?;
+            let gate = provider.gate.clone().lock_owned().await;
+            self.load(provider, gate, Payload::SideLoad(bytes, dest), None)
                 .await
-                .map_err(|miss| miss.into_error(RuleLoadError::from_io))
         })
         .await
         .map(|_| ())
@@ -493,11 +485,8 @@ impl RuleProviders {
         outcome
     }
 
-    pub fn claim<'a>(&self, provider: &'a RuleProvider) -> Option<RuleClaim<'a>> {
-        if provider.updating.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        Some(RuleClaim(&provider.updating))
+    pub fn claim(&self, provider: &RuleProvider) -> Option<Claim> {
+        Claim::take(&provider.updating)
     }
 
     /// `answered` holds back every step of each first load, as
@@ -619,14 +608,6 @@ impl RuleProviders {
     }
 }
 
-pub(crate) struct RuleClaim<'a>(&'a AtomicBool);
-
-impl Drop for RuleClaim<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -650,8 +631,12 @@ mod tests {
     use crate::resources::geo::{GeoUpdater, GeoUrls};
     use crate::route::RouteCounters;
 
-    fn committed(provider: &RuleProvider) -> Option<super::Hash> {
-        provider.gate.try_lock().expect("idle gate").committed()
+    fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+        <sha2::Sha256 as sha2::Digest>::digest(bytes).into()
+    }
+
+    fn committed(provider: &RuleProvider) -> Option<[u8; 32]> {
+        *provider.gate.try_lock().expect("idle gate")
     }
 
     struct NoFetch;
@@ -711,7 +696,12 @@ mod tests {
         });
         let route = Arc::new(RouteCounters::new(events.clone()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
-        let geo = GeoUpdater::new(geo_store.clone(), events.clone(), route.clone());
+        let geo = GeoUpdater::new(
+            geo_store.clone(),
+            events.clone(),
+            route.clone(),
+            tokio_util::task::TaskTracker::new(),
+        );
         let store = Arc::new(RuleSetStore::default());
         let defs = vec![RuleProviderDef {
             name: "local".to_string(),
@@ -758,6 +748,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_body_that_does_not_parse_leaves_the_cache_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("rules/p.mrs");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"kept").unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(concord_common::NullSink);
+        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let geo_store = Arc::new(GeoStore::new(dir.path()));
+        let geo = GeoUpdater::new(
+            geo_store,
+            sink.clone(),
+            route.clone(),
+            tokio_util::task::TaskTracker::new(),
+        );
+        let defs = [RuleProviderDef {
+            name: "p".into(),
+            behavior: RuleBehavior::Domain,
+            format: RuleFormat::Mrs,
+            interval: 0,
+            source: RuleSource::File {
+                path: "rules/p.mrs".into(),
+            },
+            fallback: Vec::new(),
+            path_in_bundle: String::new(),
+            raw: Default::default(),
+        }];
+        let providers = RuleProviders::new(
+            &defs,
+            &Arc::new(RuleSetStore::default()),
+            &geo,
+            Arc::new(HomeDir::new(dir.path())),
+            Arc::new(NoFetch),
+            sink,
+            route,
+        )
+        .unwrap();
+
+        let provider = providers.get("p").unwrap();
+        providers
+            .side_load(provider, b"not an mrs body".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(&target).unwrap(), b"kept");
+    }
+
+    #[tokio::test]
     async fn write_failure_keeps_live_rules_hash_and_disk_untouched() {
         use concord_common::NullSink;
         use concord_config::provider::HttpSource;
@@ -785,7 +821,12 @@ mod tests {
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
         let route = Arc::new(RouteCounters::new(sink.clone()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
-        let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+        let geo = GeoUpdater::new(
+            geo_store.clone(),
+            sink.clone(),
+            route.clone(),
+            tokio_util::task::TaskTracker::new(),
+        );
         let store = Arc::new(RuleSetStore::default());
         let fetcher = Arc::new(SwitchFetch(Mutex::new(b"kept.example\n")));
         let defs = vec![RuleProviderDef {
@@ -808,7 +849,6 @@ mod tests {
             RuleProviders::new(&defs, &store, &geo, home, fetcher.clone(), sink, route).unwrap();
         let rp = providers.get("rp").unwrap();
         providers.pull(rp).await.unwrap();
-        let initial_hash = committed(rp);
         let target = dir.path().join("rules/rp.txt");
         assert_eq!(std::fs::read(&target).unwrap(), b"kept.example\n");
         assert!(rp.handle.match_domain("kept.example", &geo_store));
@@ -859,6 +899,7 @@ mod tests {
                 fn exit(&self, _: &tracing::span::Id) {}
             }
 
+            let initial_hash = committed(rp);
             let parent = target.parent().unwrap();
             // 1. Pre-rename failure while the old file stays at the target path: make parent
             //    read-only (0o555) so temp file creation fails with ReplaceError::Kept.
@@ -894,7 +935,7 @@ mod tests {
                 assert_eq!(outcome, concord_common::Refresh::Updated);
                 assert!(!rp.handle.match_domain("kept.example", &geo_store));
                 assert!(rp.handle.match_domain("new.example", &geo_store));
-                assert_eq!(committed(rp), Some(super::md5_of(b"new.example\n")));
+                assert_eq!(committed(rp), Some(sha256_of(b"new.example\n")));
                 assert_eq!(std::fs::read(&target).unwrap(), b"new.example\n");
                 let persist_warns: Vec<_> = warns
                     .messages()
@@ -995,7 +1036,12 @@ mod tests {
             let sink: Arc<dyn EventSink> = events.clone();
             let route = Arc::new(RouteCounters::new(sink.clone()));
             let geo = Arc::new(GeoStore::new(dir.path()));
-            let updater = GeoUpdater::new(geo.clone(), sink.clone(), route.clone());
+            let updater = GeoUpdater::new(
+                geo.clone(),
+                sink.clone(),
+                route.clone(),
+                tokio_util::task::TaskTracker::new(),
+            );
             updater.set_home(home.clone());
             updater.urls.store(Arc::new(GeoUrls {
                 geosite: SITE_URL.into(),
@@ -1048,7 +1094,7 @@ mod tests {
 
         fn assert_published(&self, expected: &[u8], domain: &str, count: usize) {
             let provider = self.providers.get("p").unwrap();
-            assert_eq!(committed(provider), Some(super::md5_of(expected)));
+            assert_eq!(committed(provider), Some(sha256_of(expected)));
             assert!(provider.handle.match_domain(domain, &self.geo));
             assert_eq!(provider.handle.count(), count);
         }
@@ -1227,7 +1273,12 @@ mod tests {
                 let sink: Arc<dyn EventSink> = Arc::new(NullSink);
                 let route = Arc::new(RouteCounters::new(sink.clone()));
                 let geo_store = Arc::new(GeoStore::new(dir.path()));
-                let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+                let geo = GeoUpdater::new(
+                    geo_store.clone(),
+                    sink.clone(),
+                    route.clone(),
+                    tokio_util::task::TaskTracker::new(),
+                );
                 let defs = [RuleProviderDef {
                     name: "p".into(),
                     behavior: RuleBehavior::Domain,
@@ -1265,7 +1316,7 @@ mod tests {
                 providers.initial(provider).await.unwrap();
                 assert!(provider.handle.match_domain("live.example", &geo_store));
                 providers.side_load(provider, a.to_vec()).await.unwrap();
-                assert_eq!(committed(provider), Some(super::md5_of(a)));
+                assert_eq!(committed(provider), Some(sha256_of(a)));
                 assert!(provider.handle.match_domain("live.example", &geo_store));
                 assert_eq!(std::fs::read(&path).unwrap(), a);
                 let fresh = make();
@@ -1287,7 +1338,12 @@ mod tests {
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
         let route = Arc::new(RouteCounters::new(sink.clone()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
-        let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+        let geo = GeoUpdater::new(
+            geo_store.clone(),
+            sink.clone(),
+            route.clone(),
+            tokio_util::task::TaskTracker::new(),
+        );
         geo.set_home(home.clone());
         let store = Arc::new(RuleSetStore::default());
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -1335,7 +1391,7 @@ mod tests {
         finished(pending).await.unwrap();
 
         assert_eq!(std::fs::read(&target).unwrap(), real_body);
-        assert_eq!(committed(&rp), Some(super::md5_of(real_body)));
+        assert_eq!(committed(&rp), Some(sha256_of(real_body)));
         assert!(rp.handle.match_domain("real.example", &geo_store));
         assert!(!rp.handle.match_domain("fallback.example", &geo_store));
     }
@@ -1389,7 +1445,12 @@ mod tests {
                 let sink: Arc<dyn EventSink> = Arc::new(NullSink);
                 let route = Arc::new(RouteCounters::new(sink.clone()));
                 let geo_store = Arc::new(GeoStore::new(dir.path()));
-                let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+                let geo = GeoUpdater::new(
+                    geo_store.clone(),
+                    sink.clone(),
+                    route.clone(),
+                    tokio_util::task::TaskTracker::new(),
+                );
                 geo.set_home(home.clone());
                 let store = Arc::new(RuleSetStore::default());
                 let fetcher = Arc::new(NoFetch);
@@ -1470,8 +1531,8 @@ mod tests {
                 );
                 assert_eq!(
                     committed(&rp),
-                    Some(super::md5_of(body_b)),
-                    "is_initial={is_initial}: hash must remain md5(B)"
+                    Some(sha256_of(body_b)),
+                    "is_initial={is_initial}: digest must remain B's"
                 );
                 assert!(
                     rp.handle.match_domain("new-b.example", &geo_store),
@@ -1528,7 +1589,12 @@ mod tests {
             let sink: Arc<dyn EventSink> = Arc::new(NullSink);
             let route = Arc::new(RouteCounters::new(sink.clone()));
             let geo_store = Arc::new(GeoStore::new(dir.path()));
-            let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+            let geo = GeoUpdater::new(
+                geo_store.clone(),
+                sink.clone(),
+                route.clone(),
+                tokio_util::task::TaskTracker::new(),
+            );
             let store = Arc::new(RuleSetStore::default());
             let fetcher = Arc::new(CountingFetch(AtomicUsize::new(0)));
             let defs = vec![RuleProviderDef {
@@ -1585,7 +1651,12 @@ mod tests {
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
         let route = Arc::new(RouteCounters::new(sink.clone()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
-        let geo = GeoUpdater::new(geo_store.clone(), sink.clone(), route.clone());
+        let geo = GeoUpdater::new(
+            geo_store.clone(),
+            sink.clone(),
+            route.clone(),
+            tokio_util::task::TaskTracker::new(),
+        );
         let store = Arc::new(RuleSetStore::default());
         let defs = vec![RuleProviderDef {
             name: "rp".to_string(),

@@ -737,20 +737,19 @@ async fn a_burst_of_fake_ips_is_one_snapshot_that_keeps_every_mapping() {
     assert!(ready().await.is_ok());
     let pending: Vec<_> = resolver
         .fake_ip_pools()
-        .filter(|(_, pool)| pool.has_pending())
-        .map(|(name, pool)| (name, pool, pool.pending_snapshot()))
+        .filter_map(|(name, pool)| Some((name, pool, pool.pending()?)))
         .collect();
     assert_eq!(pending.len(), 1);
     let (file, pool, (version, bytes)) = &pending[0];
     assert!(ready().await.is_err());
-    assert!(pool.has_pending());
+    assert!(pool.pending().is_some());
     pool.mark_saved(*version);
-    assert!(!pool.has_pending());
+    assert!(pool.pending().is_none());
 
     let (restored, _) = build(&cfg);
     for (name, pool) in restored.fake_ip_pools() {
         if name == *file {
-            assert_eq!(pool.restore_frames(std::slice::from_ref(bytes)), Some(1));
+            assert!(pool.restore(bytes));
         }
     }
     for (host, addr) in &mapped {

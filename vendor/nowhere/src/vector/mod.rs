@@ -40,7 +40,6 @@ pub use self::tls::fetch_certificate_fingerprint;
 pub use self::udp_flow::{ReceivedUdpPacket, UdpTunnel, UdpTunnelReceiver, UdpTunnelSender};
 
 const SOCKS_CLIENT_RESOURCE_LIMIT: usize = 1024;
-const SOCKS_UDP_TARGET_RESOURCE_LIMIT: usize = 1024;
 
 pub struct Vector {
     runtime: VectorRuntime,
@@ -69,7 +68,6 @@ pub(super) struct VectorInner {
     client: Arc<PortalClient>,
     local_udp_budget: Arc<Semaphore>,
     socks_client_admission: Arc<Semaphore>,
-    socks_udp_target_admission: Arc<Semaphore>,
     shutdown: CancellationToken,
 }
 
@@ -112,9 +110,6 @@ impl VectorRuntime {
                 client,
                 local_udp_budget: Arc::new(Semaphore::new(udp_queue_bytes)),
                 socks_client_admission: Arc::new(Semaphore::new(SOCKS_CLIENT_RESOURCE_LIMIT)),
-                socks_udp_target_admission: Arc::new(Semaphore::new(
-                    SOCKS_UDP_TARGET_RESOURCE_LIMIT,
-                )),
                 shutdown,
             }),
         })

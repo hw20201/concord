@@ -15,16 +15,6 @@ use crate::domain_set::DomainSet;
 use crate::error::FormatError;
 
 pub const MAGIC: [u8; 4] = [b'M', b'R', b'S', 1];
-/// RFC 8878 §3.1.1.2.3 zstd maximum block size (128 KiB), also `ruzstd 0.9.1`'s `MAX_BLOCK_SIZE`
-/// (`SLACK = 2 * MAX_BLOCK_SIZE` in `src/decoding/ringbuffer.rs:85`).
-const ZSTD_MAX_BLOCK_SIZE: u64 = 128 * 1024;
-/// RFC 8878 §3.1.1.3.1.1 maximum 20-bit RLE literals `Regenerated_Size` (`2^20 - 1` = 1,048,575 B).
-/// In `ruzstd 0.9.1` (`blocks/literals_section.rs:148-153`, `literals_section_decoder.rs:23-25`,
-/// `block_decoder.rs:188-206`, `sequence_execution.rs:13-54`), a malformed compressed block can
-/// push up to `ZSTD_MAX_BLOCK_SIZE + ZSTD_MAX_RLE_LITERALS` bytes into the `RingBuffer` before
-/// the outer `BoundedReader` observes the block.
-const ZSTD_MAX_RLE_LITERALS: u64 = (1 << 20) - 1;
-
 /// The two behaviors an `.mrs` file can carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MrsBehavior {
@@ -100,6 +90,14 @@ impl<'a> Cursor<'a> {
         Ok(self.u64()? as i64)
     }
 
+    /// An entry count, which a payload always makes at least one.
+    pub(crate) fn count(&mut self) -> Result<usize, FormatError> {
+        usize::try_from(self.i64()?)
+            .ok()
+            .filter(|&count| count >= 1)
+            .ok_or_else(|| FormatError::new("length is invalid"))
+    }
+
     pub(crate) fn array16(&mut self) -> Result<[u8; 16], FormatError> {
         self.bytes(16)?
             .try_into()
@@ -120,18 +118,6 @@ fn read_err(err: std::io::Error) -> FormatError {
     }
     FormatError::new(err.to_string())
 }
-
-/// Compile-time proof that `ruzstd 0.9.1`'s `RingBuffer` capacity stays strictly below 32-bit
-/// `isize::MAX` (`i32::MAX`) under the 128 MiB window cap and worst-case malformed single block
-/// (`src/decoding/ringbuffer.rs:47-53,64-102,243-250`: `SLACK = 2 * ZSTD_MAX_BLOCK_SIZE`,
-/// `required = len + amount + 1`, `new_cap = (required - SLACK).next_power_of_two() + SLACK + 1`).
-const _: () = {
-    let slack = 2 * ZSTD_MAX_BLOCK_SIZE;
-    let max_block_output = ZSTD_MAX_BLOCK_SIZE + ZSTD_MAX_RLE_LITERALS;
-    let required = DEFAULT_MRS_INFLATE_LIMIT + max_block_output + 1;
-    let max_ringbuffer_cap = (required - slack).next_power_of_two() + slack + 1;
-    assert!(max_ringbuffer_cap < i32::MAX as u64);
-};
 
 /// Reads an `.mrs` file whose header must declare `expected`, enforcing the default inflate cap.
 pub fn decode(buf: &[u8], expected: MrsBehavior) -> Result<Mrs, FormatError> {
@@ -274,7 +260,8 @@ pub fn decode_bounded(
             return Err(FormatError::new("unexpected EOF"));
         }
     }
-    let body = reader.read_to_vec().map_err(read_err)?;
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body).map_err(read_err)?;
     let (payload, consumed) = match expected {
         MrsBehavior::Domain => {
             DomainSet::read_bin(&body).map(|(s, n)| (MrsPayload::Domain(s), n))?

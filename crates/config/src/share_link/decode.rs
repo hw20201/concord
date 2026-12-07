@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 
 use super::plain_url;
 use super::shadowsocks::{decode_ss, decode_ssr};
-use super::urlx::{Link, decode_base64_std, decode_base64_url, query_pairs, unique_name};
+use super::urlx::{
+    Link, bracketed, decode_base64_std, decode_base64_url, query_pairs, unique_name,
+};
 use super::v2ray::{decode_trojan, decode_vless, decode_vmess};
 use crate::Map;
 use crate::error::{ConfigError, Result};
@@ -41,10 +43,6 @@ pub fn decode_subscription_text(text: &str) -> Result<Vec<Map>> {
         ));
     }
     Ok(proxies)
-}
-
-pub fn decode_link_line(line: &str) -> Result<Vec<Map>> {
-    decode_subscription_text(line)
 }
 
 pub(super) fn text(value: &str) -> Value {
@@ -147,8 +145,10 @@ fn decode_line(
                 "morph": link.get("morph") != "0",
                 "udp": true,
             }));
-            if let Some((_, cipher)) = link.query.iter().find(|(key, _)| key == "cipher") {
-                map.insert("cipher".into(), text(cipher));
+            for key in ["cipher", "grade"] {
+                if let Some((_, value)) = link.query.iter().find(|(name, _)| name == key) {
+                    map.insert(key.into(), text(value));
+                }
             }
             if !link.get("sni").is_empty() {
                 map.insert("sni".into(), text(link.get("sni")));
@@ -235,11 +235,10 @@ fn decode_hysteria2(
             })
             .unwrap_or_default();
         let realm_id = super::urlx::unescape(link.path.strip_prefix('/').unwrap_or(&link.path));
-        let host = match (link.host.contains(':'), link.port.is_empty()) {
-            (true, true) => format!("[{}]", link.host),
-            (true, false) => format!("[{}]:{}", link.host, link.port),
-            (false, true) => link.host.clone(),
-            (false, false) => format!("{}:{}", link.host, link.port),
+        let host = if link.port.is_empty() {
+            bracketed(&link.host)
+        } else {
+            format!("{}:{}", bracketed(&link.host), link.port)
         };
         let stun: Vec<Value> = link.all("stun").into_iter().map(text).collect();
         let mut opts = into_map(json!({"enable": true, "server-url": format!("https://{host}")}));

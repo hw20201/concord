@@ -36,29 +36,12 @@ pub(super) trait Layer: Send + Unpin + 'static {
 
 pub(super) type BoxLayer = Box<dyn Layer>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BarrierProgress {
-    Idle,
-    Cleared,
-}
-
-#[derive(Default)]
-enum OutStage {
-    /// No active reply barrier; `upload` drains directly to `io`.
-    #[default]
-    Upload,
-    /// A pre-barrier upload must finish draining before `reply` reaches `io`.
-    PreReply { pre: Outgoing, reply: Vec<u8> },
-    /// Decode-produced reply bytes are being written to `io`.
-    WriteReply { reply: Vec<u8>, sent: usize },
-    /// Reply bytes reached `io`; its `poll_flush` must complete before post-barrier uploads.
-    FlushReply,
-}
-
+/// The bytes owed to the transport, in order: a handshake reply goes behind the upload already
+/// encoded, and nothing is encoded behind it until the transport has flushed it.
 #[derive(Default)]
 struct PendingOut {
-    stage: OutStage,
-    upload: Outgoing,
+    queued: Outgoing,
+    reply_unflushed: bool,
 }
 
 impl PendingOut {
@@ -66,64 +49,35 @@ impl PendingOut {
         if reply.is_empty() {
             return;
         }
-        debug_assert!(matches!(self.stage, OutStage::Upload));
-        self.stage = if self.upload.is_empty() && self.upload.is_active() {
-            OutStage::WriteReply { reply, sent: 0 }
-        } else {
-            OutStage::PreReply {
-                pre: std::mem::take(&mut self.upload),
-                reply,
-            }
-        };
+        self.queued.queue_vec(reply);
+        self.reply_unflushed = true;
     }
 
-    fn has_reply_barrier(&self) -> bool {
-        !matches!(self.stage, OutStage::Upload)
-    }
-
-    fn poll_reply_barrier<W: AsyncWrite + Unpin + ?Sized>(
+    /// `true` when this call saw a reply out.
+    fn poll_reply<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<BarrierProgress>> {
-        loop {
-            match &mut self.stage {
-                OutStage::Upload => return Poll::Ready(Ok(BarrierProgress::Idle)),
-                OutStage::PreReply { pre, reply } => {
-                    ready!(pre.poll_drain(io, cx))?;
-                    let reply = std::mem::take(reply);
-                    self.stage = OutStage::WriteReply { reply, sent: 0 };
-                }
-                OutStage::WriteReply { reply, sent } => {
-                    while let Some(rest) = reply.get(*sent..).filter(|r| !r.is_empty()) {
-                        let n = ready!(Pin::new(&mut *io).poll_write(cx, rest))?;
-                        if n == 0 {
-                            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                        }
-                        *sent += n;
-                    }
-                    self.stage = OutStage::FlushReply;
-                }
-                OutStage::FlushReply => {
-                    ready!(Pin::new(&mut *io).poll_flush(cx))?;
-                    self.stage = OutStage::Upload;
-                    return Poll::Ready(Ok(BarrierProgress::Cleared));
-                }
-            }
+    ) -> Poll<io::Result<bool>> {
+        if !self.reply_unflushed {
+            return Poll::Ready(Ok(false));
         }
+        ready!(self.queued.poll_drain(io, cx))?;
+        ready!(Pin::new(io).poll_flush(cx))?;
+        self.reply_unflushed = false;
+        Poll::Ready(Ok(true))
     }
 
-    fn poll_clear_barrier<W: AsyncWrite + Unpin + ?Sized>(
+    /// [`PendingOut::poll_reply`] for the write half, which also says whether to wake the reader.
+    fn poll_reply_first<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> (Poll<io::Result<()>>, bool) {
-        match self.poll_reply_barrier(io, cx) {
+        match self.poll_reply(io, cx) {
             Poll::Pending => (Poll::Pending, false),
             Poll::Ready(Err(err)) => (Poll::Ready(Err(err)), true),
-            Poll::Ready(Ok(progress)) => {
-                (Poll::Ready(Ok(())), progress == BarrierProgress::Cleared)
-            }
+            Poll::Ready(Ok(sent)) => (Poll::Ready(Ok(())), sent),
         }
     }
 
@@ -134,11 +88,11 @@ impl PendingOut {
         layer: &mut dyn Layer,
         data: &[u8],
     ) -> (Poll<io::Result<usize>>, bool) {
-        match self.poll_clear_barrier(io, cx) {
-            (Poll::Pending, _) => (Poll::Pending, false),
+        match self.poll_reply_first(io, cx) {
+            (Poll::Pending, wake) => (Poll::Pending, wake),
             (Poll::Ready(Err(err)), wake) => (Poll::Ready(Err(err)), wake),
             (Poll::Ready(Ok(())), wake) => (
-                self.upload
+                self.queued
                     .poll_write_record_try(io, cx, data, usize::MAX, |out, chunk| {
                         layer.encode(out, chunk)
                     }),
@@ -152,8 +106,8 @@ impl PendingOut {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> (Poll<io::Result<()>>, bool) {
-        match self.poll_clear_barrier(io, cx) {
-            (Poll::Ready(Ok(())), wake) => (self.upload.poll_drain(io, cx), wake),
+        match self.poll_reply_first(io, cx) {
+            (Poll::Ready(Ok(())), wake) => (self.queued.poll_drain(io, cx), wake),
             other => other,
         }
     }
@@ -211,13 +165,13 @@ impl<S, L> CodecStream<S, L> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin, L: Layer> CodecStream<S, L> {
     fn poll_reply_as_reader(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.out.has_reply_barrier() {
+        if !self.out.reply_unflushed {
             return Poll::Ready(Ok(()));
         }
         let waker = self.wakers.reader(cx);
         let result = self
             .out
-            .poll_reply_barrier(&mut self.inner, &mut Context::from_waker(&waker));
+            .poll_reply(&mut self.inner, &mut Context::from_waker(&waker));
         if result.is_ready() {
             self.wakers.write.wake();
         }
@@ -230,7 +184,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, L: Layer> CodecStream<S, L> {
         f: impl FnOnce(&mut PendingOut, &mut S, &mut L, &mut Context<'_>) -> (Poll<io::Result<T>>, bool),
     ) -> Poll<io::Result<T>> {
         // A settled layer queues no more replies, so the reader never drives `inner` again.
-        if !self.layer.handshaking() && !self.out.has_reply_barrier() {
+        if !self.layer.handshaking() && !self.out.reply_unflushed {
             return f(&mut self.out, &mut self.inner, &mut self.layer, cx).0;
         }
         let waker = self.wakers.writer(cx);
@@ -318,7 +272,7 @@ impl<S: Stream, L: Layer> Stream for CodecStream<S, L> {
         } = *self;
         let (io_read, io_write) = Box::new(inner).into_split();
         let side = WriteSide { io: io_write, out };
-        let (read_mode, shared) = if layer.handshaking() || side.out.has_reply_barrier() {
+        let (read_mode, shared) = if layer.handshaking() || side.out.reply_unflushed {
             let shared = Arc::new(Shared::new(layer, side, wakers));
             (ReadMode::Shared(shared.clone()), shared)
         } else {
@@ -413,18 +367,18 @@ impl<L: Layer> Shared<L> {
         Some(slot.layer.split_decoder())
     }
 
-    /// Advances any pending decode reply barrier and settles the layer once the barrier is clear.
+    /// Sends any pending reply and settles the layer once it is out.
     /// Returns `(outcome, wake_writer)`.
     fn advance_reply_and_settle_locked(
         slot: &mut Slot<L>,
         cx: &mut Context<'_>,
     ) -> (Poll<io::Result<Option<BoxLayer>>>, bool) {
-        match slot.write.out.poll_reply_barrier(&mut slot.write.io, cx) {
+        match slot.write.out.poll_reply(&mut slot.write.io, cx) {
             Poll::Pending => (Poll::Pending, false),
             Poll::Ready(Err(err)) => (Poll::Ready(Err(err)), true),
-            Poll::Ready(Ok(progress)) => {
+            Poll::Ready(Ok(sent)) => {
                 let decode = Self::try_settle_locked(slot);
-                let wake_writer = progress == BarrierProgress::Cleared || decode.is_some();
+                let wake_writer = sent || decode.is_some();
                 (Poll::Ready(Ok(decode)), wake_writer)
             }
         }

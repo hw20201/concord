@@ -41,7 +41,7 @@ pub struct RawConfig {
 
 impl Default for RawConfig {
     fn default() -> Self {
-        RawConfig::from_document(ParsedDocument::default()).unwrap_or_else(|_| RawConfig::bare())
+        RawConfig::bare()
     }
 }
 
@@ -292,17 +292,14 @@ impl RawConfig {
                     raw.mesh = expect_map(value, "mesh")?;
                     section_warnings(&mut raw.report, "mesh", &raw.mesh);
                 }
-                "experimental" => {
-                    let user = expect_map(value, "experimental")?;
-                    raw.experimental = keys::overlay(&keys::experimental_defaults(), user);
-                }
-                "tls" => {
-                    let user = expect_map(value, "tls")?;
-                    raw.tls = keys::overlay(&keys::tls_defaults(), user);
-                }
-                "mitm" => {
-                    let user = expect_map(value, "mitm")?;
-                    raw.mitm = keys::overlay(&keys::mitm_defaults(), user);
+                name @ ("experimental" | "tls" | "mitm") => {
+                    let user = expect_map(value, name)?;
+                    let (slot, defaults) = match name {
+                        "experimental" => (&mut raw.experimental, keys::experimental_defaults()),
+                        "tls" => (&mut raw.tls, keys::tls_defaults()),
+                        _ => (&mut raw.mitm, keys::mitm_defaults()),
+                    };
+                    *slot = keys::overlay(&defaults, user);
                 }
                 other => match keys::TOP.of(other) {
                     Some(Tier::T0 | Tier::T1 | Tier::Inert) => {
@@ -348,27 +345,43 @@ impl RawConfig {
         Ok(())
     }
 
+    fn sections(&self) -> [(&'static str, &Map); 9] {
+        [
+            ("dns", &self.dns),
+            ("tun", &self.tun),
+            ("sniffer", &self.sniffer),
+            ("ntp", &self.ntp),
+            ("geox-url", &self.geox_url),
+            ("profile", &self.profile),
+            ("experimental", &self.experimental),
+            ("tls", &self.tls),
+            ("mitm", &self.mitm),
+        ]
+    }
+
+    fn sub_rules_json(&self) -> Option<Value> {
+        (!self.sub_rules.is_empty()).then(|| {
+            Value::Object(
+                self.sub_rules
+                    .iter()
+                    .map(|(name, rules)| {
+                        (
+                            name.clone(),
+                            Value::Array(rules.iter().cloned().map(Value::String).collect()),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+    }
+
     fn json_with(&self, heavy: bool) -> Value {
         let mut out = self.general.clone();
         out.insert("proxy-providers".into(), named_json(&self.proxy_providers));
         out.insert("rule-providers".into(), named_json(&self.rule_providers));
         out.insert(
             "sub-rules".into(),
-            if self.sub_rules.is_empty() {
-                Value::Null
-            } else {
-                Value::Object(
-                    self.sub_rules
-                        .iter()
-                        .map(|(name, rules)| {
-                            (
-                                name.clone(),
-                                Value::Array(rules.iter().cloned().map(Value::String).collect()),
-                            )
-                        })
-                        .collect(),
-                )
-            },
+            self.sub_rules_json().unwrap_or(Value::Null),
         );
         if heavy {
             out.insert(
@@ -400,17 +413,7 @@ impl RawConfig {
             }
         }
         out.insert("hosts".into(), Value::Object(self.hosts.clone()));
-        for (name, section) in [
-            ("dns", &self.dns),
-            ("tun", &self.tun),
-            ("sniffer", &self.sniffer),
-            ("ntp", &self.ntp),
-            ("geox-url", &self.geox_url),
-            ("profile", &self.profile),
-            ("experimental", &self.experimental),
-            ("tls", &self.tls),
-            ("mitm", &self.mitm),
-        ] {
+        for (name, section) in self.sections() {
             out.insert(name.into(), Value::Object(section.clone()));
         }
         if !self.mesh.is_empty() {
@@ -428,10 +431,6 @@ impl RawConfig {
 
     pub fn to_json_light(&self) -> Value {
         self.json_with(false)
-    }
-
-    pub fn to_yaml(&self) -> String {
-        raw_to_yaml(self)
     }
 }
 
@@ -466,31 +465,11 @@ pub fn raw_to_yaml(raw: &RawConfig) -> String {
             yaml::write_entry(&mut out, key, &named_json(items));
         }
     }
-    if !raw.sub_rules.is_empty() {
-        let map: Map = raw
-            .sub_rules
-            .iter()
-            .map(|(name, rules)| {
-                (
-                    name.clone(),
-                    Value::Array(rules.iter().cloned().map(Value::String).collect()),
-                )
-            })
-            .collect();
-        yaml::write_entry(&mut out, "sub-rules", &Value::Object(map));
+    if let Some(sub_rules) = raw.sub_rules_json() {
+        yaml::write_entry(&mut out, "sub-rules", &sub_rules);
     }
     yaml::write_entry(&mut out, "hosts", &Value::Object(raw.hosts.clone()));
-    for (name, section) in [
-        ("dns", &raw.dns),
-        ("tun", &raw.tun),
-        ("sniffer", &raw.sniffer),
-        ("ntp", &raw.ntp),
-        ("geox-url", &raw.geox_url),
-        ("profile", &raw.profile),
-        ("experimental", &raw.experimental),
-        ("tls", &raw.tls),
-        ("mitm", &raw.mitm),
-    ] {
+    for (name, section) in raw.sections() {
         yaml::write_entry(&mut out, name, &Value::Object(section.clone()));
     }
     if !raw.mesh.is_empty() {
@@ -526,12 +505,19 @@ pub fn parse_raw_str(text: &str) -> Result<RawConfig> {
     RawConfig::from_document(yaml::parse_document(text)?)
 }
 
-pub fn parse_raw_with_key(bytes: &[u8], age_secret_key: Option<&str>) -> Result<RawConfig> {
+pub(crate) fn parse_encrypted_document(
+    bytes: &[u8],
+    age_secret_key: Option<&str>,
+) -> Result<ParsedDocument> {
     let keys: Vec<&str> = age_secret_key.into_iter().collect();
     let plain = crypt::decrypt_config(bytes, &keys)?;
     let text = std::str::from_utf8(&plain)
         .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))?;
-    parse_raw_str(text)
+    yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+pub fn parse_raw_with_key(bytes: &[u8], age_secret_key: Option<&str>) -> Result<RawConfig> {
+    RawConfig::from_document(parse_encrypted_document(bytes, age_secret_key)?)
 }
 
 pub fn parse_raw(bytes: &[u8]) -> Result<RawConfig> {
