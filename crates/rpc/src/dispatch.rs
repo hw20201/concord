@@ -28,9 +28,9 @@ pub enum Reply {
 pub type Call = BoxFuture<'static, Result<Reply, ApiError>>;
 
 fn path_of(message: &str) -> Option<String> {
-    let start = message.find('`')? + 1;
-    let end = start + message[start..].find('`')?;
-    Some(message[start..end].to_string())
+    let (_, rest) = message.split_once('`')?;
+    let (path, _) = rest.split_once('`')?;
+    Some(path.to_string())
 }
 
 pub(crate) fn decode<P: DeserializeOwned>(raw: Option<&RawValue>) -> Result<P, ApiError> {
