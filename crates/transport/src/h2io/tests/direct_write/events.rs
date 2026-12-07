@@ -351,7 +351,10 @@ struct WindowUpdates {
     stream_increment: u64,
 }
 
-fn tap(client_far: DuplexStream) -> (DuplexStream, oneshot::Receiver<WindowUpdates>) {
+fn tap(
+    client_far: DuplexStream,
+    updates: mpsc::UnboundedSender<()>,
+) -> (DuplexStream, oneshot::Receiver<WindowUpdates>) {
     let (server_io, tap_end) = duplex(1 << 20);
     let (done_tx, done_rx) = oneshot::channel();
     tokio::spawn(async move {
@@ -372,6 +375,7 @@ fn tap(client_far: DuplexStream) -> (DuplexStream, oneshot::Receiver<WindowUpdat
                 if from_client.read_exact(&mut payload).await.is_err() {
                     break;
                 }
+                let mut stream_update = false;
                 if header[3] == 0x8 && len == 4 {
                     let stream = u32::from_be_bytes(header[5..9].try_into().unwrap()) & !(1 << 31);
                     let increment = u64::from(
@@ -383,12 +387,16 @@ fn tap(client_far: DuplexStream) -> (DuplexStream, oneshot::Receiver<WindowUpdat
                     } else {
                         counts.stream_frames += 1;
                         counts.stream_increment += increment;
+                        stream_update = true;
                     }
                 }
                 if to_server.write_all(&header).await.is_err()
                     || to_server.write_all(&payload).await.is_err()
                 {
                     break;
+                }
+                if stream_update {
+                    let _ = updates.send(());
                 }
             }
         }
@@ -402,30 +410,48 @@ const DOWNLOAD: usize = 32 << 20;
 
 async fn download_window_updates(split: bool) -> WindowUpdates {
     const CHUNK: usize = 16 << 10;
+    const BATCH: usize = STREAM_WINDOW as usize / 2;
     let (client_io, client_far, _ctrl) = controlled_duplex(1 << 20);
-    let (server_io, counts) = tap(client_far);
+    let (update_tx, mut updates) = mpsc::unbounded_channel();
+    let (server_io, counts) = tap(client_far, update_tx);
+    let (batch_tx, mut batches) = mpsc::channel(1);
+    let (next_tx, mut next_batch) = mpsc::channel(1);
     let server = tokio::spawn(async move {
         let mut conn = h2::server::handshake(server_io).await.unwrap();
-        if let Some(Ok((_req, mut respond))) = conn.accept().await {
-            let mut send = respond
-                .send_response(http::Response::new(()), false)
-                .unwrap();
-            tokio::spawn(async move {
-                let mut left = DOWNLOAD;
+        let mut pings = conn.ping_pong().unwrap();
+        let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+        let mut send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let send_batches = async move {
+            for _ in 0..DOWNLOAD / BATCH {
+                let mut left = BATCH;
                 while left > 0 {
                     send.reserve_capacity(left.min(CHUNK));
-                    let Some(Ok(cap)) = std::future::poll_fn(|cx| send.poll_capacity(cx)).await
-                    else {
-                        return;
-                    };
-                    let n = cap.min(left);
+                    let cap = std::future::poll_fn(|cx| send.poll_capacity(cx))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let n = cap.min(left).min(CHUNK);
                     left -= n;
                     send.send_data(Bytes::from(vec![9u8; n]), false).unwrap();
                 }
-                std::future::pending::<()>().await;
-            });
+                std::future::poll_fn(|cx| send.poll_drained(cx)).await;
+                pings.ping(h2::Ping::opaque()).await.unwrap();
+                batch_tx.send(()).await.unwrap();
+                next_batch.recv().await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(send_batches);
+        loop {
+            tokio::select! {
+                () = &mut send_batches => break,
+                incoming = conn.accept() => if incoming.is_none() {
+                    break;
+                },
+            }
         }
-        while conn.accept().await.is_some() {}
     });
 
     let (mut body, driver) = if split {
@@ -442,14 +468,14 @@ async fn download_window_updates(split: bool) -> WindowUpdates {
         (open(&sender).await, driver)
     };
     body.shutdown().await.unwrap();
-    let mut got = 0;
-    let mut buf = vec![0u8; 64 << 10];
-    while got < DOWNLOAD {
+    let mut buf = vec![0u8; BATCH];
+    for _ in 0..DOWNLOAD / BATCH {
+        batches.recv().await.unwrap();
         let n = body.read(&mut buf).await.unwrap();
-        assert!(n > 0, "the body ended after {got} bytes");
-        got += n;
+        assert_eq!(n, BATCH, "the batch must be buffered before its PING ACK");
+        updates.recv().await.unwrap();
+        next_tx.send(()).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     drop(body);
     driver.abort();
     server.abort();
@@ -461,8 +487,13 @@ async fn download_window_updates(split: bool) -> WindowUpdates {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_and_plain_clients_send_matching_window_updates_on_download() {
-    let plain = download_window_updates(false).await;
-    let split = download_window_updates(true).await;
+    let (plain, split) = tokio::time::timeout(Duration::from_secs(10), async {
+        let plain = download_window_updates(false).await;
+        let split = download_window_updates(true).await;
+        (plain, split)
+    })
+    .await
+    .expect("both downloads should finish their protocol barriers");
     let released = (DOWNLOAD - STREAM_WINDOW as usize) as u64;
     assert!(plain.stream_increment >= released, "{plain:?}");
     assert!(split.stream_increment >= released, "{split:?}");
