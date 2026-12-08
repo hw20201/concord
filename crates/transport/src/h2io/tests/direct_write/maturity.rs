@@ -528,19 +528,29 @@ async fn mt_protocol_error_records_conn_error_before_waking_writers() {
         .unwrap();
 
     // Write 1 byte first so stream 1 HEADERS definitely reaches peer before pausing flush.
-    poll_fn(|cx| send.poll_write_direct(cx, 1, false, |_| Bytes::from_static(b"x")))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        poll_fn(|cx| send.poll_write_direct(cx, 1, false, |_| Bytes::from_static(b"x"))),
+    )
+    .await
+    .expect("the initial write should reach the peer before pausing flush")
+    .unwrap();
 
     ctrl.set_flush_paused(true);
-    poll_fn(|cx| send.poll_write_direct(cx, 4, false, |_| Bytes::from_static(b"abcd")))
-        .await
-        .unwrap();
-    let paused = ctrl.pause_flush_and_notify();
+    let (parked_tx, paused) = oneshot::channel();
     let writer = tokio::spawn(async move {
+        let mut parked_tx = Some(parked_tx);
         loop {
-            match poll_fn(|cx| send.poll_write_direct(cx, 1, false, |_| Bytes::from_static(b"a")))
-                .await
+            match poll_fn(|cx| {
+                let result = send.poll_write_direct(cx, 1, false, |_| Bytes::from_static(b"a"));
+                if result.is_pending()
+                    && let Some(tx) = parked_tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                result
+            })
+            .await
             {
                 Ok(_) => {}
                 Err(err) => return err,
