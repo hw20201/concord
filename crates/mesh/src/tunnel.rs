@@ -800,6 +800,33 @@ pub(crate) mod tests {
         (bridge, node)
     }
 
+    // Wire the PeerAPI listener before a test RX can hold the stack lock in its first poll.
+    fn wire_before_polling_rx(
+        bridge: Arc<Bridge>,
+        node: Arc<NodeSlot>,
+        rx: Box<dyn DirectRx>,
+        addr: [u8; 4],
+        stop: &CancellationToken,
+    ) -> (crate::launch::ActiveStack, std::thread::JoinHandle<()>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::new(tracker.clone(), stop.clone(), runtime.handle().clone());
+        let active = crate::launch::ActiveStack::wire(
+            bridge,
+            node,
+            rx,
+            vec![IpAddr::from(addr)],
+            &tasks,
+            stop,
+        );
+        tracker.close();
+        let thread = std::thread::spawn(move || runtime.block_on(tracker.wait()));
+        (active, thread)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_stack_waits_for_bridge_readable_borrow_and_never_drops_stack_on_callback_thread()
     {
@@ -863,7 +890,7 @@ pub(crate) mod tests {
         let closed = Arc::new(AtomicBool::new(false));
         let inline_calls = Arc::new(AtomicUsize::new(0));
         let launch_stop = CancellationToken::new();
-        let active = crate::launch::ActiveStack::wire(
+        let (active, driver_thread) = wire_before_polling_rx(
             bridge.clone(),
             node,
             Box::new(TrackingRx {
@@ -874,8 +901,7 @@ pub(crate) mod tests {
                 closed: closed.clone(),
                 inline_calls: inline_calls.clone(),
             }),
-            vec![IpAddr::from([100, 64, 0, 2])],
-            &tracked.tasks,
+            [100, 64, 0, 2],
             &launch_stop,
         );
         let tunnel = active.tunnel().clone();
@@ -955,6 +981,7 @@ pub(crate) mod tests {
         assert!(closed_now);
         assert!(finished_now);
         assert!(returned_now);
+        driver_thread.join().unwrap();
 
         // Late callback after stop_stack() must never touch try_drain_single again.
         let after = inline_calls.load(Ordering::SeqCst);
@@ -1003,7 +1030,7 @@ pub(crate) mod tests {
         let (release_tx, release_rx) = std_mpsc::sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let launch_stop = CancellationToken::new();
-        let active = crate::launch::ActiveStack::wire(
+        let (active, driver_thread) = wire_before_polling_rx(
             bridge.clone(),
             node.clone(),
             Box::new(PausingDrainRx {
@@ -1012,8 +1039,7 @@ pub(crate) mod tests {
                 release: Arc::new(Mutex::new(release_rx)),
                 closed: closed.clone(),
             }),
-            vec![IpAddr::from([100, 64, 0, 2])],
-            &tracked.tasks,
+            [100, 64, 0, 2],
             &launch_stop,
         );
         let tunnel = active.tunnel().clone();
@@ -1037,13 +1063,14 @@ pub(crate) mod tests {
         assert!(stop_fut.await.is_some());
         assert!(closed.load(Ordering::SeqCst));
         assert!(tunnel.driver.is_finished());
+        driver_thread.join().unwrap();
 
         // Subcase B: teardown times out cleanly when driver drain does not exit within grace.
         let (entered_tx2, entered_rx2) = std_mpsc::sync_channel(1);
         let (release_tx2, release_rx2) = std_mpsc::sync_channel(1);
         let closed2 = Arc::new(AtomicBool::new(false));
         let launch_stop2 = CancellationToken::new();
-        let active2 = crate::launch::ActiveStack::wire(
+        let (active2, driver_thread2) = wire_before_polling_rx(
             bridge.clone(),
             node,
             Box::new(PausingDrainRx {
@@ -1052,8 +1079,7 @@ pub(crate) mod tests {
                 release: Arc::new(Mutex::new(release_rx2)),
                 closed: closed2.clone(),
             }),
-            vec![IpAddr::from([100, 64, 0, 3])],
-            &tracked.tasks,
+            [100, 64, 0, 3],
             &launch_stop2,
         );
         let tunnel2 = active2.tunnel().clone();
@@ -1071,6 +1097,7 @@ pub(crate) mod tests {
             .await
             .expect("second driver did not exit after release");
         assert!(closed2.load(Ordering::SeqCst));
+        driver_thread2.join().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
