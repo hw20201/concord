@@ -172,12 +172,16 @@ Concord already takes these from the references; keep them unless the reference 
   CONNECTION_CLOSE and its drain; `proxy::quic::tests::a_stop_sends_connection_close_and_the_drivers_end_with_the_connection`
   holds it.
 
-- [language-neutral] **When `dns.listen` serves** follows mihomo `v1.19.33` (`3f27ef39`): `ApplyConfig` opens
-  the DNS listener (`updateDNS`, `dns.ReCreateServer` at `hub/executor/executor.go:303`) in the same pass as the
-  inbound listeners (`:105`, `:107`), so the two share one lifetime. A host opens and closes Concord's listeners with
-  `engine.start` and `engine.stop`, and `dns.listen` goes with them (`crates/engine/src/engine/reconcile.rs`,
-  `sync_dns_server`). What mihomo's apply starts besides them (health checks, provider updates, NTP) stays with the
-  config and runs whatever the run state. `engine::lifecycle_tests` holds it.
+- [language-neutral] **When `dns.listen` serves** follows mihomo `3c0d10a5`: `ApplyConfig` opens the DNS listener
+  (`updateDNS`, `dns.ReCreateServer` at `hub/executor/executor.go:303`) at `:105`, before `loadProvider` at `:115`
+  starts the providers and their health checks, so a node named through `proxy-server-nameserver: [udp://<dns.listen>]`
+  resolves on the first round. Concord's `config.apply` opens it the same way, ahead of `start_background`
+  (`crates/engine/src/engine/update.rs`, `start_applied_services`), whether or not the core runs; a changed address
+  closes the old listener and opens the new one, and `shutdown` closes it. `engine.start` and `engine.stop` do not touch
+  it (`crates/engine/src/engine/reconcile.rs`, `sync_dns_server`), while the inbound listeners stay the run's: mihomo's
+  `updateListeners` (`:107`) shares the apply pass, but the host here opens them only on `engine.start`. A bind that
+  fails is a warning and a fault, never a rejected config. `engine::lifecycle_tests` holds it, including that the first
+  health check reaches a node resolved through the core's own `dns.listen`.
 
 - [language-neutral] **VMess server request checks** follow sing-vmess `v0.2.5` `service.go:208-216`: the AuthID's
   CRC32 and a timestamp within 120 s of the clock, before any account's header key is tried, and a replayed AuthID
@@ -330,12 +334,12 @@ Concord already takes these from the references; keep them unless the reference 
 
 - [language-neutral] **TUN DNS hijack timing** follows sing-box `v1.15.0-alpha.13`: each DNS/TCP message gets one
   read deadline, set before its length and shared with its body (`route/dns.go:28`, `protocol/dns/handle.go:22-35`).
-  The TUN gives resolving a hijacked query the DNS client's default exchange budget, `C.DNSTimeout`
-  (`dns/client.go:83-84`, `:423-426`); it covers resolving. UDP answers use one transmit-pool admission attempt
+  Resolving a hijacked query is bounded by the resolver's own budget (see TUN DNS hijack resolving budget under
+  Deliberate Differences), not sing-box's `C.DNSTimeout` (`dns/client.go:83-84`, `:423-426`). UDP answers use one transmit-pool admission attempt
   after resolution (see TUN local reply admission under Deliberate Differences). UDP hijack sets no
   bound on how many queries are in flight (`route/dns.go:56-73`, `dns/router.go:1216-1238`).
   `a_message_whose_body_comes_late_closes_the_stream` holds the deadline; `a_timed_out_udp_query_gets_servfail` holds
-  only the 10 s budget around the resolver.
+  the budget around the resolver.
 
 - [language-neutral] **A protocol server's UDP flows** are told apart by the connection that carries them, as mihomo
   gives each packet connection a fresh SNAT key (`listener/sing/sing.go:158`, `:202`): the UDP streams one gun
@@ -997,6 +1001,7 @@ Concord already takes these from the references; keep them unless the reference 
 | Health-check expected-status blank segments and out-of-range codes | language-neutral | mihomo `3c0d10a5` reads `expected-status` with `utils.NewUnsignedRanges[uint16]` (`common/utils/ranges.go:35-45,66-76`, `range.go:65-94`): a segment of only blanks parses as status 0, so `"/ /"` matches only 0, and a number above 65535 wraps, so `65736` matches 200. Concord reads it with the ranges grammar it shares with ports and DSCP (`crates/config/src/net.rs`, `parse_unsigned_ranges`; F741), which skips blank segments, so `"/ /"` puts no limit on the status, and refuses numbers above the bound, so `65736` refuses the group. Neither value is a status a user means; one strict grammar for all three keeps a typo visible instead of turning it into a silently different check. | None (behaviour, no performance effect) |
 | Sniffed HTTP/2 name | language-neutral | mihomo `3c0d10a5` `sniffHTTP2` (`component/sniffer/http_sniffer.go:192-335`) lets each HPACK field overwrite the `:authority` or `host` it saw before and, after each fragment it decodes, takes `:authority` ahead of `host` (`:202-209`, `:304-309`), so its answer depends on where the reads that reach it ended. Concord sniffs as bytes arrive and takes the first non-empty `:authority` or `host` a header block gives, whatever follows it, so the answer is the same however the block is cut (`crates/tunnel/src/sniff/http.rs` `sniff_http2`). The two part on what one read decodes when `:authority` or `host` comes again, empty or not (mihomo takes the later one, so no name when it is empty; Concord the first non-empty one), and when `host` comes before `:authority` (mihomo the authority, Concord the host). `http2_keeps_the_first_name_a_block_gives_whatever_follows_it` holds it. | None (behaviour, no performance effect) |
 | Close after a reply the peer may still be sending past | language-neutral | mihomo `3c0d10a5` writes the response and closes (`listener/http/proxy.go:144-150`), and closes right after the noise that answers an unknown VLESS ticket (`transport/vless/encryption/server.go:219-220`, `listener/sing_vless/server.go:331-335`). A close with unread data resets the connection, and a Windows peer then drops what it had received and not yet read: the early response, or the noise that tells the client to give up its ticket. Where a reply leaves the request body possibly unread, and after that noise, Concord ends its write side and reads until the peer closes, for at most `common::linger::LINGER_TIME`; after `LINGER_BYTES` it stops reading and only waits out the time, as RFC 9112 section 9.6 asks. Go's server half-closes likewise for an unread body but then sleeps for the delay without reading (`net/http/server.go:1840` `closeWriteAndWait`). The bytes sent are the same. `a_reply_before_the_request_body_leaves_the_client_able_to_send_it` and `an_expired_ticket_answer_leaves_the_client_able_to_send` hold it. | None (behaviour, no performance effect) |
+| TUN DNS hijack resolving budget | language-neutral | sing-box `v1.15.0-alpha.13` bounds resolving a hijacked query by the DNS client's default exchange timeout, `C.DNSTimeout` = 10 s (`constant/timeout.go:11`, `dns/client.go:83-84`, `dns/router.go:379-380`), the value it also uses as the message read deadline (`route/dns.go:28`). Concord's resolver follows mihomo's `DefaultDNSTimeout` = 5 s (`component/resolver/resolver.go:38`) for every query, and a query's deadline belongs to the one flight that askers of the same name share (`crates/dns/src/resolver.rs::spawn_flight`), so a longer budget for hijacked queries alone would need a budget carried through the resolver and would still end at 5 s when it joins a flight another asker started. The TUN therefore bounds resolving by the same constant (`common::dns_relay::DNS_TIMEOUT`) and keeps sing-box's 10 s only as the message read deadline: an upstream that answers after 5 s is answered with SERVFAIL on the TUN as everywhere else, as mihomo does. `a_timed_out_udp_query_gets_servfail` holds the TUN's bound. | None (behaviour, no performance effect) |
 | Profile listener that does not start | language-neutral | mihomo `3c0d10a5` logs a listener of `listeners` that cannot listen and goes on (`listener/listener.go:639-642`), and a tunnel likewise (`:610`, `:618`); it keeps no list of what did not start. sing-box `v1.15.0-alpha.13` fails the whole start instead (`box.go:501-505`). Concord goes on as mihomo does, and also lists the listener among the faults of `engine.state` with its name and address (`crates/engine/src/faults.rs` (`ServiceFault::listener`)): an embedding host shows that list, and its user does not read the log. `a_profile_listener_that_does_not_start_is_a_fault_until_it_does_or_is_removed` holds it. | None (behaviour, no performance effect) |
 
 
@@ -1053,13 +1058,23 @@ go either, leave the stated length and encoding as they came (`crates/mitm/src/s
 `apply_response_script_result`). The same holds for a request script's own answer, while a `map-local` line's fixed data
 still gives its length (`crates/mitm/src/exchange.rs`, `local_response`).
 
-A MITM module refresh (`crates/engine/src/engine/mitm/fetch.rs`, `publish`) is refused when the profile
-compiled from its files reports an error the profile in force does not: basis O, a product decision the reference
-row for MITM and modules leaves to Concord (Surge's manual does not say what a module update with a broken script
-does). The index and the engine in force stay (a file it newly wrote that no index entry names is removed at the next open), and
-`resourceUpdate` fails with that error, so a broken update never takes the place of a script that runs. Errors the profile in force already
-has do not refuse it, so a module that was broken before still takes a fix. With MITM off nothing compiles, so a
+A MITM module refresh (`crates/engine/src/engine/mitm/fetch.rs`, `publish`) does not take a file whose content
+makes the profile report an error the profile in force does not: basis O, a product decision the reference row for
+MITM and modules leaves to Concord (Surge's manual does not say what a module update with a broken script does). The
+error names the module and the line it is on (`concord_mitm::SectionError`), the line names the file it reads
+(`ResourceDef::lines`), and that file alone stays as it was in the index, with the error recorded on its URL
+(`moduleStatus` reports it as failed) and `resourceUpdate` failing with the first error. The module's other files
+install, so one script that does not compile neither keeps the engine from a fix to another nor leaves a module that
+was just downloaded entirely undownloaded. A new error on a line that reads no file this refresh changed (a line of the
+profile's own, or one the refresh left alone) refuses the whole refresh, with the index and the engine in force kept
+(a file it newly wrote that no index entry names is removed at the next open). Errors the profile in force already
+has do not hold a file back, so a module that was broken before still takes a fix. With MITM off nothing compiles, so a
 refresh does not run until MITM is on.
+
+A script that fails to compile only because it `return`s from its top level is compiled again as the body of a function
+called once (`crates/mitm/src/quickjs/bytecode.rs`, `compile_script`): basis O. Scripts written for Surge, Loon and
+Quantumult X do this, and none of their manuals says how a script is run. A script that compiles as a global one stays
+a global one, so no script that ran before changes.
 
 Every tunable (`rules.md`, "Tunables") with its basis: A, a spec; B, the reference's value for the same knob (or,
 where mihomo and sing-box have none, the default of the Rust library used there, or the nearest analogue named as
@@ -1134,7 +1149,7 @@ each row's value to the code.
 | `dns::msg::SERVER_FAILURE_TTL` | 5 | B | mihomo caches a SERVFAIL answer for serverFailureCacheTTL = 5 s (`dns/util.go:26`, used at `:78`); Concord 5 matches. |
 | `dns::resolver::DEFAULT_CACHE_SIZE` | 4096 | B | mihomo defaults CacheMaxSize to 4096 (`dns/resolver.go:489-490`); Concord 4096 matches. |
 | `dns::resolver::DEFAULT_IPV6_WAIT` | 100 ms | B | mihomo waits 100 ms for AAAA (`dns/resolver.go:94`, config default IPv6Timeout 100 at `config/config.go:511`); Concord 100 ms matches. |
-| `dns::resolver::DNS_TIMEOUT` | 5 s | B | mihomo DefaultDNSTimeout = 5 s (`component/resolver/resolver.go:38`); Concord 5 s matches, and the query deadline it sets also bounds each upstream exchange, as does mihomo's DNS client (`dns/client.go:54`, `dns/dot.go:81`). |
+| `common::dns_relay::DNS_TIMEOUT` | 5 s | B | mihomo DefaultDNSTimeout = 5 s (`component/resolver/resolver.go:38`); Concord 5 s matches, the resolver's `dns::resolver::DNS_TIMEOUT` and the TUN hijack's bound around resolving (`tun::dns`) are this one value, and the query deadline it sets also bounds each upstream exchange, as does mihomo's DNS client (`dns/client.go:54`, `dns/dot.go:81`). |
 | `dns::scripted::SCRIPT_CACHE_SIZE` | 4096 | O | Each of the two caches of `dns` script results, the answers with a `ttl` keyed by script and domain and the replies of the servers a script names keyed also by record type (`crates/dns/src/scripted.rs:42`), keeps up to 4096 entries (`:51-52`) until their TTL ends or the scripts change. Taking a device to resolve a few hundred to a few thousand distinct names a day, 4096 leaves room for the live entries; a smaller cache reruns scripts or asks servers again more often, a larger one keeps more replies. An evicted entry may cost the script run again under the script slots and timeout, or the server it named queried again, depending on which cache lost it (`crates/dns/src/enhance.rs:170-186`, `crates/dns/src/scripted.rs:200`). Replies differ in size (`:189`), so this bounds entries, not bytes. |
 | `dns::system::REFRESH` | 300 s | B | mihomo re-reads system DNS servers after SystemDnsFlushTime = 5 min (`dns/system.go:16`); Concord 300 s matches. |
 | `engine::dns_server::FIRST_QUERY_TIMEOUT` | 2 s | B | mihomo's DNS listener is a miekg/dns Server (`dns/server.go:126`) whose first TCP frame read uses `dnsTimeout = 2 s` (`miekg/dns@v1.1.63/client.go:16`, used at `server.go:457,577,597-599`); Concord 2 s matches. |
@@ -1425,6 +1440,10 @@ each row's value to the code.
 | `platform::udp_batch::MAX_SEGMENTS` | 64 | B | sing-tun 611d83b7 stops a coalesced UDP_SEGMENT run at 64 datagrams (`stack_go_socket_linux.go:165`, `end-index < 64`); Concord 64 matches. |
 | `platform::udp_batch::UDP_BATCH` | 64 | B | sing DefaultPacketReadBatchSize = 64 (`common/bufio/copy.go:20`) sizes its sendmmsg/recvmmsg batch (`common/bufio/packet_batch_mmsg.go:77-78`); same value. |
 | `platform::udpbuf::BUFFER` | 7340032 | B | wireguard-go socketBufferSize = 7 << 20 (`conn/controlfns.go:17`), set once on its UDP sockets with a refusal ignored (`conn/controlfns_unix.go:19-20`); same value, same single attempt. |
+| `platform::utun::MAX_PENDING_LIMIT` | 64 | B | sing-tun 611d83b7 caps `UTUN_OPT_MAX_PENDING_PACKETS` at utunMaxPendingPackets = 64 and sets it to seven eighths of the receive buffer over MTU plus the 4-byte prefix, at least 1 (`tun_darwin.go:354`, `:370-372`), once when the Go stack starts (`stack_go_io_darwin.go:115`); Concord 64 matches. |
+| `platform::utun::RECEIVE_BUFFER_DEFAULT` | 524288 | B | sing-tun 611d83b7 assumes the utun control socket's 512 KB default receive buffer when it cannot read `SO_RCVBUF` back (utunReceiveBufferDefault, `tun_darwin.go:353`, `:389-391`); Concord 524288 matches. |
+| `platform::utun::RECEIVE_BUFFER_MINIMUM` | 1048576 | B | sing-tun 611d83b7 stops lowering the utun control socket's `SO_RCVBUF` request at utunReceiveBufferMinimum = 1 << 20 (`tun_darwin.go:352`, loop `:382`); Concord 1 MiB matches. |
+| `platform::utun::RECEIVE_BUFFER_TARGET` | 8388608 | B | sing-tun 611d83b7 first asks the utun control socket for utunReceiveBufferTarget = 8 << 20 of `SO_RCVBUF` and halves the request until the kernel takes one (`tun_darwin.go:351`, `:381-387`); the kernel clamps it to `kern.ipc.maxsockbuf`. Concord 8 MiB matches. |
 | `platform::utun::UTUN_BATCH` | 64 | B | sing-tun 611d83b7 reads utun in batches of goReadBatch = 64 on non-iOS (`stack_go_profile_default.go:14`, used at `stack_go_io_darwin.go:135`); Concord 64 matches. |
 | `platform::utun::UTUN_BATCH_FRAME` | 4092 | B | sing-tun 611d83b7 batches only frames up to goDarwinBatchFrameLimit = 4096 - PacketOffset (`stack_go_io_darwin.go:30`), from xnu's 4 KB mbuf cluster (MBIGCLBYTES) limit on sendmsg_x; Concord 4092 matches. |
 | `platform::watch::SETTLE` | 100 ms | B | mihomo watches a file provider with fswatch and passes no WaitTimeout (`component/resource/fetcher.go:215-218`), so a Create or Write reloads once the file has been quiet for DefaultWaitTimeout = 100 ms, each further event restarting the wait (mihomo dep metacubex fswatch v0.1.1 `watcher.go:15`, `:56-59`, `:123-131`). |
@@ -1685,7 +1704,7 @@ each row's value to the code.
 | `tun::device::MAX_BATCH` | 64 | B | sing-tun goReadBatch = 64 (`stack_go_profile_default.go:14`), the per-read batch of its Darwin TUN I/O (`stack_go_io_darwin.go:135-136`, `:316`); same value. |
 | `tun::device::apple::TunDevice::BATCH` | `concord_platform::UTUN_BATCH` | B | Equals concord_platform::UTUN_BATCH = 64, sing-tun goReadBatch = 64 used for utun recvmsg_x batches (`stack_go_profile_default.go:14`, `stack_go_io_darwin.go:135-136`); same value. |
 | `tun::device::linux::TunDevice::try_send_parts::MAX_PARTS` | `PAYLOAD_SLICES + 2` | C | One vectored write carries the vnet header, the packet head and at most `PAYLOAD_SLICES` payload slices, the most the stack hands `Egress::send_in_place` (`crates/netstack/src/tcp/send.rs::PAYLOAD_SLICES`). |
-| `tun::dns::TIMEOUT` | 10 s | B | sing-box `v1.15.0-alpha.13` C.DNSTimeout = 10 * time.Second (`constant/timeout.go:11`): the read deadline of each TUN DNS/TCP message (`route/dns.go:28`) and the DNS client's exchange timeout when no rule sets one (`dns/client.go:83-84`, `dns/router.go:379-380`), which the TUN hijack takes (`protocol/tun/inbound.go:635`, `route/dns.go:56-73`); same value. Concord puts the 10 s around the whole hijack handler, whose resolver may end a query sooner on its own timeouts; writing the answer back is outside it. |
+| `tun::dns::READ_TIMEOUT` | 10 s | B | sing-box `v1.15.0-alpha.13` C.DNSTimeout = 10 * time.Second (`constant/timeout.go:11`): the read deadline of each TUN DNS/TCP message (`route/dns.go:28`); same value. Resolving a hijacked query is bounded by `common::dns_relay::DNS_TIMEOUT`, not by this one (see TUN DNS hijack resolving budget under Deliberate Differences). |
 | `tun::options::UDP_TIMEOUT` | 300 s | B | mihomo UDPTimeout = 5 * time.Minute (`listener/sing/sing.go:32`), the TUN UDP timeout when `udp-timeout` is unset (`listener/sing_tun/server.go:196-201`); same value. |
 | `tun::route::packages::PER_USER` | 100000 | A | Android runs app id `a` of user `n` as uid `n * PER_USER_RANGE + a`, PER_USER_RANGE = 100000 (Android 36 `android/os/UserHandle.java`); sing-tun's androidUserRange is the same 100000 (`tun_rules.go:18`). |
 | `tun::reactor::EVENT_CAPACITY` | 64 | B | sing-tun sizes its Linux epoll event batch at goSocketEventBatch = 64 (`stack_go_splice.go:18`, `stack_go_io_linux.go:45`, `:186`, `:192`); same per-poll batch capacity. |
