@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn every_excluded_vendor_crate_is_patched_by_path() {
+    fn every_excluded_vendor_crate_has_a_matching_dependency() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
         let mut patched: Vec<String> = path_patches(&manifest)
@@ -283,7 +283,13 @@ mod tests {
             })
             .collect();
         let document = Document::parse(manifest.as_str()).unwrap();
-        let mut excluded: Vec<String> = document.as_item()["workspace"]["exclude"]
+        let workspace = &document.as_item()["workspace"];
+        // Nowhere comes from a Git tag, not a crates.io release.
+        let nowhere = workspace["dependencies"]["nowhere"]["path"]
+            .as_str()
+            .unwrap();
+        assert_eq!(nowhere, "vendor/nowhere");
+        let mut excluded: Vec<String> = workspace["exclude"]
             .as_array()
             .unwrap()
             .iter()
@@ -291,6 +297,7 @@ mod tests {
             .filter(|path| path.starts_with("vendor/"))
             .map(str::to_string)
             .collect();
+        patched.push(nowhere.to_string());
         patched.sort();
         excluded.sort();
         assert_eq!(patched, excluded);

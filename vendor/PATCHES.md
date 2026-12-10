@@ -216,6 +216,7 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | tokio | Fire traditional wheel timers at their nanosecond deadline instead of rounding up to the next millisecond | `deadline_to_tick` added 999,999 ns and the driver parked for whole milliseconds, so every sleep overshot by up to 1 ms | Timers, timeouts and pacing waits end at their deadline instead of up to 1 ms late. Measured only as benchmark `tcp-rr` p50 against Go (Linux and macOS VMs, XHTTP packet-up), jointly with the mio rows | Wheel slots stay 1 ms wide, upstream's granularity (C) | Reverted: `crates/platform/tests/timer_deadline.rs::a_tokio_sleep_reaches_its_nanosecond_deadline_without_millisecond_rounding`, `vendor/tokio/src/runtime/time/tests/mod.rs::a_deadline_inside_a_millisecond_fires_at_its_nanosecond`; the vendor/tokio test calls the changed wheel API and so does not compile reverted |
 | tokio | Use `mio`'s overlapped `ConnectEx` for Windows TCP connects | As the mio `ConnectEx` row: tokio's connect is the call site | As the mio `ConnectEx` row | none | Covered: `crates/platform/tests/windows_connect_ex.rs::connect_success_updates_context_and_leaves_the_port`, `crates/platform/tests/windows_connect_ex.rs::dropping_a_pending_connect_closes_its_socket_at_once`, Windows only. This row, tokio's call site, was not reverted: no Windows VM job for it ran in this batch. VMIO's m28 (clvmio-win-tests-20) changed the layer below, the drop of mio's ConnectEx, to leak the socket, and turned the second test red; that shows tokio's connect reaches mio's ConnectEx and that the test sees a leaked socket, not what tokio does with this row reverted. No mutation targeted the first test |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | Handing a TUN device to Concord's queue reactor by adopting its raw fd reset VNET and offload state and dropped queued packets | Linux and Android TUN queue owner, which the TUN throughput gain needs; not measured alone | none | none: a type-level accessor; `crates/tun/src/device/queued.rs` does not compile on Linux or Android without it, and no test opens a real TUN device |
+| x25519-dalek | Keep the 2.x API on curve25519-dalek 5.1 | RustSec RUSTSEC-2026-0620 | age and gotatun retain their X25519 2.x interface while using the fixed curve dependency | none | none: the change is confined to the dependency manifest; the workspace lockfile records curve25519-dalek 5.1.0 |
 
 ## boring 5.4.0
 
@@ -1070,8 +1071,9 @@ The package archive checksum is `8b2e732c8d91a74731663ac8479ab505042fbf547b9a207
 ## nowhere 3.6.1
 
 Source: [NodePassProject/Nowhere](https://github.com/NodePassProject/Nowhere), tag `v3.6.1`,
-commit `00000a0f5706767a4a8dc2f662934ec4af282df6`. Unlike the crates above, Nowhere is not on
-crates.io: it is vendored from that tag and wired in as a path dependency
+commit `00000a0f5706767a4a8dc2f662934ec4af282df6`. The Git archive checksum is
+`6cea633caea4a3ff51dcb7659d1fa8c39ac2313e689498a3ebd79f9a8d539cf8`.
+Unlike the crates above, Nowhere is not on crates.io: it is vendored from that tag and wired in as a path dependency
 (`nowhere = { path = "vendor/nowhere" }` in the workspace `Cargo.toml`, used by `concord-proxy`),
 with no `[patch.crates-io]` entry. Only `Cargo.toml`, `LICENSE`, `README.md`, `src/` and the
 `docs/protocol.md`, `docs/configuration.md`, `docs/prelude.md`, `docs/cipher.md`,
