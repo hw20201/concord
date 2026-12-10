@@ -27,9 +27,7 @@ use concord_netstack::wire::{
     BuildError, IpView, L4Checksum, L4Kind, Parsed, build_echo_reply, build_udp, parse_packet,
     parse_udp,
 };
-use concord_netstack::{
-    Admit, Egress, Gather, NetReadHalf, NetStream, NetWriteHalf, TcpConfig, TcpStack,
-};
+use concord_netstack::{Admit, Egress, Gather, NetReadHalf, NetWriteHalf, TcpConfig, TcpStack};
 use gotatun::packet::{Ip, Packet};
 use gotatun::tun::{IpSend, MtuWatcher};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -39,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::util::lock;
 
-pub use concord_netstack::{Congestion, INLINE_RX_SUPPORTED};
+pub use concord_netstack::{Congestion, INLINE_RX_SUPPORTED, NetStream};
 
 #[cfg(test)]
 mod serve;
@@ -180,9 +178,13 @@ impl Inner {
                     }
                 }
             }
-            // Pings to the stack's own address, as the peer's `ping` of this node expects.
             L4Kind::Icmp if [self.v4, self.v6].contains(&Some(view.dst)) => {
-                self.tx.out().send(&mut |buf| build_echo_reply(buf, view));
+                self.tcp.flush(gather);
+                let mut out = self.tx.out();
+                if !self.tcp.icmp_error(view, &mut out) {
+                    // Pings of the stack's own address, as the peer's `ping` expects.
+                    out.send(&mut |buf| build_echo_reply(buf, view));
+                }
             }
             L4Kind::Icmp => {}
         }
@@ -298,8 +300,24 @@ pub struct Wired {
     pub rx_return: RxReturn,
 }
 
+#[derive(Clone)]
 pub struct StackSend {
     tx: mpsc::Sender<Packet>,
+}
+
+impl StackSend {
+    /// Queues `packet` for the stack without waiting; a full queue drops it.
+    pub(crate) fn offer(&self, packet: Packet) {
+        let _ = self.tx.try_send(packet);
+    }
+}
+
+#[cfg(test)]
+impl StackSend {
+    pub(crate) fn channel(capacity: usize) -> (Self, mpsc::Receiver<Packet>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (Self { tx }, rx)
+    }
 }
 
 impl IpSend for StackSend {
@@ -444,6 +462,13 @@ impl Stack {
         })
     }
 
+    /// The connections peers open to `port` from now on, until the stack stops.
+    pub fn listen_tcp(&self, port: u16) -> mpsc::UnboundedReceiver<NetStream> {
+        let (accepted, streams) = mpsc::unbounded_channel();
+        lock(&self.inner).listeners.insert(port, accepted);
+        streams
+    }
+
     pub fn bind_udp(self: &Arc<Self>) -> io::Result<UdpPort> {
         let mut inner = lock(&self.inner);
         let mut port = inner.port();
@@ -469,6 +494,16 @@ impl Stack {
     }
 }
 
+/// Nothing drains the transmit queue once the stack stops, so the resets `TcpStack::shutdown`
+/// builds are not sent.
+struct Unsent;
+
+impl Egress for Unsent {
+    fn send(&mut self, _: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        false
+    }
+}
+
 /// Sole owner of `DirectRx` close/return, TCP shutdown, UDP waiter wakeup, and `finished`
 /// publication. Constructed before spawning so dropping an unpolled driver future still cleans up.
 struct Stopped {
@@ -483,7 +518,8 @@ impl Drop for Stopped {
             if let Some(direct) = inner.direct.take() {
                 direct.close_and_return();
             }
-            inner.tcp.shutdown();
+            inner.tcp.shutdown(&mut Unsent);
+            inner.listeners.clear();
             for slot in inner.udp.values_mut() {
                 if let Some(waker) = slot.waker.take() {
                     waker.wake();

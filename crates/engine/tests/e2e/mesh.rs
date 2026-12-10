@@ -115,10 +115,10 @@ async fn a_joined_network_takes_its_names_and_addresses_in_every_mode() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_the_network_took_names_the_peer_as_its_rule() {
     let echo = tcp_echo().await;
-    let (port, _seen) = upstream_socks().await;
+    let (port, seen) = upstream_socks_to(Some(echo.port())).await;
     let rig = joined();
     rig.apply(&format!(
-        "hosts: {{phone.tail.example: 127.0.0.1}}\nproxies:\n  - {{name: TAILSCALE, type: socks5, server: 127.0.0.1, port: {port}}}\nrules:\n  - MATCH,REJECT\n"
+        "proxies:\n  - {{name: TAILSCALE, type: socks5, server: 127.0.0.1, port: {port}}}\nrules:\n  - MATCH,REJECT\n"
     ))
     .await
     .unwrap();
@@ -127,6 +127,10 @@ async fn a_connection_the_network_took_names_the_peer_as_its_rule() {
     let mut reply = [0u8; 10];
     stream.read_exact(&mut reply).await.unwrap();
     round_trip(&mut stream).await;
+    assert_eq!(
+        *lock(&seen),
+        [format!("phone.tail.example:{}", echo.port())]
+    );
     assert!(eventually(|| rig.engine.connection_count() == 1).await);
     let record = &rig.engine.connections()[0];
     assert_eq!(
@@ -596,24 +600,8 @@ async fn a_flow_taken_for_one_of_a_names_addresses_is_dialed_at_that_address() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flow_to_an_address_the_network_holds_is_dialed_there_when_its_name_is_restored() {
     let (dns, _) = nameserver(RECORDS).await;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let tailnet = listener.local_addr().unwrap().port();
-    let upstream = tokio::spawn(async move {
-        let (mut client, _) = listener.accept().await.unwrap();
-        let mut greeting = [0u8; 3];
-        client.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(greeting, [5, 1, 0]);
-        client.write_all(&[5, 0]).await.unwrap();
-        assert_eq!(
-            read_socks_target(&mut client).await.as_deref(),
-            Some("10.1.0.9:80")
-        );
-        client
-            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        client
-    });
+    let echo = tcp_echo().await;
+    let (tailnet, to_tailnet) = upstream_socks_to(Some(echo.port())).await;
     let listen = port_to_bind_later();
     let rig = joined();
     rig.apply(&format!(
@@ -635,7 +623,12 @@ async fn a_flow_to_an_address_the_network_holds_is_dialed_there_when_its_name_is
         .unwrap();
 
     let _stream = socks_to(rig.mixed, "10.1.0.9", 80).await;
-    let _upstream = timeout(PATIENCE, upstream).await.unwrap().unwrap();
+    assert!(
+        eventually(|| *lock(&to_tailnet) == ["10.1.0.9:80"]).await,
+        "{:?}",
+        lock(&to_tailnet)
+    );
+    // The table takes a flow once its dial has succeeded, which the upstream sees before.
     assert!(eventually(|| rig.engine.connection_count() == 1).await);
     let record = &rig.engine.connections()[0];
     assert_eq!(record.meta.host.as_str(), "mixed.example");

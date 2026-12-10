@@ -20,6 +20,8 @@ mod netinfo;
 mod nosplice;
 mod observer;
 pub mod owner;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod process;
 #[cfg(unix)]
 mod sigpipe;
 mod sockopt;
@@ -63,6 +65,8 @@ pub use netinfo::{interface_addrs, interface_by_name, parse_resolv_conf};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
 pub use observer::SocketObserver;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use process::run_quiet;
 #[cfg(unix)]
 pub use sigpipe::ignore_sigpipe;
 pub use sockopt::{
@@ -75,7 +79,7 @@ pub use sparse::SparseBuf;
 pub use splice::SplicePipe;
 pub use tproxy_udp::{TproxyDatagram, bind_foreign_udp, prepare_tproxy_udp, recv_original_dst};
 pub use transparent::{make_transparent, original_dst, prepare_listener};
-pub use udp_batch::{UDP_BATCH, UdpBatch};
+pub use udp_batch::{SplitDatagram, UDP_BATCH, UdpBatch};
 pub use udpbuf::grow_udp_buffers;
 #[cfg(target_os = "macos")]
 pub use utun::{UTUN_BATCH, UTUN_BATCH_FRAME, utun_recv_batch, utun_send_batch};

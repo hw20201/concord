@@ -5,8 +5,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use aho_corasick::AhoCorasick;
 use concord_common::budget::{BudgetExceeded, check_slice_len};
 use prost::Message as _;
-use regex::Regex;
 
+use super::regexes::SiteRegexes;
 use crate::domain_set::{DomainSet, DomainSetBuilder};
 
 #[derive(Debug, thiserror::Error)]
@@ -209,7 +209,7 @@ struct SiteAccumulator<'a> {
     polarity: MatchPolarity,
     builder: DomainSetBuilder,
     plain: Vec<Box<str>>,
-    regexes: Vec<Regex>,
+    regexes: SiteRegexes,
     count: usize,
 }
 
@@ -220,7 +220,7 @@ impl<'a> SiteAccumulator<'a> {
             polarity,
             builder: DomainSetBuilder::new(),
             plain: Vec::new(),
-            regexes: Vec::new(),
+            regexes: SiteRegexes::default(),
             count: 0,
         }
     }
@@ -243,7 +243,7 @@ impl<'a> SiteAccumulator<'a> {
         };
         match domain.kind {
             KIND_PLAIN => self.plain.push(domain.value.into_boxed_str()),
-            KIND_REGEX => self.regexes.push(Regex::new(&domain.value).map_err(|err| {
+            KIND_REGEX => self.regexes.push(&domain.value).map_err(|err| {
                 let reason = match err {
                     regex::Error::CompiledTooBig(limit) => {
                         format!("compiles to more than {limit} bytes")
@@ -251,15 +251,15 @@ impl<'a> SiteAccumulator<'a> {
                     _ => "syntax error".to_owned(),
                 };
                 invalid("Regex", reason)
-            })?),
+            })?,
             KIND_DOMAIN => self
                 .builder
-                .insert(&format!("+.{}", domain.value))
-                .map_err(|err| invalid("Domain", err.reason))?,
+                .insert(&["+.", &domain.value].concat())
+                .map_err(|err| invalid("Domain", err.reason.to_string()))?,
             KIND_FULL => self
                 .builder
                 .insert(&domain.value)
-                .map_err(|err| invalid("Full", err.reason))?,
+                .map_err(|err| invalid("Full", err.reason.to_string()))?,
             other => return Err(DatError::UnsupportedDomainType(other)),
         }
         Ok(())
@@ -286,7 +286,7 @@ pub struct SiteMatcher {
     set: Option<DomainSet>,
     plain: Vec<Box<str>>,
     plain_index: Option<AhoCorasick>,
-    regexes: Vec<Regex>,
+    regexes: SiteRegexes,
     count: usize,
     polarity: MatchPolarity,
 }
@@ -310,7 +310,7 @@ impl SiteMatcher {
             Some(index) => index.is_match(host),
             None => self.plain.iter().any(|p| host.contains(&**p)),
         };
-        plain || self.regexes.iter().any(|re| re.is_match(host))
+        plain || self.regexes.is_match(host)
     }
 
     pub fn count(&self) -> usize {
@@ -344,6 +344,27 @@ pub(crate) mod testing {
         write_varint(&mut out, body.len() as u64);
         out.extend_from_slice(&body);
         out
+    }
+
+    pub(crate) fn regexes_by_category(mut database: &[u8]) -> Vec<(String, Vec<String>)> {
+        let mut categories = Vec::new();
+        while let Some((&tag, mut rest)) = database.split_first() {
+            assert_eq!(tag, 10);
+            let (length, _) = read_varint(&mut rest).unwrap();
+            let (body, next) = rest.split_at(usize::try_from(length).unwrap());
+            database = next;
+            let entry = GeoSiteEntry::decode(body).unwrap();
+            let patterns: Vec<String> = entry
+                .domain
+                .into_iter()
+                .filter(|domain| domain.kind == KIND_REGEX)
+                .map(|domain| domain.value)
+                .collect();
+            if !patterns.is_empty() {
+                categories.push((entry.country_code, patterns));
+            }
+        }
+        categories
     }
 }
 

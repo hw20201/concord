@@ -3,6 +3,7 @@
 
 pub(crate) mod dat;
 mod mmdb;
+mod regexes;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -527,32 +528,6 @@ fn unmap(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         IpAddr::V4(_) => ip,
-    }
-}
-
-/// An IPv4-mapped address is judged as its IPv4 form, except that it is never "unspecified".
-pub fn is_lan(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            ip.is_private()
-                || ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || ip.is_link_local()
-        }
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(v4) => {
-                v4.is_private() || v4.is_loopback() || v4.is_multicast() || v4.is_link_local()
-            }
-            None => {
-                let first = ip.segments().first().copied().unwrap_or(0);
-                first & 0xfe00 == 0xfc00
-                    || ip.is_unspecified()
-                    || ip.is_loopback()
-                    || ip.is_multicast()
-                    || first & 0xffc0 == 0xfe80
-            }
-        },
     }
 }
 

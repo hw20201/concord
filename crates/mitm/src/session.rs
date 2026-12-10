@@ -23,6 +23,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
+use tokio_util::future::FutureExt as _;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::body::Body;
@@ -206,8 +207,9 @@ impl Session {
     /// Opens the connection the first request goes out on before the client's
     /// handshake is answered: a server the rules reject, or one that cannot be
     /// reached or verified, leaves the client to the tunnel as if its host were
-    /// not listed. A server rejected only until its requests are read is not dialed,
-    /// and its requests are routed one by one.
+    /// not listed. One the joined network refuses (`Refused`) is not: routed again it
+    /// could leave the network. A server rejected only until its requests are read is not
+    /// dialed, and its requests are routed one by one.
     pub async fn connect(&self) -> io::Result<()> {
         let attempt = async {
             let dialer = &self.core.shared.dialer;
@@ -361,10 +363,11 @@ impl Session {
     }
 
     fn key_lock(&self, key: &PoolKey) -> Arc<tokio::sync::Mutex<()>> {
-        lock(&self.key_locks)
-            .entry(key.clone())
-            .or_default()
-            .clone()
+        let mut locks = lock(&self.key_locks);
+        match locks.get(key) {
+            Some(held) => held.clone(),
+            None => locks.entry(key.clone()).or_default().clone(),
+        }
     }
 
     fn take_ready(&self, key: &PoolKey, http1: bool) -> Option<Ready> {
@@ -455,12 +458,12 @@ impl Session {
     }
 
     /// An HTTP/1 connection goes back once its response head is in.
-    pub fn give_back(&self, key: &PoolKey, conn: UpConn) {
+    pub fn give_back(&self, key: PoolKey, conn: UpConn) {
         if conn.is_h2() || conn.closed() {
             return;
         }
         let mut pool = lock(&self.pool);
-        let entries = pool.entry(key.clone()).or_default();
+        let entries = pool.entry(key).or_default();
         entries.retain(|other| !other.closed());
         if entries.iter().filter(|other| !other.is_h2()).count() < MAX_IDLE_PER_HOST {
             entries.push(conn);
@@ -519,7 +522,7 @@ impl Session {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        retired.run_until_cancelled(self.carry(io, h2)).await;
+        self.carry(io, h2).with_cancellation_token(retired).await;
         self.finish();
     }
 

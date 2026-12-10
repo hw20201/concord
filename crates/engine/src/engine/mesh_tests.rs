@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::mesh::{MeshClaims, NameClaim};
+use concord_common::mesh::{MeshClaims, NameClaim, Refused};
 use concord_common::{Address, CoreError};
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamTunnel};
-use concord_test_support::tcp_echo;
+use concord_test_support::{port_to_bind_later, tcp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Semaphore;
@@ -63,8 +63,9 @@ pub(super) async fn closing() -> (u16, Arc<AtomicUsize>) {
     let reached = Arc::new(AtomicUsize::new(0));
     let count = reached.clone();
     tokio::spawn(async move {
-        while listener.accept().await.is_ok() {
+        while let Ok((stream, _)) = listener.accept().await {
             count.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
         }
     });
     (port, reached)
@@ -301,21 +302,6 @@ async fn a_resolvers_upstream_is_dialed_in_the_config_the_resolver_belongs_to() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nothing_is_made_for_a_networks_own_lookups_unless_a_network_is_joined() {
-    let config = "dns: {enable: true, nameserver: ['127.0.0.1:53']}\n\
-                  proxies:\n  - {name: TAILSCALE, type: socks5, server: 127.0.0.1, port: 9}\n\
-                  rules:\n  - MATCH,DIRECT\n";
-    let (plain, _, _plain_home) = running(config).await;
-    assert!(!plain.runtime().unwrap().keeps_own_lookups());
-    plain.shutdown().await;
-
-    let tailnet = Arc::new(Tailnet::default());
-    let (joined, _, _joined_home) = joined(&tailnet, config).await;
-    assert!(joined.runtime().unwrap().keeps_own_lookups());
-    joined.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = |extra: &str| {
@@ -328,7 +314,10 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
     };
     std::fs::write(dir.path().join("config.yaml"), cfg("")).unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
 
     assert!(engine.shared.mesh.configured());
@@ -337,7 +326,6 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
         "mesh must wait for start_listeners"
     );
     let runtime = engine.runtime().unwrap();
-    assert!(runtime.keeps_own_lookups());
     assert!(runtime.outbounds.node("TAILSCALE").is_some());
     let all = runtime.outbounds.group("all").unwrap();
     let names: Vec<String> = all
@@ -513,7 +501,10 @@ async fn live_reload_keeps_old_runtime_claims_intact_and_stages_new_profile_clai
     );
     std::fs::write(dir.path().join("config.yaml"), cfg1).unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     let rt1 = engine.runtime().unwrap();
 
@@ -576,7 +567,10 @@ async fn failed_mesh_same_config_reload_settles_without_hanging() {
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -755,7 +749,10 @@ async fn exit_node_filtered_split_route_hands_back_to_concord_dns() {
     .unwrap();
 
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -931,7 +928,10 @@ async fn start_mesh_dns_listener<T>(
     for port in ports.take(8) {
         std::fs::write(dir.join("config.yaml"), config(port)).unwrap();
         let (candidate, fixture) = prepare();
-        candidate.init(dir.to_str().unwrap(), 0).unwrap();
+        candidate
+            .init_async(dir.to_str().unwrap(), 0)
+            .await
+            .unwrap();
         candidate.setup(setup_request()).await.unwrap();
         candidate.start_listeners().await;
         if candidate.dns_server.lock().await.is_some() {
@@ -1270,7 +1270,10 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -1441,7 +1444,10 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -1563,7 +1569,10 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -1700,7 +1709,10 @@ async fn reconcile_stalled_past_dns_deadline_fails_without_upstream_leak() {
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -1821,7 +1833,10 @@ async fn starter_sync_error_and_early_go_failed_across_stage_never_leak_and_alwa
         );
         std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
         let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine.setup(setup_request()).await.unwrap();
         engine.start_listeners().await;
 
@@ -1961,7 +1976,10 @@ async fn starter_sync_error_and_early_go_failed_across_stage_never_leak_and_alwa
         );
         std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
         let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine.setup(setup_request()).await.unwrap();
         engine.start_listeners().await;
 
@@ -2254,7 +2272,10 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         );
         std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
         let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine.setup(setup_request()).await.unwrap();
         engine.start_listeners().await;
 
@@ -2354,7 +2375,10 @@ async fn go_failed_between_bridge_publishes_restarts_and_seals_late_starting_dig
         );
         std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
         let engine = engine_with_mesh_starter(quiet_config(), starter);
-        engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
         engine.setup(setup_request()).await.unwrap();
         engine.start_listeners().await;
 
@@ -2466,7 +2490,10 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -2666,7 +2693,10 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -2679,7 +2709,7 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
         .active_starting_receipt()
         .expect("attempt 1 must have a Starting receipt while blocked in starter 1");
     assert!(
-        !*start1_rx.borrow(),
+        !start1_rx.is_empty(),
         "attempt 1 Starting receipt must be unfinished while starter 1 is running"
     );
     let bridge1 = lock(&bridge1_slot).as_ref().unwrap().clone();
@@ -2687,9 +2717,9 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
     let rt1 = engine.runtime().unwrap();
     let (hold_reconcile, reload) = pause_setup_after_stage(&engine).await;
 
-    // Signal EVERY `watch::Receiver<bool>` channel on which StartTask 2 parks in `wait_stopped`.
+    // Signal EVERY receipt on which StartTask 2 parks in `DirReceipts::admit`.
     let (wait_draining_tx, wait_draining_rx) =
-        std::sync::mpsc::channel::<tokio::sync::watch::Receiver<bool>>();
+        std::sync::mpsc::channel::<tokio_util::task::TaskTracker>();
     engine
         .shared
         .mesh
@@ -2704,7 +2734,7 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
         .recv_timeout(Duration::from_secs(2))
         .expect("attempt 1 supervisor did not dispatch BlockingDrop after Exited cancelled stop");
     assert!(
-        !*start1_rx.borrow(),
+        !start1_rx.is_empty(),
         "unified attempt 1 receipt must stay unfinished while BlockingDrop is held"
     );
 
@@ -2725,12 +2755,12 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
         .recv_timeout(Duration::from_secs(2))
         .expect("second StartTask did not reach Poll::Pending on start1_rx in wait_stopped");
     assert!(
-        pending_rx.same_channel(&start1_rx),
+        tokio_util::task::TaskTracker::ptr_eq(&pending_rx, &start1_rx),
         "second StartTask must wait directly on attempt 1's unified CloseTicket receipt"
     );
     engine.shared.mesh.set_on_wait_draining_hook(None);
     assert!(
-        !*start1_rx.borrow(),
+        !start1_rx.is_empty(),
         "attempt 1 receipt must stay Pending while BlockingDrop release barrier is unreleased"
     );
     assert!(
@@ -2897,7 +2927,10 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("ts-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -3302,7 +3335,10 @@ async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_ups
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -3444,7 +3480,10 @@ async fn slot_rebuild_with_pending_suffix_write_keeps_profile_upstream_dns_at_ze
     );
     std::fs::write(dir.path().join("config.yaml"), &cfg).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -3653,7 +3692,10 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -3865,7 +3907,10 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a", "ts-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -4027,7 +4072,7 @@ async fn reader_between_mesh_reconcile_and_install_and_frozen_subnet_routing_v5_
 
 /// §13.7 ⑤.7 (a)-(f) (T1, T2, T3):
 /// - Node A's `cts_stop` stalls past `STOP_TIMEOUT` (10 s) when same-dir Node B is applied:
-///   `setup(B)` returns `Ok(())` immediately without `built_or_default`.
+///   `setup(B)` returns `Ok(())` immediately, without falling back to the default.
 /// - (a) B's admission times out -> B enters `Sealed { StopTimedOut }` with 0 Go starts.
 /// - (b)(c) A's Go exits; `stop_listeners` is a no-op on `Sealed` and `drained()` returns.
 /// - (d) `start_listeners` (`StartCurrent`) is rejected by `Sealed` (0 starts); A's peer IP and
@@ -4121,7 +4166,10 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a", "ts-same")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -4279,7 +4327,10 @@ async fn waited_handover_name_withdrawn_on_confirm_fails_without_profile_dns_or_
     };
     std::fs::write(dir.path().join("config.yaml"), cfg_for("node-a")).unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
 
@@ -4445,7 +4496,10 @@ async fn a_stale_mesh_candidate_is_refused_before_the_commit_has_any_effect() {
     )
     .unwrap();
     let engine = Engine::new(quiet_config());
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     let runtime = engine.runtime().unwrap();
     let seq = *engine.intent.lock().await;
@@ -4505,7 +4559,10 @@ async fn the_faults_name_a_mesh_node_that_failed_until_a_config_without_it() {
     )
     .unwrap();
     let engine = engine_with_mesh_starter(quiet_config(), starter);
-    engine.init(dir.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
     let mesh = |engine: &Engine| {
@@ -4679,11 +4736,8 @@ async fn the_cores_own_datagrams_to_a_fake_address_go_where_its_name_was_prepare
     let port = receiver.local_addr().unwrap().port();
     let (dns, _) = moving_nameserver().await;
     let asking = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let listen = {
-        let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        free.local_addr().unwrap()
-    };
-    let (engine, _, _home) = running(&format!(
+    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, port_to_bind_later()));
+    let (engine, mixed, _home) = running(&format!(
         "ipv6: false\ndns:\n  enable: true\n  listen: {listen}\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: ['udp://127.0.0.1:{dns}']\nrules:\n  - MATCH,DIRECT\n"
     ))
     .await;
@@ -4697,7 +4751,12 @@ async fn the_cores_own_datagrams_to_a_fake_address_go_where_its_name_was_prepare
     let mut answer = [0u8; 512];
     let (len, _) = tokio::time::timeout(Duration::from_secs(5), asking.recv_from(&mut answer))
         .await
-        .unwrap()
+        .unwrap_or_else(|_| {
+            panic!(
+                "no answer from the DNS listener at {listen} (mixed port {mixed}); faults: {:?}",
+                engine.faults()
+            )
+        })
         .unwrap();
     let fake = IpAddr::from(<[u8; 4]>::try_from(&answer[len - 4..len]).unwrap());
     assert_eq!(
@@ -4715,4 +4774,234 @@ async fn the_cores_own_datagrams_to_a_fake_address_go_where_its_name_was_prepare
     let got = tokio::time::timeout(Duration::from_secs(5), receiver.recv_from(&mut buf)).await;
     let (len, _) = got.expect("the datagram went to the fake address").unwrap();
     assert_eq!(&buf[..len], b"datagram");
+}
+
+const CLAIMED_NETMAP: &str = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"peer","addrs":["100.64.0.9"]}],"dns":{"forward":["mesh.test"]}}"#;
+const WITHDRAWN_NETMAP: &str = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"peer","addrs":["100.64.0.9"]}]}"#;
+const CLAIMED_HOST: &str = "private.mesh.test";
+
+/// An engine joined to a stub node whose netmap claims `mesh.test`, with the profile's server
+/// and the network's resolver counting what they are asked.
+struct ClaimRig {
+    engine: Arc<Engine>,
+    bridges: Arc<StdMutex<Vec<concord_mesh::test_support::StubBridge>>>,
+    up_asked: Arc<AtomicUsize>,
+    mesh_asked: Arc<AtomicUsize>,
+    up_srv: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl ClaimRig {
+    /// `stack_up` says whether the node brings its stack up as it starts; without it the
+    /// network claims the name while it has no stack to answer it on.
+    async fn new(extra: &str, stack_up: bool) -> ClaimRig {
+        use concord_mesh::test_support::{StubDnsHandler, TestNodeStarter, spawn_stub};
+
+        let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 99)).await;
+        let mesh_asked = Arc::new(AtomicUsize::new(0));
+        let bridges: Arc<StdMutex<Vec<_>>> = Arc::default();
+        let starter: TestNodeStarter = {
+            let (bridges, mesh_asked) = (bridges.clone(), mesh_asked.clone());
+            Arc::new(move |start, tasks, _cancel| {
+                let (bridges, mesh_asked) = (bridges.clone(), mesh_asked.clone());
+                Box::pin(async move {
+                    let dns: StubDnsHandler = Arc::new(move |id, query, bridge| {
+                        mesh_asked.fetch_add(1, Ordering::SeqCst);
+                        let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 0, 9)));
+                        bridge.dns_answer(id, Ok(&reply));
+                        true
+                    });
+                    let (node, bridge) = spawn_stub(start, &tasks, None, Some(dns), Box::new(()));
+                    if stack_up {
+                        bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+                    }
+                    bridge.emit_netmap(CLAIMED_NETMAP);
+                    lock(&bridges).push(bridge);
+                    Ok(node)
+                })
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = format!(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-plan\n\
+             {extra}rules:\n  - MATCH,DIRECT\n"
+        );
+        std::fs::write(dir.path().join("config.yaml"), cfg).unwrap();
+        let engine = engine_with_mesh_starter(quiet_config(), starter);
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        engine.setup(setup_request()).await.unwrap();
+        engine.start_listeners().await;
+        let rig = ClaimRig {
+            engine,
+            bridges,
+            up_asked,
+            mesh_asked,
+            up_srv,
+            _dir: dir,
+        };
+        rig.until_claim(NameClaim::Yes).await;
+        rig
+    }
+
+    async fn until_claim(&self, claim: NameClaim) {
+        let mesh = self.engine.runtime().unwrap().mesh.clone().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mesh.name(CLAIMED_HOST) != claim {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the network's claim never became {claim:?}"));
+    }
+
+    async fn withdraw(&self) {
+        lock(&self.bridges)[0].emit_netmap(WITHDRAWN_NETMAP);
+        self.until_claim(NameClaim::No).await;
+    }
+
+    fn bring_stack_up(&self) {
+        lock(&self.bridges)[0].emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
+    }
+
+    /// The saved plan for a request to `dst`, with `sniffed` as the name the rules saw.
+    async fn plan(
+        &self,
+        dst: &str,
+        sniffed: Option<&str>,
+    ) -> (
+        concord_common::intercept::Route,
+        concord_common::intercept::UpstreamRequest,
+    ) {
+        use concord_common::intercept::{InterceptFlow, UpstreamRequest};
+        use concord_common::mesh::TAILSCALE;
+        use concord_common::{ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
+
+        let flow = InterceptFlow {
+            meta: FlowMeta {
+                dscp: 0,
+                network: Network::Tcp,
+                inbound: InboundInfo::new(InboundKind::Socks5),
+                src: "127.0.0.1:40000".parse().unwrap(),
+                dst: Address::Domain(dst.into(), 80),
+            },
+            host: Some(sniffed.unwrap_or(dst).into()),
+            sniffed: sniffed.is_some(),
+            dst_ip: None,
+            port: 80,
+            timing: ConnTiming::default(),
+            dns_queries: Vec::new(),
+        };
+        let request = UpstreamRequest {
+            flow,
+            hold: false,
+            http: None,
+        };
+        let dialer = self.engine.shared.tunnel.upstream_dialer();
+        let route = dialer.route(&request).await.unwrap();
+        assert_eq!(&route.chain[..], [Arc::from(TAILSCALE)]);
+        (route, request)
+    }
+
+    /// How many queries the profile's server and the network's resolver were asked.
+    async fn finish(self) -> (usize, usize) {
+        self.engine.shutdown().await;
+        self.up_srv.abort();
+        let asked = |count: &AtomicUsize| count.load(Ordering::SeqCst);
+        (asked(&self.up_asked), asked(&self.mesh_asked))
+    }
+}
+
+/// Routes a request for `dst`, with `sniffed` as the name the rules saw, to the network for the
+/// name it claims, withdraws the name, then dials the saved plan. Returns the dial's error and how
+/// many queries the profile's server and the network's resolver were asked.
+async fn withdrawn_saved_plan(
+    extra: &str,
+    dst: &str,
+    sniffed: Option<&str>,
+) -> (std::io::Error, usize, usize) {
+    let rig = ClaimRig::new(extra, true).await;
+    let (route, request) = rig.plan(dst, sniffed).await;
+    rig.withdraw().await;
+    let failure = tokio::time::timeout(Duration::from_secs(10), route.dial(request))
+        .await
+        .expect("the saved plan settles")
+        .err()
+        .expect("the saved plan must not dial a withdrawn name");
+    let (up, mesh) = rig.finish().await;
+    (failure.error, up, mesh)
+}
+
+/// The network claims a name before it has a stack, and a saved plan for the name is dialing
+/// and waiting for one when the same generation withdraws it: the dial ends refused at that
+/// netmap, not at its deadline, and asks no server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_plan_awaiting_the_first_stack_is_refused_when_the_name_is_withdrawn() {
+    use std::task::Poll;
+
+    let rig = ClaimRig::new("", false).await;
+    let (route, request) = rig.plan(CLAIMED_HOST, None).await;
+    let mut dial = std::pin::pin!(route.dial(request));
+    assert!(std::future::poll_fn(|cx| Poll::Ready(dial.as_mut().poll(cx).is_pending())).await);
+    rig.withdraw().await;
+    let failure = tokio::time::timeout(Duration::from_secs(3), dial)
+        .await
+        .expect("the dial waited on for a stack after the name was withdrawn")
+        .err()
+        .expect("the saved plan must not dial a withdrawn name");
+    assert!(Refused::is(&failure.error), "{}", failure.error);
+    assert_eq!(rig.finish().await, (0, 0));
+}
+
+/// The same wait for the first stack, with the name kept: the dial goes on once the stack is up
+/// and the network answers the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_awaiting_the_first_stack_goes_on_once_it_is_up() {
+    use std::task::Poll;
+
+    let rig = ClaimRig::new("", false).await;
+    let (general, _) = dialers(&rig.engine);
+    let target = Address::Domain(CLAIMED_HOST.into(), 53);
+    let mut bind = std::pin::pin!(general.bind_udp(RESPECT_RULES, &target));
+    assert!(std::future::poll_fn(|cx| Poll::Ready(bind.as_mut().poll(cx).is_pending())).await);
+    rig.bring_stack_up();
+    let session = tokio::time::timeout(Duration::from_secs(5), bind)
+        .await
+        .expect("the dial settles once the stack is up");
+    assert!(session.is_ok(), "{:?}", session.err());
+    let (up, mesh) = rig.finish().await;
+    assert_eq!(up, 0);
+    assert!(mesh > 0, "the network was not asked the name");
+}
+
+/// A request routed to the network for a name it claimed keeps that claim when its saved plan
+/// dials after the network withdrew the name: the dial fails and no profile server is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_plan_for_a_claimed_name_fails_after_withdrawal_without_profile_dns() {
+    let (error, up, mesh) = withdrawn_saved_plan("", "private.mesh.test", None).await;
+    assert!(Refused::is(&error), "{error}");
+    assert_eq!((up, mesh), (0, 0));
+}
+
+/// The rules saw the sniffed name in lower case while the flow keeps the name it was sent to:
+/// both spell the name the network withdrew, so neither reaches the profile's server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claimed_name_spelled_otherwise_for_the_dial_stays_the_networks() {
+    let sniffed = Some("private.mesh.test");
+    let (error, up, mesh) = withdrawn_saved_plan("", "Private.Mesh.Test.", sniffed).await;
+    assert!(Refused::is(&error), "{error}");
+    assert_eq!((up, mesh), (0, 0));
+}
+
+/// A hosts entry for a name the network claimed does not turn the dial into one to the address,
+/// which the network still admits for its peer: the withdrawn name refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosts_entry_does_not_carry_a_withdrawn_claimed_name_to_its_peer() {
+    let hosts = "hosts:\n  'private.mesh.test': '100.64.0.9'\n";
+    let (error, up, mesh) = withdrawn_saved_plan(hosts, "private.mesh.test", None).await;
+    assert!(Refused::is(&error), "{error}");
+    assert_eq!((up, mesh), (0, 0));
 }

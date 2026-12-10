@@ -3,6 +3,8 @@
 mod accept;
 mod bind;
 mod ctx;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 mod http;
 mod listener;
 mod listeners;
@@ -97,14 +99,6 @@ impl ListenError {
             label: label.to_owned(),
             addr,
             source,
-        }
-    }
-
-    /// The global port that failed, when it was one.
-    pub fn kind(&self) -> Option<ListenerKind> {
-        match self.id {
-            ListenerId::Global(kind) => Some(kind),
-            _ => None,
         }
     }
 }

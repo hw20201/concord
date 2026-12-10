@@ -420,7 +420,8 @@ mod tests {
                 home: &self.home,
                 tasks: &self.tasks,
                 keep: &Keep::Named("in".into()),
-                carried: &Carried::default(),
+                installed: &Carried::default(),
+                carried: &mut Carried::default(),
                 clock: &Arc::new(ClockOffset::default()),
                 resolver: None,
                 trust: None,
@@ -434,6 +435,17 @@ mod tests {
         fn write(&self, (cert, key): &(String, String)) {
             std::fs::write(self.dir.path().join("server.crt"), cert).unwrap();
             std::fs::write(self.dir.path().join("server.key"), key).unwrap();
+        }
+
+        /// The watch compares modification time and size: a same-size rewrite within one tick of
+        /// the file system's clock looks untouched.
+        fn backdate(&self, name: &str) {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(self.dir.path().join(name))
+                .unwrap();
+            let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
+            file.set_modified(earlier).unwrap();
         }
     }
 
@@ -523,6 +535,8 @@ mod tests {
         let home = Home::new();
         let (old, new) = (self_signed().unwrap(), self_signed().unwrap());
         home.write(&old);
+        home.backdate("server.crt");
+        home.backdate("server.key");
         let loaded = home.load("server.crt", "server.key", None).unwrap();
         assert_eq!(leaf(&loaded.0), leaf_of(&old));
 
@@ -566,7 +580,8 @@ mod tests {
             home: &home.home,
             tasks: &home.tasks,
             keep: &Keep::Named("in".into()),
-            carried: &Carried::default(),
+            installed: &Carried::default(),
+            carried: &mut Carried::default(),
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
@@ -599,6 +614,7 @@ mod tests {
         assert!(loaded_begin_path.watch.is_some());
 
         std::fs::write(home.dir.path().join("ech.pem"), pem1).unwrap();
+        home.backdate("ech.pem");
         let tls = TcpTls {
             tls: ServerTls {
                 certificate: "server.crt".into(),

@@ -20,7 +20,7 @@ use concord_quic::{
 use quinn::congestion::ControllerFactory;
 
 use self::realm::Realm;
-use self::stream::Hy2Stream;
+use self::stream::hy2_stream;
 use self::udp::{Hub, Hy2Packets};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
@@ -95,7 +95,8 @@ async fn authenticate(
         .body(())
         .map_err(io_error)?;
     let mut exchange = requests.send_request(request).await.map_err(io_error)?;
-    exchange.finish().await.map_err(io_error)?;
+    // A server may stop reading the request once it has answered (RFC 9114 section 4.1).
+    let _ = exchange.finish().await;
     let response = exchange.recv_response().await.map_err(io_error)?;
     let held = conn.clone();
     tasks.spawn(async move {
@@ -227,7 +228,7 @@ impl Outbound for Hysteria2 {
         let (conn, send, recv) = self.open_stream(cx).await?;
         let head = wire::tcp_request(&dst.to_string());
         let stream = HeadFirst::new(QuicStream::new(send, recv, Box::new(conn)), head);
-        Ok(Box::new(Kick::new(Hy2Stream::new(stream))))
+        Ok(Box::new(Kick::new(hy2_stream(stream))))
     }
 
     async fn associate(
@@ -586,6 +587,25 @@ mod tests {
             }
         });
         (port, accepted, endpoint)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_reading_the_auth_request_once_it_answers_still_admits() {
+        let (port, _, _server) = accepting_server_tuned(
+            |transport| {
+                // One byte of credit past what the server reads holds the GREASE frame
+                // `finish` writes until the answered request stream has been stopped.
+                transport.stream_receive_window(1u32.into());
+            },
+            |_| {},
+        );
+        let built = loopback_hy2(port, serde_json::json!({}));
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        tokio::time::timeout(Duration::from_secs(10), built.offer(&cx))
+            .await
+            .expect("the authentication stalled")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1104,7 +1124,7 @@ mod tests {
             cwnd < 20_000,
             "winning IPv4 connection kept initial BBR cwnd ({cwnd}) instead of negotiated Brutal"
         );
-        let metrics = conn.shared.quic.conn.congestion_state().metrics();
+        let metrics = conn.shared.quic.conn.congestion_state().metrics(None);
         assert_eq!(metrics.pacing_rate, Some(10_000 * 8));
         assert!(metrics.send_quantum.is_some());
 

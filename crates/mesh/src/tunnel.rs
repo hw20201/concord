@@ -169,16 +169,25 @@ impl Bridge {
         self.inline.attach(stack)
     }
 
-    pub(super) fn finish_or_spawn_detach(self: &Arc<Self>, target: &Arc<Stack>, stop: StopHandle) {
+    /// Fires `stop` now if no inline borrow holds `target`, else returns the task that fires it
+    /// once they have all exited.
+    fn finish_or_spawn_detach(
+        self: &Arc<Self>,
+        target: &Arc<Stack>,
+        stop: StopHandle,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         match self.inline.begin_detach(target) {
-            DetachStart::Detached => stop.fire(),
+            DetachStart::Detached => {
+                stop.fire();
+                None
+            }
             DetachStart::Draining => {
                 let bridge = self.clone();
-                self.tasks.spawn_to_end(async move {
+                Some(self.tasks.spawn_to_end_join(async move {
                     bridge.inline.wait_drained().await;
                     bridge.inline.finish_detach();
                     stop.fire();
-                });
+                }))
             }
         }
     }
@@ -399,8 +408,7 @@ pub(crate) struct Tunnel {
     launch_stop: CancellationToken,
     tearing_down: AtomicBool,
     driver: StackDriver,
-    /// Sole consumable stop owner (`send_stop` + `driver`), taken at most once across normal
-    /// teardown, timeout deferral, `StopOnDrop`, and `Tunnel::drop`.
+    /// Sole consumable stop owner (`send_stop` + `driver`), taken at most once by `request_stop`.
     stop_owner: Mutex<Option<StopHandle>>,
     #[cfg(test)]
     send_stop_obs: CancellationToken,
@@ -459,6 +467,7 @@ impl Tunnel {
             #[cfg(test)]
             send_stop_obs: send_stop.clone(),
         });
+        tunnel.bridge.via.carry_on(&tunnel, &tunnel.node);
         let (send, send_done) = tunnel.spawn_send(tasks, send_stop, wired.recv);
         (tunnel, send, send_done, wired.rx_return)
     }
@@ -524,48 +533,22 @@ impl Tunnel {
         self.send_stop_obs.is_cancelled()
     }
 
-    fn take_stop(&self) -> Option<StopHandle> {
-        lock(&self.stop_owner).take()
-    }
-
-    /// Forbids new `Bridge` inline borrows and waits up to `deadline` for in-flight borrows to
-    /// exit before releasing `send_stop` or `driver`.
-    pub(super) async fn detach_until(&self, deadline: tokio::time::Instant) -> bool {
+    /// The only stop entry, and non-blocking: forbids new `Bridge` inline borrows and stops
+    /// `send_stop` and `driver` now if none is in flight, else returns the cold task that stops
+    /// them after the last one exits. Only the first call does anything.
+    pub(super) fn request_stop(&self) -> StopRequest {
         self.tearing_down.store(true, Ordering::Release);
-        match self.bridge.inline.begin_detach(&self.stack) {
-            DetachStart::Detached => true,
-            DetachStart::Draining => {
-                if tokio::time::timeout_at(deadline, self.bridge.inline.wait_drained())
-                    .await
-                    .is_ok()
-                {
-                    self.bridge.inline.finish_detach();
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    pub(super) fn stop_now(&self) {
-        if let Some(stop) = self.take_stop() {
-            stop.fire();
-        }
-    }
-
-    /// Non-blocking stop entry used by `Tunnel::drop`, `StopOnDrop`, a timed-out teardown and
-    /// tests: consumes the sole `StopHandle` (no-op if already taken), detaches immediately if
-    /// idle, or spawns a cold finisher task to stop after borrows drain.
-    pub(super) fn request_stop(&self) {
-        self.tearing_down.store(true, Ordering::Release);
-        if let Some(stop) = self.take_stop() {
-            self.bridge.finish_or_spawn_detach(&self.stack, stop);
+        let Some(stop) = lock(&self.stop_owner).take() else {
+            return StopRequest::Repeated;
+        };
+        match self.bridge.finish_or_spawn_detach(&self.stack, stop) {
+            None => StopRequest::Fired,
+            Some(cold) => StopRequest::Draining(cold),
         }
     }
 
     /// Awaits `Stopped::drop` confirmation (DirectRx close/return and TCP shutdown) up to
-    /// `deadline` after inline detach and `stop_now()` have completed.
+    /// `deadline` after the stop has fired.
     pub(super) async fn wait_driver_stopped_until(&self, deadline: tokio::time::Instant) -> bool {
         self.driver.wait_finished_until(deadline).await
     }
@@ -579,8 +562,8 @@ impl Tunnel {
         self.stack_id
     }
 
-    pub(super) fn admit_publish_rev(&self, rev: u64) -> Result<(), GateReject> {
-        self.node.admit_publish_rev(rev)
+    pub(super) fn while_open<R>(&self, f: impl FnOnce() -> R) -> Result<R, GateReject> {
+        self.node.while_open(f)
     }
 
     pub(super) async fn exchange_admitted(
@@ -643,9 +626,15 @@ impl Tunnel {
     }
 }
 
+pub(super) enum StopRequest {
+    Fired,
+    Draining(tokio::task::JoinHandle<()>),
+    Repeated,
+}
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        self.request_stop();
+        drop(self.request_stop());
     }
 }
 
@@ -701,12 +690,16 @@ async fn send(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::net::SocketAddr;
     use std::path::PathBuf;
 
     use super::*;
     use crate::slot::{ApplyResult, DirReceipts, StartRequest};
     use crate::tailnet::Tailnet;
     use crate::testing::test_env;
+    use concord_tsnet::{Io, Through};
+
+    use crate::via::settled;
 
     #[tokio::test]
     async fn a_login_url_is_published_and_held_for_the_next_dial() {
@@ -719,7 +712,7 @@ pub(crate) mod tests {
             tracked.tasks.clone(),
         );
         let gen_env = GenerationEnv::new(env, concord_common::SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, &tracked.tasks);
+        let (mut attempt, node_tasks) = Attempt::new_for_unit(1, &tracked.tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -728,12 +721,7 @@ pub(crate) mod tests {
             panic!("expected Started");
         };
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: "ts".into(),
             config: String::new(),
@@ -777,7 +765,7 @@ pub(crate) mod tests {
             tasks.clone(),
         );
         let gen_env = GenerationEnv::new(test_env(), concord_common::SockOpts::default());
-        let (mut attempt, node_tasks, node_tracker) = Attempt::new_for_unit(1, tasks);
+        let (mut attempt, node_tasks) = Attempt::new_for_unit(1, tasks);
         let ApplyResult::Started { generation, .. } = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
             gen_env: gen_env.clone(),
@@ -786,12 +774,7 @@ pub(crate) mod tests {
             panic!("expected Started");
         };
         attempt.generation = generation;
-        let exit = AttemptExit::for_start(
-            slot.clone(),
-            attempt.clone(),
-            node_tasks.clone(),
-            node_tracker,
-        );
+        let exit = AttemptExit::for_start(slot.clone(), attempt.clone(), node_tasks.clone());
         let start = Start {
             name: name.into(),
             config: String::new(),
@@ -1038,7 +1021,7 @@ pub(crate) mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("driver did not enter drain_batches");
 
-        // Poll production teardown future directly once to prove stop_now() already executed and
+        // Poll production teardown future directly once to prove the stop already fired and the
         // driver wait is genuinely Pending while drain_batches is running.
         let mut stop_fut = std::pin::pin!(active.teardown(Duration::from_secs(2)));
         let mut cx = Context::from_waker(Waker::noop());
@@ -1155,6 +1138,398 @@ pub(crate) mod tests {
             .await
             .expect("send task did not exit after deferred stop")
             .unwrap();
+    }
+
+    struct FramesRx {
+        wake: Arc<Notify>,
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl DirectRx for FramesRx {
+        fn open(&mut self) {}
+        fn close(&mut self) {}
+        fn drain_batches(&mut self, visit: &mut dyn FnMut(&[&[u8]])) {
+            let batch = std::mem::take(&mut *lock(&self.frames));
+            if !batch.is_empty() {
+                visit(&batch.iter().map(Vec::as_slice).collect::<Vec<_>>());
+            }
+        }
+        fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            false
+        }
+        fn wake(&self) -> Arc<Notify> {
+            self.wake.clone()
+        }
+    }
+
+    fn checksum(parts: &[&[u8]]) -> [u8; 2] {
+        let bytes = parts.concat();
+        let mut sum: u32 = bytes
+            .chunks(2)
+            .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        (!(sum as u16)).to_be_bytes()
+    }
+
+    /// What a resolver at the far end sends back: `answer` to a datagram, the handshake to a SYN.
+    fn resolver_reply(packet: &[u8]) -> Option<Vec<u8>> {
+        let (ip, l4) = packet.split_at_checked(20)?;
+        let protocol = ip[9];
+        let mut reply = [&l4[2..4], &l4[..2]].concat();
+        let checksum_at = match protocol {
+            17 => {
+                reply.extend_from_slice(&[0, 14, 0, 0]);
+                reply.extend_from_slice(b"answer");
+                6
+            }
+            6 if l4[13] & 0x12 == 0x02 => {
+                let seq = u32::from_be_bytes(l4[4..8].try_into().ok()?);
+                reply.extend_from_slice(&1000u32.to_be_bytes());
+                reply.extend_from_slice(&seq.wrapping_add(1).to_be_bytes());
+                reply.extend_from_slice(&[0x50, 0x12, 0xff, 0xff, 0, 0, 0, 0]);
+                16
+            }
+            _ => return None,
+        };
+        let length = u16::try_from(reply.len()).ok()?;
+        let pseudo = [
+            &ip[16..20],
+            &ip[12..16],
+            &[0, protocol],
+            &length.to_be_bytes(),
+        ]
+        .concat();
+        let sum = checksum(&[&pseudo, &reply]);
+        reply[checksum_at..checksum_at + 2].copy_from_slice(&sum);
+        let mut out = vec![0x45, 0, 0, 0, 0, 1, 0x40, 0, 64, protocol, 0, 0];
+        out[2..4].copy_from_slice(&(length + 20).to_be_bytes());
+        out.extend_from_slice(&ip[16..20]);
+        out.extend_from_slice(&ip[12..16]);
+        let sum = checksum(&[&out]);
+        out[10..12].copy_from_slice(&sum);
+        out.extend_from_slice(&reply);
+        Some(out)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_nodes_dials_to_the_tailnet_leave_through_its_stack_over_udp_and_tcp() {
+        const RESOLVER: &str = "100.64.0.9:53";
+        let limit = Some(Duration::from_secs(5));
+        let tracked = crate::testing::Tracked::new();
+        let (start, _slot, _attempt, node_tasks) =
+            test_start_fixture("ts-dial", PathBuf::new(), &tracked.tasks);
+        let (bridge, _desired) = Bridge::new(start, &node_tasks);
+        assert_eq!(
+            bridge.conns().open(Through::Tailnet, true, RESOLVER, limit),
+            None,
+            "no addresses yet, so nothing to dial from"
+        );
+
+        let state = Arc::new(crate::launch::tests::MockState::default());
+        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        *lock(&state.on_send) = Some(Box::new(move |packet: &[u8]| {
+            let _ = sent_tx.send(packet.to_vec());
+        }));
+        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
+            crate::launch::tests::MockNode {
+                state,
+                rx_taken: false,
+            },
+        ));
+        let wake = Arc::new(Notify::new());
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let rx = Box::new(FramesRx {
+            wake: wake.clone(),
+            frames: frames.clone(),
+        });
+        let _active = crate::launch::ActiveStack::wire(
+            bridge.clone(),
+            node,
+            rx,
+            vec![IpAddr::from([100, 64, 0, 2])],
+            &tracked.tasks,
+            &CancellationToken::new(),
+        );
+        let (query_tx, query_seen) = tokio::sync::oneshot::channel();
+        let resolver = tokio::spawn(async move {
+            let mut query_tx = Some(query_tx);
+            while let Some(packet) = sent.recv().await {
+                assert_eq!(packet[12..20], [100, 64, 0, 2, 100, 64, 0, 9]);
+                if packet.ends_with(b"query")
+                    && let Some(seen) = query_tx.take()
+                {
+                    let _ = seen.send(packet[9]);
+                }
+                if let Some(reply) = resolver_reply(&packet) {
+                    lock(&frames).push(reply);
+                    wake.notify_one();
+                }
+            }
+        });
+
+        let node_side = bridge.clone();
+        tokio::task::spawn_blocking(move || {
+            let conns = node_side.conns();
+            let udp = conns
+                .open(Through::Tailnet, true, RESOLVER, limit)
+                .expect("a UDP session in the tailnet");
+            assert!(matches!(settled::status(conns, udp), Io::Done(0)));
+            assert!(matches!(
+                settled::write(conns, udp, b"question", RESOLVER),
+                Io::Done(8)
+            ));
+            let (mut buf, mut from) = ([0; 64], [0; 64]);
+            let (io, from_len) = settled::read(conns, udp, &mut buf, &mut from);
+            assert!(matches!(io, Io::Done(6)));
+            assert_eq!(&buf[..6], b"answer");
+            assert_eq!(&from[..from_len], RESOLVER.as_bytes());
+            conns.close(udp);
+
+            let tcp = conns
+                .open(Through::Tailnet, false, RESOLVER, limit)
+                .expect("a TCP stream in the tailnet");
+            assert!(matches!(settled::status(conns, tcp), Io::Done(0)));
+            assert!(matches!(
+                settled::write(conns, tcp, b"query", ""),
+                Io::Done(5)
+            ));
+        })
+        .await
+        .unwrap();
+        let protocol = tokio::time::timeout(Duration::from_secs(5), query_seen)
+            .await
+            .expect("the stream's bytes reach the tailnet")
+            .unwrap();
+        assert_eq!(protocol, 6);
+        bridge.conns().close_all();
+        resolver.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_udp_session_in_the_tailnet_fails_when_its_stack_is_replaced() {
+        let wait = Duration::from_secs(5);
+        let tracked = crate::testing::Tracked::new();
+        let (start, _slot, _attempt, node_tasks) =
+            test_start_fixture("ts-replaced", PathBuf::new(), &tracked.tasks);
+        let (bridge, _desired) = Bridge::new(start, &node_tasks);
+        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
+            crate::launch::tests::MockNode {
+                state: Arc::new(crate::launch::tests::MockState::default()),
+                rx_taken: false,
+            },
+        ));
+        let active = crate::launch::ActiveStack::wire(
+            bridge.clone(),
+            node,
+            Box::new(FramesRx {
+                wake: Arc::new(Notify::new()),
+                frames: Arc::default(),
+            }),
+            vec![IpAddr::from([100, 64, 0, 2])],
+            &tracked.tasks,
+            &CancellationToken::new(),
+        );
+        let node_side = bridge.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            node_side
+                .conns()
+                .open(Through::Tailnet, true, "100.64.0.9:53", Some(wait))
+        })
+        .await
+        .unwrap()
+        .expect("a UDP session in the tailnet");
+        drop(active);
+
+        let node_side = bridge.clone();
+        tokio::task::spawn_blocking(move || {
+            let conns = node_side.conns();
+            let (mut buf, mut from) = ([0; 64], [0; 64]);
+            let (io, _) = settled::read(conns, session, &mut buf, &mut from);
+            assert!(matches!(io, Io::Failed), "the session must not wait on");
+            conns.close(session);
+        })
+        .await
+        .unwrap();
+        bridge.conns().close_all();
+    }
+
+    /// A segment from 100.64.0.9:50000 to port 1 of 100.64.0.2.
+    fn from_peer(seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let ends = [100, 64, 0, 9, 100, 64, 0, 2];
+        let mut tcp = [50_000u16.to_be_bytes(), 1u16.to_be_bytes()].concat();
+        tcp.extend_from_slice(&seq.to_be_bytes());
+        tcp.extend_from_slice(&ack.to_be_bytes());
+        tcp.extend_from_slice(&[0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+        tcp.extend_from_slice(payload);
+        let length = u16::try_from(tcp.len()).unwrap();
+        let sum = checksum(&[&ends, &[0, 6], &length.to_be_bytes(), &tcp]);
+        tcp[16..18].copy_from_slice(&sum);
+        let mut out = vec![0x45, 0, 0, 0, 0, 1, 0x40, 0, 64, 6, 0, 0];
+        out[2..4].copy_from_slice(&(length + 20).to_be_bytes());
+        out.extend_from_slice(&ends);
+        let sum = checksum(&[&out]);
+        out[10..12].copy_from_slice(&sum);
+        out.extend_from_slice(&tcp);
+        out
+    }
+
+    /// A node whose stack on 100.64.0.2 a peer at 100.64.0.9 sends to.
+    struct PeerSide {
+        bridge: Arc<Bridge>,
+        sent: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        served: tokio::sync::mpsc::UnboundedReceiver<(i64, SocketAddr, SocketAddr)>,
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+        wake: Arc<Notify>,
+        _active: crate::launch::ActiveStack,
+        _tracked: crate::testing::Tracked,
+    }
+
+    impl PeerSide {
+        fn new(name: &str) -> PeerSide {
+            let tracked = crate::testing::Tracked::new();
+            let (start, _slot, _attempt, node_tasks) =
+                test_start_fixture(name, PathBuf::new(), &tracked.tasks);
+            let (bridge, _desired) = Bridge::new(start, &node_tasks);
+            let state = Arc::new(crate::launch::tests::MockState::default());
+            let (sent_tx, sent) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            *lock(&state.on_send) = Some(Box::new(move |packet: &[u8]| {
+                let _ = sent_tx.send(packet.to_vec());
+            }));
+            let (served_tx, served) = tokio::sync::mpsc::unbounded_channel();
+            *lock(&state.on_peerapi) = Some(served_tx);
+            let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
+                crate::launch::tests::MockNode {
+                    state,
+                    rx_taken: false,
+                },
+            ));
+            let wake = Arc::new(Notify::new());
+            let frames = Arc::new(Mutex::new(Vec::new()));
+            let rx = Box::new(FramesRx {
+                wake: wake.clone(),
+                frames: frames.clone(),
+            });
+            let active = crate::launch::ActiveStack::wire(
+                bridge.clone(),
+                node,
+                rx,
+                vec![IpAddr::from([100, 64, 0, 2])],
+                &tracked.tasks,
+                &CancellationToken::new(),
+            );
+            PeerSide {
+                bridge,
+                sent,
+                served,
+                frames,
+                wake,
+                _active: active,
+                _tracked: tracked,
+            }
+        }
+
+        fn deliver(&self, packet: Vec<u8>) {
+            lock(&self.frames).push(packet);
+            self.wake.notify_one();
+        }
+
+        /// Opens a connection to the `PeerAPI` and sends `data` on it.
+        async fn connect(&mut self, data: &[u8]) {
+            self.deliver(from_peer(100, 0, 0x02, b""));
+            let syn_ack = tokio::time::timeout(Duration::from_secs(5), self.sent.recv())
+                .await
+                .expect("the SYN is answered")
+                .unwrap();
+            assert_eq!(syn_ack[33] & 0x16, 0x12, "accepted, not reset");
+            let isn = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+            self.deliver(from_peer(101, isn.wrapping_add(1), 0x18, data));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peers_connection_to_the_nodes_peerapi_is_handed_to_the_node() {
+        let wait = Duration::from_secs(5);
+        let mut peer = PeerSide::new("ts-peerapi");
+        peer.connect(b"request").await;
+        let (conn, remote, local) = tokio::time::timeout(wait, peer.served.recv())
+            .await
+            .expect("the node is handed the connection")
+            .unwrap();
+        assert_eq!(remote, "100.64.0.9:50000".parse().unwrap());
+        assert_eq!(local, "100.64.0.2:1".parse().unwrap());
+
+        let node_side = peer.bridge.clone();
+        tokio::task::spawn_blocking(move || {
+            let conns = node_side.conns();
+            let mut buf = [0; 64];
+            assert!(matches!(
+                settled::read(conns, conn, &mut buf, &mut []).0,
+                Io::Done(7)
+            ));
+            assert_eq!(&buf[..7], b"request");
+            assert!(matches!(
+                settled::write(conns, conn, b"response", ""),
+                Io::Done(8)
+            ));
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(wait, async {
+            while !peer.sent.recv().await.unwrap().ends_with(b"response") {}
+        })
+        .await
+        .expect("the node's answer reaches the peer");
+        peer.bridge.conns().close_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_returns_before_the_dial_and_closing_ends_it() {
+        let mut peer = PeerSide::new("ts-dial-close");
+        let node_side = peer.bridge.clone();
+        let (conn, took) = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let conn = node_side
+                .conns()
+                .open(Through::Tailnet, false, "100.64.0.9:80", None);
+            (conn, started.elapsed())
+        })
+        .await
+        .unwrap();
+        let conn = conn.expect("a dial the node may make");
+        assert!(took < Duration::from_millis(200), "open waited {took:?}");
+        let syn = tokio::time::timeout(Duration::from_secs(5), peer.sent.recv())
+            .await
+            .expect("the dial sends its SYN")
+            .unwrap();
+        assert_eq!(
+            syn[33] & 0x12,
+            0x02,
+            "a SYN, which the peer leaves unanswered"
+        );
+        let waker = concord_tsnet::test_waker(conn);
+        assert!(matches!(
+            peer.bridge.conns().status(conn, waker),
+            Io::Pending
+        ));
+
+        let dialing = peer._tracked.tracker.len();
+        peer.bridge.conns().close(conn);
+        assert!(concord_tsnet::wait_wake(conn, Duration::from_secs(1)));
+        assert!(matches!(
+            peer.bridge.conns().status(conn, waker),
+            Io::Closed
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer._tracked.tracker.len() >= dialing {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("closing the conn ends its dial");
+        peer.bridge.conns().close_all();
     }
 
     struct TestSimpleRx {
@@ -1305,21 +1680,19 @@ pub(crate) mod tests {
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // After production `detach_until(deadline)` selects timeout and before `request_stop()`
-        // runs, release the last borrow so `in_flight` drains (`3 -> 1`) first.
+        // Right after teardown gives up waiting for the cold task, release the last borrow so
+        // `in_flight` drains (`3 -> 1`) while nothing but the cold task waits for it.
         let b_hook = Arc::downgrade(&bridge);
         let cb_done_rx = Arc::new(Mutex::new(cb_done_rx));
         bridge.set_on_detach_timed_out(move || {
             release_tx.send(()).unwrap();
             lock(&cb_done_rx)
                 .recv_timeout(Duration::from_secs(2))
-                .expect("last borrow did not finish before request_stop");
+                .expect("last borrow did not finish after the teardown timeout");
+            let bridge = b_hook.upgrade().expect("bridge alive during teardown");
             assert!(
-                b_hook
-                    .upgrade()
-                    .expect("bridge alive during teardown")
-                    .is_inline_drained(),
-                "last borrow must have drained in_flight before request_stop"
+                bridge.is_inline_drained() || bridge.is_inline_idle(),
+                "last borrow must have drained in_flight"
             );
         });
 

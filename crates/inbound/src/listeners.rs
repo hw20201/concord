@@ -336,10 +336,12 @@ impl ListenerRuntime {
                     running.entry(want.id.clone()).or_default().push(port);
                 }
                 Err(err) => {
-                    let error =
-                        ListenError::new(want.id.clone(), &want.label, describe(&key.bind), err);
-                    tracing::error!("{error}");
-                    errors.push(error);
+                    errors.push(ListenError::new(
+                        want.id.clone(),
+                        &want.label,
+                        describe(&key.bind),
+                        err,
+                    ));
                 }
             }
         }
@@ -413,14 +415,12 @@ impl ListenerRuntime {
         {
             Some(transparent) => match bind_udp(local, Some(transparent.as_ref()), bind.mark) {
                 Ok(socket) => Some((transparent, socket)),
-                // Platforms without TProxy UDP (such as macOS `pf` `redir-port`) report
-                // `Unsupported` permanently and stay TCP-only; actual bind/permission failures
-                // fail the port so the host sees `ListenError` and the next reload retries.
-                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                    tracing::warn!("{} UDP listener unsupported: {err}", want.label);
+                // The port serves TCP whatever its UDP does, as mihomo's `redir-port` and
+                // `tproxy-port` (`listener/listener.go:238-241,435-438`).
+                Err(err) => {
+                    tracing::warn!("{} UDP listener failed: {err}", want.label);
                     None
                 }
-                Err(err) => return Err(err),
             },
             None => None,
         };
@@ -838,9 +838,7 @@ mod tests {
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = free.local_addr().unwrap();
-        drop(free);
+        let addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::port_to_bind_later()));
         let serving = Arc::new(Notify::new());
         let mut listener = named_endpoint("pending", addr, b"", 1, None);
         listener.service = Service::Protocol(Protocol {
@@ -947,8 +945,10 @@ mod tests {
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
-        let applied_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
-        let rebind_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
+        let applied_addr =
+            SocketAddr::from(([127, 0, 0, 1], concord_test_support::port_to_bind_later()));
+        let rebind_addr =
+            SocketAddr::from(([127, 0, 0, 1], concord_test_support::port_to_bind_later()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
 
@@ -1086,7 +1086,8 @@ mod tests {
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
-        let rebind_addr = SocketAddr::from(([127, 0, 0, 1], concord_test_support::free_port()));
+        let rebind_addr =
+            SocketAddr::from(([127, 0, 0, 1], concord_test_support::port_to_bind_later()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let named1 = vec![named_endpoint(
@@ -1327,95 +1328,95 @@ mod tests {
         );
     }
 
+    struct FakeTransparent {
+        fail_udp: bool,
+    }
+
+    impl Transparent for FakeTransparent {
+        fn original_dst(&self, _conn: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn make_transparent(&self, _socket: &socket2::Socket, _is_v6: bool) -> io::Result<()> {
+            Ok(())
+        }
+        fn prepare_udp(&self, _socket: &socket2::Socket, _is_v6: bool) -> io::Result<()> {
+            if self.fail_udp {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "transparent udp failed",
+                ));
+            }
+            Ok(())
+        }
+        fn recv_udp(
+            &self,
+            _socket: &tokio::net::UdpSocket,
+            _buf: &mut [u8],
+        ) -> io::Result<crate::transparent::TproxyDatagram> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        fn reply_socket(
+            &self,
+            _from: SocketAddr,
+            _to: SocketAddr,
+        ) -> io::Result<std::net::UdpSocket> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
     #[tokio::test]
-    async fn transparent_udp_bind_failure_reports_error_omits_port_and_retries_on_reload() {
-        struct ToggleTransparent {
-            fail_udp: AtomicBool,
-        }
-
-        impl Transparent for ToggleTransparent {
-            fn original_dst(&self, _conn: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
-                Err(io::ErrorKind::Unsupported.into())
-            }
-            fn make_transparent(&self, _socket: &socket2::Socket, _is_v6: bool) -> io::Result<()> {
-                Ok(())
-            }
-            fn prepare_udp(&self, _socket: &socket2::Socket, _is_v6: bool) -> io::Result<()> {
-                if self.fail_udp.load(Ordering::SeqCst) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "transparent udp failed",
-                    ));
-                }
-                Ok(())
-            }
-            fn recv_udp(
-                &self,
-                _socket: &tokio::net::UdpSocket,
-                _buf: &mut [u8],
-            ) -> io::Result<crate::transparent::TproxyDatagram> {
-                Err(io::ErrorKind::WouldBlock.into())
-            }
-            fn reply_socket(
-                &self,
-                _from: SocketAddr,
-                _to: SocketAddr,
-            ) -> io::Result<std::net::UdpSocket> {
-                Err(io::ErrorKind::Unsupported.into())
-            }
-        }
-
-        let transparent = Arc::new(ToggleTransparent {
-            fail_udp: AtomicBool::new(true),
-        });
-        let listeners = Listeners::with_transparent(transparent.clone());
-        let tracker = tokio_util::task::TaskTracker::new();
-        let stop = CancellationToken::new();
-        let tasks = Tasks::current(tracker.clone(), stop);
+    async fn a_transparent_port_serves_tcp_when_its_transparent_udp_fails() {
+        let listeners = Listeners::with_transparent(Arc::new(FakeTransparent { fail_udp: true }));
+        let tasks = Tasks::current(Default::default(), Default::default());
         let handler = Arc::new(TaggedHandler {
             expected_user: "",
             hits: AtomicUsize::new(0),
             mismatch: AtomicBool::new(false),
         });
-        let port = concord_test_support::port_to_bind_later();
+        let redir = ListenSpec {
+            redir_port: Some(0),
+            ..Default::default()
+        };
+        let tproxy = ListenSpec {
+            tproxy_port: Some(0),
+            ..Default::default()
+        };
+        for (spec, kind) in [(redir, ListenerKind::Redir), (tproxy, ListenerKind::TProxy)] {
+            let errors = listeners
+                .reconcile(&spec, handler.clone(), tasks.clone())
+                .await;
+            assert!(errors.is_empty(), "{errors:?}");
+            let bound = listeners.bound().await;
+            assert_eq!(bound.len(), 1);
+            assert_eq!(bound[0].kind, kind);
+            TcpStream::connect(bound[0].addr).await.unwrap();
+            std::net::UdpSocket::bind(bound[0].addr).expect("the failed UDP socket is not held");
+            listeners.stop_all(&tasks).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tproxy_port_holds_its_udp_socket_until_stopped() {
+        let listeners = Listeners::with_transparent(Arc::new(FakeTransparent { fail_udp: false }));
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
+        let handler = Arc::new(TaggedHandler {
+            expected_user: "",
+            hits: AtomicUsize::new(0),
+            mismatch: AtomicBool::new(false),
+        });
         let spec = ListenSpec {
-            tproxy_port: Some(port),
+            tproxy_port: Some(0),
             ..Default::default()
         };
 
-        let errors = listeners
-            .reconcile(&spec, handler.clone(), tasks.clone())
-            .await;
-        assert_eq!(
-            errors.len(),
-            1,
-            "transparent UDP bind failure must report error"
-        );
-        assert_eq!(errors[0].source.kind(), io::ErrorKind::PermissionDenied);
-        assert!(
-            listeners.bound().await.is_empty(),
-            "failed TProxy port must not be published as TCP-only"
-        );
-        assert_eq!(
-            tracker.len(),
-            0,
-            "failed start must not leak listener tasks"
-        );
-
-        // Recovering transparent UDP allows the next reload to bind and publish the TProxy port.
-        transparent.fail_udp.store(false, Ordering::SeqCst);
         let errors = listeners.reconcile(&spec, handler, tasks.clone()).await;
-        assert!(
-            errors.is_empty(),
-            "retry after recovery must succeed: {errors:?}"
-        );
+        assert!(errors.is_empty(), "{errors:?}");
         let bound = listeners.bound().await;
         assert_eq!(bound.len(), 1);
-        assert_eq!(bound[0].kind, ListenerKind::TProxy);
-        assert_eq!(bound[0].addr.port(), port);
         assert!(
             std::net::UdpSocket::bind(bound[0].addr).is_err(),
-            "retried TProxy port must own its UDP socket"
+            "a TProxy port must own its UDP socket"
         );
 
         listeners.stop_all(&tasks).await;

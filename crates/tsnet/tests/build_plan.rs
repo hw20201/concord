@@ -1,5 +1,6 @@
 //! The decisions of `build.rs`, exercised on the build host, including Android cross-builds.
 
+// A build script runs on the build host, and Android's libc has no `AT_EACCESS` to compile it with.
 #![cfg(not(target_os = "android"))]
 
 #[path = "../build_plan.rs"]

@@ -91,6 +91,23 @@ fn first_match_keeps_rule_order_across_runs_and_kinds() {
 }
 
 #[test]
+fn targets_past_what_a_u16_numbers_keep_their_names() {
+    let kit = Kit::new();
+    let lines: Vec<String> = (0..70_000)
+        .map(|i| format!("DOMAIN,h{i}.test,node-{i}"))
+        .collect();
+    let rules = lines.iter().map(String::as_str).collect();
+    let program = RouteProgram::compile_lines(&rules, &Default::default(), &kit.env(8))
+        .unwrap_or_else(|err| panic!("{err}"));
+    let last = program.rules().last().map(|(_, target)| target);
+    assert_eq!(last, Some("node-69999"));
+    assert_eq!(
+        accepted(&kit, &program, &Flow::domain("h65536.test")),
+        pick(65536, "node-65536")
+    );
+}
+
+#[test]
 fn skip_continues_inside_a_merged_run() {
     let kit = Kit::new();
     let program = kit.compile(
@@ -1033,6 +1050,12 @@ fn rematch_restarts_a_named_list_and_keeps_its_rule_identity() {
     };
     assert_eq!(target, "SUB");
     assert_eq!(program.rule_at(rule).type_name, "RematchName");
+    let shared = program.shared_type_name(rule);
+    assert_eq!(&*shared, "RematchName");
+    assert!(std::sync::Arc::ptr_eq(
+        &shared,
+        &program.shared_type_name(rule)
+    ));
     assert_eq!(program.rule_at(rule).payload, "Next/Other");
     run.restart(Some("outer"));
     let Step::Candidate { target, rule } = run.step(&meta, &state, &ctx) else {
@@ -1523,7 +1546,7 @@ fn a_url_run_rejects_a_bad_pattern_as_a_lone_rule_does() {
 fn a_domain_rule_matches_its_condition_whether_it_is_alone_or_merged() {
     let kit = Kit::new();
     let mut rules = defs(&["DOMAIN,a.test,A", "DOMAIN,b.test,B", "DOMAIN,c.test,C"]);
-    rules[1].cond = Cond::Domain("X.test".into());
+    rules[1].cond = Cond::Domain("x.test".into());
     for merge in MERGES {
         let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
         for (host, want) in [("x.test", pick(1, "B")), ("b.test", None)] {
@@ -1533,6 +1556,26 @@ fn a_domain_rule_matches_its_condition_whether_it_is_alone_or_merged() {
                 want,
                 "{host} merge={merge}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_domain_rule_pattern_is_lowered_a_rune_at_a_time() {
+    let kit = Kit::new();
+    for kind in ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD"] {
+        let line = format!("{kind},ΟΔΟΣ-İ.test,B");
+        let rules = defs(&["DOMAIN,a.test,A", &line, "DOMAIN,c.test,C"]);
+        for merge in MERGES {
+            let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
+            for (host, want) in [("οδοσ-i.test", pick(1, "B")), ("οδος-i.test", None)] {
+                let flow = Flow::domain(host);
+                assert_eq!(
+                    accepted(&kit, &program, &flow),
+                    want,
+                    "{kind} {host} merge={merge}"
+                );
+            }
         }
     }
 }
@@ -1569,7 +1612,7 @@ fn a_typed_wildcard_matches_alike_whether_it_is_alone_or_merged() {
         "DOMAIN-WILDCARD,*.b.test,B",
         "DOMAIN,c.test,C",
     ]);
-    rules[1].cond = Cond::DomainWildcard("*.EXAMPLE.COM".into());
+    rules[1].cond = Cond::DomainWildcard("*.example.com".into());
     for merge in MERGES {
         let program = RouteProgram::compile(&rules, &IndexMap::new(), &kit.env(merge)).unwrap();
         let flow = Flow::domain("x.example.com");

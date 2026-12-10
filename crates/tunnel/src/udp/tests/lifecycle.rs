@@ -80,7 +80,7 @@ fn waiting_quic_flow(deadline: Instant) -> Arc<Flow> {
     Flow::new(0, SniffState::Waiting { sniffer, deadline })
 }
 
-pub(super) struct GateOutbound {
+pub(crate) struct GateOutbound {
     info: OutboundInfo,
     pub(super) dials: AtomicUsize,
     entered: Notify,
@@ -93,7 +93,7 @@ pub(super) struct GateOutbound {
 }
 
 impl GateOutbound {
-    pub(super) fn arc(
+    pub(crate) fn arc(
         paused: bool,
         wires: impl IntoIterator<Item = Arc<dyn PacketSession>>,
     ) -> Arc<Self> {
@@ -146,16 +146,24 @@ impl Outbound for GateOutbound {
         self.local
     }
 
-    /// The network's node takes no name here, so a target left as one shows.
-    async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<IpAddr>> {
+    /// The network's node takes no name here, so a target left as one shows; a name the route
+    /// claimed for the node is refused, as the node refuses one it no longer holds.
+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<IpAddr>> {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
             return Some(Ok("192.0.2.1".parse().unwrap()));
         }
-        (&*self.info.name == TAILSCALE).then(|| Err(io::ErrorKind::Unsupported.into()))
+        let kind = match cx.mesh_name() == Some(host) {
+            true => io::ErrorKind::AddrNotAvailable,
+            false => io::ErrorKind::Unsupported,
+        };
+        (&*self.info.name == TAILSCALE).then(|| Err(kind.into()))
     }
 
-    async fn connect(&self, _cx: &DialCx<'_>, _dst: &Address) -> io::Result<BoxStream> {
+    async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        if cx.mesh_name().is_some() && cx.mesh_name() == dst.domain() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
         Err(io::Error::new(io::ErrorKind::Unsupported, "udp-only gate"))
     }
 
@@ -220,7 +228,7 @@ impl NodeFactory for StaticFactory {
     }
 }
 
-pub(super) fn test_runtime(
+pub(crate) fn test_runtime(
     tunnel: &Tunnel,
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
@@ -1633,6 +1641,7 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
     struct CountingSink {
         requests: AtomicUsize,
         closed: AtomicUsize,
+        ended: tokio::sync::Notify,
     }
     impl concord_common::EventSink for CountingSink {
         fn enabled(&self) -> bool {
@@ -1645,12 +1654,14 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         }
         fn closed(&self, _record: &ConnRecord) {
             self.closed.fetch_add(1, Ordering::SeqCst);
+            self.ended.notify_one();
         }
     }
 
     let sink = Arc::new(CountingSink {
         requests: AtomicUsize::new(0),
         closed: AtomicUsize::new(0),
+        ended: tokio::sync::Notify::new(),
     });
     let table = ConnTable::new(sink.clone(), crate::test_tasks());
     let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
@@ -1706,6 +1717,10 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         1,
         "short-lived plain session that ended before publish still announces Request"
     );
+    // The connection closes when the receive task drops the session, after it closed the wire.
+    tokio::time::timeout(Duration::from_secs(2), sink.ended.notified())
+        .await
+        .expect("the dead session's connection must close");
     assert_eq!(sink.closed.load(Ordering::SeqCst), 1);
 
     let state2 = udp_state(dst.clone());
@@ -2495,7 +2510,7 @@ async fn preparing_a_held_address_the_route_did_not_see_takes_the_attempt() {
     let rule = decision.rule.as_ref().expect("the network's rule");
     assert_eq!((&*rule.type_name, &*rule.payload), ("Tailscale", "peer"));
     assert_eq!(prepared.dst(), &held);
-    assert_eq!(decision.claim, Some(held_ip()));
+    assert_eq!(decision.claimed_ip(), Some(held_ip()));
 }
 
 #[tokio::test]
@@ -2510,7 +2525,78 @@ async fn a_datagram_name_answered_in_a_subnet_is_prepared_as_that_address() {
         .unwrap();
     assert_eq!(sent, SocketAddr::new(held_ip(), 53));
     assert_eq!(via, Via::Leaf);
-    assert_eq!(decision.claim, Some(held_ip()));
+    assert_eq!(decision.claimed_ip(), Some(held_ip()));
+}
+
+/// A joined network that holds `private.mesh.test` until it is withdrawn.
+struct Withdrawing(AtomicBool);
+
+#[async_trait]
+impl MeshClaims for Withdrawing {
+    fn name(&self, host: &str) -> NameClaim {
+        match host == "private.mesh.test" && self.0.load(Ordering::SeqCst) {
+            true => NameClaim::Yes,
+            false => NameClaim::No,
+        }
+    }
+
+    fn addr(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn has_subnets(&self) -> bool {
+        false
+    }
+
+    async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    async fn settled(&self) {}
+}
+
+#[tokio::test]
+async fn a_name_the_route_claimed_reaches_the_network_as_its_own_after_withdrawal() {
+    let (tunnel, inner) = inner();
+    let mesh = Arc::new(Withdrawing(AtomicBool::new(true)));
+    let runtime = test_runtime_joined(
+        &tunnel,
+        &inner,
+        GateOutbound::node("DIRECT", true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of("{}"),
+        Some(mesh.clone()),
+    );
+    let live = runtime.live();
+    for network in [Network::Tcp, Network::Udp] {
+        mesh.0.store(true, Ordering::SeqCst);
+        let mut flow = udp_state(Address::new("private.mesh.test", 443));
+        flow.meta.network = network;
+        let mut decision = crate::route::route(&mut flow, &runtime, &live, Touch::No)
+            .await
+            .unwrap();
+        assert_eq!(decision.target, TAILSCALE);
+        mesh.0.store(false, Ordering::SeqCst);
+        let err = match network {
+            Network::Tcp => {
+                let dst = crate::target::stream_target(&runtime, &mut flow, &decision);
+                crate::tcp::dial_once(&runtime, &mut flow, &mut decision, &dst, far_off())
+                    .await
+                    .map(drop)
+                    .unwrap_err()
+            }
+            Network::Udp => {
+                crate::target::datagram_target(&runtime, &flow, &mut decision, far_off())
+                    .await
+                    .unwrap_err()
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable, "{network:?}");
+    }
 }
 
 #[tokio::test]
@@ -2560,6 +2646,33 @@ async fn routing_counts_the_sub_rule_it_accepts_a_candidate_from() {
         .await
         .unwrap();
     assert_eq!(runtime.program.rules_activity()[0].hit_count, 1);
+}
+
+#[tokio::test]
+async fn a_rules_route_carries_its_chain_whether_or_not_it_counts() {
+    let (tunnel, inner) = inner();
+    let yaml = "proxy-groups: [{name: G, type: select, proxies: [DIRECT]}]\nrules: ['MATCH,G']";
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        GateOutbound::node("DIRECT", true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(yaml),
+    );
+    let live = LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    };
+    for touch in [Touch::Yes, Touch::No] {
+        let mut flow = udp_state(target());
+        let decision = crate::route::route(&mut flow, &runtime, &live, touch)
+            .await
+            .unwrap();
+        let chain: Vec<&str> = decision.chain.iter().map(|name| &**name).collect();
+        assert_eq!(chain, ["DIRECT", "G"]);
+        assert_eq!(decision.provider_chain.len(), 2);
+        assert_eq!(&*decision.rule.as_ref().unwrap().type_name, "Match");
+    }
 }
 
 #[tokio::test]
@@ -2738,8 +2851,12 @@ async fn a_writer_error_after_management_close_keeps_the_core_reason() {
 async fn a_fatal_adopted_write_closes_before_counter_interest_can_unwind() {
     struct BrokenOut;
     impl ReplyOut for BrokenOut {
-        fn room(&self) -> usize {
+        fn room(&mut self) -> usize {
             1
+        }
+
+        fn fits(&mut self, _len: usize) -> bool {
+            false
         }
 
         fn put(&mut self, _: &[u8], _: &Address) -> io::Result<()> {
@@ -2772,6 +2889,47 @@ async fn a_fatal_adopted_write_closes_before_counter_interest_can_unwind() {
         Some(&"counter interest unwound")
     );
     assert!(session.registration.tracked().record.cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn a_failed_adopted_receive_records_why_the_session_ended() {
+    struct Unused;
+    impl ReplyOut for Unused {
+        fn room(&mut self) -> usize {
+            1
+        }
+
+        fn fits(&mut self, _len: usize) -> bool {
+            false
+        }
+
+        fn put(&mut self, _: &[u8], _: &Address) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let table = ConnTable::new(
+        Arc::new(UnwindOnCounterInterest::default()),
+        crate::test_tasks(),
+    );
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let inner = tunnel.inner().clone();
+    let wire = Arc::new(Wire {
+        recv_batches: true,
+        recv_error: Some(io::ErrorKind::TimedOut),
+        ..Wire::default()
+    });
+    let reply = Arc::new(Adopting::default());
+    let session = session_with(&inner, wire, reply.clone());
+    let writer: Arc<dyn UdpReply> = reply.clone();
+    assert!(adopt(&inner, &session, &writer));
+    let source = lock(&reply.source).take().unwrap();
+
+    let polled = source.poll_replies(&mut Context::from_waker(Waker::noop()), &mut Unused);
+
+    assert_eq!(polled, Poll::Ready(Replies::Ended));
+    let record = &session.registration.tracked().record;
+    assert_eq!(record.settle_end().reason, EndReason::Timeout);
 }
 
 /// A flow bound to `session` with one datagram waiting for its flush.

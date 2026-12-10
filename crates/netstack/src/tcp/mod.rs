@@ -1,3 +1,4 @@
+mod icmp;
 mod rate;
 mod recovery;
 mod recv;
@@ -22,6 +23,31 @@ use crate::wire::{
     TCP_HEADER, TcpOptions, TcpSegment,
 };
 use rate::{Delivery, Stamp};
+
+/// A reset for the peer: a connection's own, or the answer to a segment it cannot take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reset {
+    /// RFC 9293 §3.10.4 ABORT.
+    Abort { seq: Seq, ack: Seq },
+    /// The answer to a segment that cannot be taken, RFC 9293 §3.10.7.1.
+    Reply { seq: Seq, ack: Option<Seq> },
+}
+
+impl Reset {
+    pub fn reply(seg: &TcpSegment<'_>) -> Reset {
+        if seg.has(FLAG_ACK) {
+            Reset::Reply {
+                seq: Seq(seg.ack),
+                ack: None,
+            }
+        } else {
+            Reset::Reply {
+                seq: Seq(0),
+                ack: Some(Seq(seg.seq) + seg.seq_len()),
+            }
+        }
+    }
+}
 
 /// Where the stack writes the packets it sends.
 pub trait Egress {
@@ -259,7 +285,7 @@ pub(crate) struct Tcb {
     last_recv: u64,
     backoff: u32,
     retries: u32,
-    reset_pending: bool,
+    reset: Option<Reset>,
     sack_scratch: Vec<(Seq, Seq)>,
 }
 
@@ -390,7 +416,7 @@ impl Tcb {
             last_recv: now,
             backoff: 0,
             retries: 0,
-            reset_pending: false,
+            reset: None,
             sack_scratch: Vec::with_capacity(MAX_SACK_BLOCKS),
         }
     }
@@ -450,6 +476,28 @@ impl Tcb {
         let mss = own.min(peer).max(MIN_MSS) - if self.ts_ok { 12 } else { 0 };
         self.mss = mss;
         self.cc.set_mss(mss);
+    }
+
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn out_of_order(&self) -> (usize, usize) {
+        let (ranges, bytes, _) = self.ooo.held();
+        (ranges, bytes)
+    }
+
+    /// Whether this connection is in TIME_WAIT without a deadline within TIME_WAIT of `now`.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn lingers_in_time_wait(&self, now: u64) -> bool {
+        self.state == State::TimeWait && !self.close_at.is_some_and(|at| at <= now + TIME_WAIT)
+    }
+
+    /// How far received data, in order or not, reaches past the edge this end published.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn held_past_offer(&self, state: &SharedState) -> u32 {
+        let in_order = self.rcv_nxt - u32::from(state.recv_eof);
+        let (_, _, ahead) = self.ooo.held();
+        ahead
+            .map_or(in_order, |end| end.max(in_order))
+            .since(self.rcv_published)
     }
 
     pub(super) fn rcv_cap_max(&self) -> u32 {
@@ -552,16 +600,18 @@ impl Tcb {
     /// connection that timed out.
     pub fn abort(&mut self, state: &mut SharedState, wakes: &mut Wakes, kind: io::ErrorKind) {
         if self.state != State::Closed && self.state != State::SynSent {
-            self.reset_pending = true;
+            self.reset = Some(Reset::Abort {
+                seq: self.snd_nxt,
+                ack: self.rcv_nxt,
+            });
         }
         self.close(state, wakes, Some(kind));
     }
 
-    pub fn take_reset(&mut self) -> Option<(SocketAddr, SocketAddr, Seq, Seq)> {
-        if !std::mem::take(&mut self.reset_pending) {
-            return None;
-        }
-        Some((self.local, self.remote, self.snd_nxt, self.rcv_nxt))
+    pub fn take_reset(&mut self) -> Option<(SocketAddr, SocketAddr, Reset)> {
+        self.reset
+            .take()
+            .map(|reset| (self.local, self.remote, reset))
     }
 
     #[allow(
@@ -684,9 +734,9 @@ impl Tcb {
         state: &mut SharedState,
         wakes: &mut Wakes,
     ) -> bool {
-        if seg.has(FLAG_ACK) && Seq(seg.ack) != self.iss + 1 {
+        if seg.has(FLAG_ACK) && (Seq(seg.ack).le(self.iss) || Seq(seg.ack).gt(self.snd_nxt)) {
             if !seg.has(FLAG_RST) {
-                self.reset_pending = true;
+                self.reset = Some(Reset::reply(seg));
             }
             return false;
         }

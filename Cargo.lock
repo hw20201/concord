@@ -230,6 +230,7 @@ dependencies = [
  "concord-ipc",
  "concord-platform",
  "concord-rpc",
+ "concord-test-support",
  "serde_json",
  "tempfile",
  "tokio",
@@ -435,6 +436,7 @@ dependencies = [
  "bytes",
  "clap",
  "concord-ipc",
+ "concord-test-support",
  "concord-tsnet",
  "h3",
  "h3-quinn",
@@ -984,7 +986,9 @@ dependencies = [
  "bytes",
  "compact_str",
  "concord-test-support",
+ "futures-util",
  "hyper",
+ "pin-project-lite",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -1090,8 +1094,8 @@ dependencies = [
  "hyper-util",
  "quinn",
  "rand 0.10.3",
- "regex",
  "rustls",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -1189,6 +1193,7 @@ dependencies = [
  "psl",
  "serde_json",
  "sha2 0.11.1",
+ "smallvec",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1239,7 +1244,6 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
- "aws-lc-rs",
  "base64 0.23.1",
  "concord-common",
  "concord-config",
@@ -1431,6 +1435,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "tun-rs",
  "url",
  "uuid",
  "x509-parser",
@@ -1491,6 +1496,7 @@ dependencies = [
  "prost",
  "rand 0.10.3",
  "regex",
+ "regex-syntax",
  "ruzstd",
  "serde",
  "serde_json",
@@ -3954,9 +3960,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -6443,6 +6449,7 @@ dependencies = [
  "sha2 0.11.1",
  "syn 2.0.119",
  "tempfile",
+ "toml_edit",
 ]
 
 [[package]]

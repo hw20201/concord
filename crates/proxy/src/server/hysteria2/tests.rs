@@ -33,13 +33,14 @@ fn new_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Hysteria2 {
 fn try_server(cfg: &Hysteria2Server, home: &Arc<HomeDir>) -> Result<Hysteria2, ServerError> {
     let tasks = crate::testing::test_tasks();
     let keep = Keep::Named("hy2-test".into());
-    let carried = Carried::default();
+    let mut carried = Carried::default();
     let clock = Arc::new(ClockOffset::default());
     let env = ServerEnv {
         home,
         tasks: &tasks,
         keep: &keep,
-        carried: &carried,
+        installed: &Carried::default(),
+        carried: &mut carried,
         clock: &clock,
         resolver: None,
         trust: None,
@@ -108,6 +109,30 @@ async fn authenticate_at(requests: &mut Requests, password: &str, rx: &str) -> u
     exchange.recv_response().await.unwrap().status().as_u16()
 }
 
+/// A HEADERS frame asking to authenticate, its field section built from the QPACK static
+/// table alone (RFC 9204 section 4.5): entries 20 `:method POST`, 23 `:scheme https`, and the
+/// names of 0 `:authority` and 1 `:path`.
+fn auth_headers(password: &str) -> Vec<u8> {
+    let indexed = |entry: u8| 0xc0 | entry;
+    let named = |entry: u8| 0x50 | entry;
+    let mut block = vec![0, 0, indexed(20), indexed(23)];
+    for (entry, value) in [(0, "hysteria"), (1, "/auth")] {
+        block.extend([named(entry), value.len() as u8]);
+        block.extend(value.as_bytes());
+    }
+    for (name, value) in [("hysteria-auth", password), ("hysteria-cc-rx", "0")] {
+        block.extend([0x27, (name.len() - 7) as u8]);
+        block.extend(name.as_bytes());
+        block.push(value.len() as u8);
+        block.extend(value.as_bytes());
+    }
+    let mut frame = Vec::new();
+    put_varint(&mut frame, 0x01);
+    put_varint(&mut frame, block.len() as u64);
+    frame.extend(block);
+    frame
+}
+
 async fn requests_tcp(conn: &quinn::Connection) -> bool {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     send.write_all(&tcp_request("1.2.3.4:80")).await.unwrap();
@@ -163,6 +188,32 @@ async fn a_header_block_over_the_limit_is_refused_from_its_length_and_the_connec
     let excessive_load = VarInt::from_u32(0x107);
     assert_eq!(send.stopped().await.unwrap(), Some(excessive_load));
     assert_eq!(authenticate(&mut requests, "secret").await, AUTH_OK);
+}
+
+#[tokio::test]
+async fn an_answered_authentication_stops_its_request_with_h3_no_error() {
+    let h3_no_error = VarInt::from_u32(0x100);
+    assert_eq!(stop_code_of_auth("secret").await, Some(h3_no_error));
+}
+
+#[tokio::test]
+async fn a_wrong_password_s_404_stops_its_request_with_h3_no_error() {
+    let h3_no_error = VarInt::from_u32(0x100);
+    assert_eq!(stop_code_of_auth("wrong").await, Some(h3_no_error));
+}
+
+/// The code the server stops an authentication request with once it has answered, the
+/// request left open so that only the server's stop can end the wait.
+async fn stop_code_of_auth(password: &str) -> Option<VarInt> {
+    let running = Running::start(server(&[("alice", "secret")]));
+    let conn = running.connect(b"h3").await;
+    let _requests = h3(&conn).await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(&auth_headers(password)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), send.stopped())
+        .await
+        .expect("the server kept reading the answered request")
+        .unwrap()
 }
 
 #[tokio::test]
@@ -567,7 +618,7 @@ impl Migrating {
     /// The pacing negotiated at authentication: Brutal at the declared rate, else BBR.
     fn assert_pacing(&self, brutal: bool, when: &str) {
         let conn = &self.server_conn.conn;
-        let metrics = conn.congestion_state().metrics();
+        let metrics = conn.congestion_state().metrics(None);
         if brutal {
             assert_eq!(
                 metrics.pacing_rate,
@@ -581,11 +632,15 @@ impl Migrating {
             let cwnd = conn.stats().path.cwnd;
             assert!(cwnd < 20_000, "{when}: server cwnd reverted to {cwnd}");
         } else {
-            assert!(
-                metrics.pacing_rate.is_some(),
-                "{when}: BBR reverted to cubic (pacing_rate=None)"
-            );
-            assert!(metrics.send_quantum.is_none(), "{when}");
+            let rate = metrics
+                .pacing_rate
+                .unwrap_or_else(|| panic!("{when}: BBR reverted to cubic (pacing_rate=None)"))
+                / 8;
+            assert_ne!(rate, 10_000, "{when}");
+            assert!(metrics.congestion_window >= 20_000, "{when}");
+            let mtu = u64::from(conn.stats().path.current_mtu);
+            let quantum = (rate * 4 / 1_000).max(10 * mtu);
+            assert_eq!(metrics.send_quantum, Some(quantum), "{when}");
         }
     }
 

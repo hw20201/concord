@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
-use concord_common::{CoreError, FlowMeta, OutboundKind};
+use concord_common::{CoreError, FlowMeta, OutboundKind, is_refused};
 use concord_config::filter::Matcher;
 use concord_platform::is_local_exhaustion;
 use indexmap::IndexMap;
@@ -148,7 +148,7 @@ impl Group {
             )),
             _ => None,
         };
-        let group = Group {
+        let mut group = Group {
             members: ArcSwap::from_pointee(Members::empty(parts.uses.len())),
             next_members_id: AtomicU64::new(1),
             health_watch: HealthWatch::new(),
@@ -160,6 +160,10 @@ impl Group {
             smart,
         };
         group.members.store(Arc::new(group.compute()));
+        if group.parts.uses.is_empty() {
+            // `is_current` follows provider versions alone; another reason to recompute needs `own`.
+            group.parts.own = Vec::new();
+        }
         Arc::new(group)
     }
 
@@ -442,7 +446,20 @@ impl Group {
         } else {
             None
         };
+        let nodes = self.shared_with_check(nodes);
         Members::new(id, nodes, ghosts, factors, versions, emptiness, watch)
+    }
+
+    fn shared_with_check(&self, nodes: Vec<Node>) -> Arc<[Node]> {
+        let checked = self.own_check().and_then(|check| check.static_list());
+        match checked {
+            Some(own)
+                if own.len() == nodes.len() && own.iter().zip(&nodes).all(|(a, b)| a.same(b)) =>
+            {
+                Arc::clone(own)
+            }
+            _ => nodes.into(),
+        }
     }
 
     fn join(&self, sections: Vec<(Option<Arc<str>>, Vec<Item>)>, has_own: bool) -> Vec<Item> {
@@ -745,14 +762,14 @@ impl Group {
                     | OutboundKind::PassRule
             )
         }) || matches!(
-            CoreError::of(err),
+            CoreError::find(err),
             Some(CoreError::UdpUnsupported(_) | CoreError::BarredNode(_))
         ) || is_local_exhaustion(err)
         {
             return false;
         }
         let mut fail = lock(&self.fail);
-        let refused = err.to_string().contains("connection refused");
+        let refused = is_refused(err);
         let trigger = if refused {
             true
         } else {

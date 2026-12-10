@@ -132,7 +132,10 @@ async fn engine_with_every_service() -> (Arc<Engine>, Ports, Fetched, tempfile::
     );
     std::fs::write(home.path().join("config.yaml"), config).unwrap();
     let engine = bare_engine();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let fetched = Fetched { checks, provider };
     (engine, ports, fetched, home)
 }
@@ -161,6 +164,51 @@ async fn listening(ports: Ports) -> Listening {
         mixed: accepts(ports.mixed).await,
         dns: accepts(ports.dns).await,
     }
+}
+
+/// As [`listening`]; when a port answers while the core should not listen, prints that at once,
+/// then, within a few seconds and as far as it gets, the sockets `lsof` finds on the ports in any
+/// process and the listeners and DNS server the engine says it runs. They are taken after the
+/// connect, so a pid is a lead to whose listener answered, not proof. (A test process gets no TCP
+/// lines from macOS `netstat`.)
+async fn listening_checked(engine: &Arc<Engine>, ports: Ports) -> Listening {
+    let seen = listening(ports).await;
+    if seen != Listening::NONE {
+        eprintln!(
+            "a port answered while the core should not listen: pid={} seen={seen:?} mixed={} dns={}",
+            std::process::id(),
+            ports.mixed,
+            ports.dns,
+        );
+        let gathered = timeout(Duration::from_secs(5), async {
+            let sockets = tokio::process::Command::new("/usr/sbin/lsof")
+                .arg("-nP")
+                .arg(format!("-iTCP:{}", ports.mixed))
+                .arg(format!("-iTCP:{}", ports.dns))
+                .kill_on_drop(true)
+                .output()
+                .await
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_else(|err| format!("lsof: {err}"));
+            eprintln!("{sockets}");
+            let bound = engine.listeners.bound().await;
+            let dns = engine
+                .dns_server
+                .lock()
+                .await
+                .as_ref()
+                .map(|server| server.address().to_string());
+            eprintln!(
+                "running={} engine.bound={bound:?} engine.dns={dns:?}",
+                engine.is_running()
+            );
+        })
+        .await;
+        if gathered.is_err() {
+            eprintln!("the rest was not gathered within 5 s");
+        }
+    }
+    seen
 }
 
 /// Returns once something besides the holders counted in `held` keeps a clone of `gate`, as a
@@ -207,7 +255,7 @@ async fn engine_stop_ends_everything_engine_start_began() {
     fetched.assert_goes_on("applied, never started").await;
     let applied = settled_tasks(&engine).await;
     assert_eq!(
-        listening(ports).await,
+        listening_checked(&engine, ports).await,
         Listening::NONE,
         "applied, never started"
     );
@@ -217,7 +265,11 @@ async fn engine_stop_ends_everything_engine_start_began() {
     let started = settled_tasks(&engine).await;
 
     timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::NONE, "stopped");
+    assert_eq!(
+        listening_checked(&engine, ports).await,
+        Listening::NONE,
+        "stopped"
+    );
     fetched.assert_goes_on("stopped").await;
     assert_eq!(
         settled_tasks(&engine).await,
@@ -243,7 +295,7 @@ async fn a_start_before_the_first_apply_opens_what_the_apply_brings() {
     assert_eq!(listening(ports).await, Listening::ALL);
 
     timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::NONE);
+    assert_eq!(listening_checked(&engine, ports).await, Listening::NONE);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
@@ -723,23 +775,26 @@ rules:
 }
 
 #[cfg(feature = "mitm")]
-#[tokio::test]
-async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects() {
-    use concord_common::{CoreEvent, ResourceKind, ResourcePhase};
+struct RecordEvents(std::sync::Mutex<Vec<(String, concord_common::ResourcePhase)>>);
 
-    struct RecordEvents(std::sync::Mutex<Vec<(String, ResourcePhase)>>);
-    impl concord_common::EventSink for RecordEvents {
-        fn enabled(&self) -> bool {
-            true
-        }
-        fn publish(&self, event: CoreEvent) {
-            if let CoreEvent::Resource(update) = event
-                && update.kind == ResourceKind::MitmModule
-            {
-                concord_common::sync::lock(&self.0).push((update.name.to_string(), update.phase));
-            }
+#[cfg(feature = "mitm")]
+impl concord_common::EventSink for RecordEvents {
+    fn enabled(&self) -> bool {
+        true
+    }
+    fn publish(&self, event: concord_common::CoreEvent) {
+        if let concord_common::CoreEvent::Resource(update) = event
+            && update.kind == concord_common::ResourceKind::MitmModule
+        {
+            concord_common::sync::lock(&self.0).push((update.name.to_string(), update.phase));
         }
     }
+}
+
+#[cfg(feature = "mitm")]
+#[tokio::test]
+async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects() {
+    use concord_common::ResourcePhase;
 
     let events = Arc::new(RecordEvents(Default::default()));
     let home = tempfile::tempdir().unwrap();
@@ -1003,7 +1058,10 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
 
     let home = tempfile::tempdir().unwrap();
     let engine = bare_engine();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let empty_setup = || SetupRequest {
         source: crate::ProfileSource::Working,
         selected: Default::default(),
@@ -1029,15 +1087,12 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
     );
     std::fs::write(home.path().join("config.yaml"), cfg_b).unwrap();
     let home_dir = engine.home().unwrap();
-    let (profile_b, limits_b, _) = crate::apply::load_profile_checked(
-        &engine.shared,
-        &home_dir,
-        crate::ProfileSource::Working,
-        |s| engine.mitm().resolve_limits(s),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let (profile_b, _) =
+        crate::apply::read_profile(&engine.shared, &home_dir, crate::apply::Source::Working)
+            .await
+            .unwrap()
+            .unwrap();
+    let limits_b = engine.mitm().resolve_limits(&profile_b.mitm).unwrap();
     let term_b = engine.mitm().snapshot_active().unwrap();
     let trust_b = engine.mitm().current_mitm().unwrap().current_trust();
     let prep_b = engine
@@ -1137,7 +1192,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
 
     let home = tempfile::tempdir().unwrap();
     let engine = bare_engine();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let empty_setup = || SetupRequest {
         source: crate::ProfileSource::Working,
         selected: Default::default(),
@@ -1232,7 +1290,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
     drop(engine);
     let engine = bare_engine();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     engine.setup_as(Origin::Host, empty_setup()).await.unwrap();
     let out = timeout(PATIENCE, async {
         loop {
@@ -1347,7 +1408,10 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
 
     let home = tempfile::tempdir().unwrap();
     let engine = bare_engine();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let big_url = format!("http://127.0.0.1:{port}/big.bin");
     let cfg_with_big = format!(
         "mixed-port: 0\nmitm:\n  enable: true\n  hostname:\n    - example.test\n  modules:\n    - name: mod-big\n      text: \"[Map Local]\\n^http://example\\\\.test/big data={big_url}\\n\"\nrules:\n  - MATCH,DIRECT\n"
@@ -1450,7 +1514,10 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
 
     // Reopening the home sweeps the unreferenced file.
     let engine2 = bare_engine();
-    engine2.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine2
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     assert!(
         !big_disk.exists(),
         "the next open must remove the unreferenced file"
@@ -1521,7 +1588,10 @@ async fn ordered_events_preserves_fifo_across_mitm_callback_apply_and_select_and
         platform: Arc::new(concord_platform::NativePlatform::default()),
         sink: sink.clone(),
     });
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
 
     let empty_setup = || SetupRequest {
         source: crate::ProfileSource::Working,
@@ -1683,7 +1753,10 @@ async fn a_cancelled_setup_changes_nothing_and_a_failed_download_keeps_its_sourc
 
     let home = tempfile::tempdir().unwrap();
     let engine = bare_engine();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let empty_setup = || SetupRequest {
         source: crate::ProfileSource::Working,
         selected: Default::default(),
@@ -1802,15 +1875,12 @@ rules:
     )
     .unwrap();
     let home_dir = engine.home().unwrap();
-    let (profile, limits, _) = crate::apply::load_profile_checked(
-        &engine.shared,
-        &home_dir,
-        crate::ProfileSource::Working,
-        |s| engine.mitm().resolve_limits(s),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let (profile, _) =
+        crate::apply::read_profile(&engine.shared, &home_dir, crate::apply::Source::Working)
+            .await
+            .unwrap()
+            .unwrap();
+    let limits = engine.mitm().resolve_limits(&profile.mitm).unwrap();
     let staged = engine
         .mitm()
         .prepare_apply(
@@ -1834,7 +1904,7 @@ rules:
     let held_a = gate.clone().lock_owned().await;
     let switch_engine = Arc::clone(&engine);
     let other_path = other_home.path().to_str().unwrap().to_string();
-    let switch_task = tokio::task::spawn_blocking(move || switch_engine.init(&other_path, 42));
+    let switch_task = tokio::spawn(async move { switch_engine.init_async(&other_path, 42).await });
     timeout(PATIENCE, async {
         while engine.state.try_lock().is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1853,7 +1923,7 @@ rules:
         .unwrap()
         .expect("switch to home B must succeed once the gate clears");
     assert!(
-        !old_store_a.has_profile(),
+        old_store_a.applied().is_none(),
         "switching home A -> B must close old store A"
     );
     drop(old_store_a);
@@ -1929,7 +1999,10 @@ async fn setup_cancelled_before_handover_preserves_old_services_options_and_even
     });
     let home = tempfile::tempdir().unwrap();
     seed_fetched(home.path(), "https://old.test/old.js", "$done({ old: 1 });");
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let cfg_old = "\
 mixed-port: 0
 mitm:
@@ -2056,7 +2129,10 @@ async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_
     let engine = bare_engine();
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
-    engine.init(home_a.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home_a.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let store_a = engine.mitm().resource_store().unwrap();
 
     let canary_name = stored_name("https://canary.test/unreferenced.js", b"canary");
@@ -2094,9 +2170,10 @@ async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_
 
     let index_a_before = std::fs::read(home_a.path().join("mitm/module-resources.json")).ok();
     engine
-        .init(home_b.path().to_str().unwrap(), 1)
+        .init_async(home_b.path().to_str().unwrap(), 1)
+        .await
         .expect("switch A -> B must succeed");
-    assert!(!store_a.has_profile(), "store A must be closed");
+    assert!(store_a.applied().is_none(), "store A must be closed");
     assert_eq!(engine.home().unwrap().root(), home_b.path());
 
     dl_rel_tx.send(()).unwrap();
@@ -2162,11 +2239,6 @@ async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_
         async move { e.setup_as(Origin::Host, empty_setup()).await }
     });
     timeout(PATIENCE, prep_in_rx).await.unwrap().unwrap();
-    let busy = engine.init(home_d.path().to_str().unwrap(), 3);
-    assert!(
-        matches!(busy, Err(Failure::EngineBusy("config_apply"))),
-        "a sync init must refuse while a commit holds the config: {busy:?}"
-    );
     assert!(Arc::ptr_eq(
         &store_c,
         &engine.mitm().resource_store().unwrap()
@@ -2183,7 +2255,7 @@ async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_
         .unwrap()
         .unwrap()
         .expect("switch C -> D after the commit");
-    assert!(!store_c.has_profile());
+    assert!(store_c.applied().is_none());
     assert_eq!(engine.home().unwrap().root(), home_d.path());
     drop(store_c);
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
@@ -2266,7 +2338,7 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
         let setup_res = setup_task.await.map_err(|e| e.to_string());
         let outcome = match (switch_res, setup_res) {
             (Ok(Ok(())), Ok(Ok(()))) if worker_alive && still_waiting => {
-                if store_a.has_profile() {
+                if store_a.applied().is_some() {
                     Err("store A must be closed after init_async switch".to_string())
                 } else if engine.home().unwrap().root() != root_b {
                     Err("engine home must be home B after init_async switch".to_string())
@@ -2384,7 +2456,7 @@ async fn init_async_dropped_while_closing_the_old_store_still_completes_the_swit
     drop(held_a);
 
     wait_open(&engine).await;
-    assert!(!store_a.has_profile(), "store A must be closed");
+    assert!(store_a.applied().is_none(), "store A must be closed");
     assert_eq!(
         engine.home().unwrap().root(),
         home_b.path(),
@@ -2399,7 +2471,12 @@ async fn init_async_dropped_while_closing_the_old_store_still_completes_the_swit
 #[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
-    let engine = bare_engine();
+    let events = Arc::new(RecordEvents(Default::default()));
+    let engine = Engine::new(EngineConfig {
+        android: false,
+        platform: Arc::new(concord_platform::NativePlatform::default()),
+        sink: events.clone(),
+    });
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
     engine
@@ -2443,16 +2520,22 @@ async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
         .unwrap()
         .unwrap()
         .expect("the setup that read home A commits on home A");
-    let modules_a = engine.mitm().module_status().unwrap();
     timeout(PATIENCE, switch)
         .await
         .unwrap()
         .unwrap()
         .expect("switch A -> B after the setup");
-    assert!(
-        modules_a.iter().any(|module| module.name == "m-from-a"),
-        "home A's setup must have committed its module before the switch: {modules_a:?}"
-    );
+    // Only a profile in force fetches its modules' missing files, and the setup starts that
+    // before it lets the switch in; the modules read once it returns may already be home B's.
+    super::commit_tests::until(
+        "home A's setup must have committed its module before the switch",
+        || {
+            concord_common::sync::lock(&events.0)
+                .iter()
+                .any(|(name, _)| name == "m-from-a")
+        },
+    )
+    .await;
     assert!(
         engine.mitm().module_status().unwrap().is_empty(),
         "home B must not inherit modules from home A's setup"
@@ -2554,7 +2637,7 @@ async fn a_home_switch_waits_for_a_setup_that_has_read_its_profile() {
         .unwrap()
         .unwrap()
         .expect("switch A -> B after the setup");
-    assert!(!store_a.has_profile(), "store A must be closed");
+    assert!(store_a.applied().is_none(), "store A must be closed");
 
     assert!(
         engine.mitm().module_status().unwrap().is_empty(),
@@ -2811,58 +2894,6 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn sync_init_on_current_thread_runtime_fails_before_side_effects() {
-    let engine = bare_engine();
-    let home_a = tempfile::tempdir().unwrap();
-    let home_b = tempfile::tempdir().unwrap();
-
-    // Uninitialized engine: sync init on current_thread returns explicit error with zero side effects.
-    let err = engine
-        .init(home_a.path().to_str().unwrap(), 7)
-        .expect_err("sync init on current_thread runtime must return Err");
-    assert!(
-        err.to_string().contains("init_async"),
-        "error must direct caller to init_async, got: {err}"
-    );
-    assert!(
-        engine.home().is_none(),
-        "failed sync init must not set home"
-    );
-    assert!(!engine.is_initialized());
-    assert_eq!(engine.sdk_version(), 0);
-    assert!(engine.life_ticket().is_ok() && engine.state.try_lock().is_ok());
-    assert!(
-        std::fs::read_dir(home_a.path()).unwrap().next().is_none(),
-        "failed sync init must not touch home directory on disk"
-    );
-
-    // Already initialized engine: sync init on current_thread preserves active home A untouched.
-    engine
-        .init_async(home_a.path().to_str().unwrap(), 1)
-        .await
-        .unwrap();
-    let home_before = engine.home().unwrap();
-    let err2 = engine
-        .init(home_b.path().to_str().unwrap(), 2)
-        .expect_err("sync re-init on current_thread runtime must return Err");
-    assert!(
-        err2.to_string().contains("init_async"),
-        "error must direct caller to init_async, got: {err2}"
-    );
-    let home_after = engine.home().unwrap();
-    assert!(
-        Arc::ptr_eq(&home_before, &home_after),
-        "failed sync re-init must preserve exact active HomeDir"
-    );
-    assert_eq!(engine.sdk_version(), 1);
-    assert!(
-        std::fs::read_dir(home_b.path()).unwrap().next().is_none(),
-        "failed sync re-init must not touch target directory B"
-    );
-    timeout(PATIENCE, engine.shutdown()).await.unwrap();
-}
-
 #[cfg(all(unix, feature = "mitm"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_init_naming_the_home_through_a_link_keeps_its_store_and_files() {
@@ -2907,6 +2938,7 @@ async fn same_path_reinit_rejects_mismatched_access_backend_and_reuses_single_ho
     // 1. Plain init followed by Unix-owner init on the same path must fail and preserve Plain.
     engine
         .init_with_home(concord_platform::HomeDir::new(dir.path()), 10)
+        .await
         .unwrap();
     let plain_home = engine.home().unwrap();
     let err = engine
@@ -2914,6 +2946,7 @@ async fn same_path_reinit_rejects_mismatched_access_backend_and_reuses_single_ho
             concord_platform::HomeDir::with_owner(dir.path(), uid, gid),
             11,
         )
+        .await
         .expect_err("same-path re-init with different access backend must fail");
     assert!(
         err.to_string().contains("access policy"),
@@ -2928,6 +2961,7 @@ async fn same_path_reinit_rejects_mismatched_access_backend_and_reuses_single_ho
     // 2. Same-path re-init with matching Plain backend succeeds and returns the exact single Arc.
     engine
         .init_with_home(concord_platform::HomeDir::new(dir.path()), 12)
+        .await
         .unwrap();
     assert!(
         Arc::ptr_eq(&plain_home, &engine.home().unwrap()),
@@ -2942,10 +2976,12 @@ async fn same_path_reinit_rejects_mismatched_access_backend_and_reuses_single_ho
             concord_platform::HomeDir::with_owner(dir.path(), uid, gid),
             20,
         )
+        .await
         .unwrap();
     let unix_home = engine.home().unwrap();
     let err2 = engine
         .init_with_home(concord_platform::HomeDir::new(dir.path()), 21)
+        .await
         .expect_err("same-path Plain re-init over Unix-owner home must fail");
     assert!(
         err2.to_string().contains("access policy"),
@@ -2959,6 +2995,7 @@ async fn same_path_reinit_rejects_mismatched_access_backend_and_reuses_single_ho
             concord_platform::HomeDir::with_owner(dir.path(), uid, gid),
             22,
         )
+        .await
         .unwrap();
     assert!(Arc::ptr_eq(&unix_home, &engine.home().unwrap()));
     assert_eq!(engine.sdk_version(), 22);
@@ -2972,7 +3009,10 @@ async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
     let url = "https://stored.test/a.js";
     seed_fetched(home.path(), url, "$done({});");
     let engine = bare_engine();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     std::fs::write(
         home.path().join("config.yaml"),
         format!(
@@ -3010,7 +3050,10 @@ async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
 async fn of_two_overlapping_setups_the_one_admitted_later_stays() {
     let home = tempfile::tempdir().unwrap();
     let engine = bare_engine();
-    engine.init(home.path().to_str().unwrap(), 0).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
     let text = |module: &str| {
         format!(
             "mixed-port: 0\nmitm:\n  enable: true\n  modules:\n    - name: {module}\n      text: \"\"\nrules:\n  - MATCH,DIRECT\n"

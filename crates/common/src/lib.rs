@@ -6,6 +6,7 @@ pub mod backoff;
 pub mod budget;
 pub mod cidr;
 pub mod clock;
+pub mod domain;
 pub mod exchange_query;
 pub mod meta;
 pub mod options;
@@ -29,10 +30,14 @@ pub mod error;
 pub mod event;
 #[cfg(feature = "io")]
 pub mod flow;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 #[cfg(feature = "io")]
 pub mod intercept;
 #[cfg(feature = "io")]
 pub mod layered;
+#[cfg(feature = "io")]
+pub mod linger;
 pub mod mesh;
 #[cfg(feature = "io")]
 pub mod outbound;
@@ -81,7 +86,7 @@ pub use timing::{ConnStep, ConnTiming};
 #[cfg(feature = "io")]
 pub use conn::{ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason, FailureKind};
 #[cfg(feature = "io")]
-pub use error::{CoreError, io_error, no_retry};
+pub use error::{CoreError, Joined, io_error, is_refused, no_retry, shared};
 #[cfg(feature = "io")]
 pub use event::{
     Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralChange, Initiator,

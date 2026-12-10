@@ -1,4 +1,6 @@
 mod arrival;
+#[cfg(any(test, feature = "fuzzing"))]
+mod audit;
 mod inline;
 #[cfg(test)]
 mod tests;
@@ -21,10 +23,9 @@ use crate::readiness::SocketOwner;
 use crate::seq::Seq;
 use crate::stream::{ConnId, NetStream, Notifier, Shared};
 use crate::tcp::{Egress, Output, Tcb, TcpConfig, Wakes};
-use crate::wire::{DropReason, TcpSegment, parse_tcp};
+use crate::wire::{DropReason, IpView, TcpSegment, parse_tcp};
 
 pub use arrival::TcpArrival;
-use arrival::send_rst_raw;
 use inline::InlineSlot;
 
 /// What the host decides for a new connection's SYN.
@@ -50,7 +51,8 @@ pub enum TcpInput {
     Opened,
     /// Connection limits or another stack's ownership refused a SYN.
     Refused,
-    /// A reset was sent: a rejected SYN or a segment for no connection.
+    /// A rejected SYN or a segment for no connection, answered with a reset while the pass's
+    /// budget lasts.
     Reset,
     Dropped(DropReason),
 }
@@ -67,6 +69,7 @@ pub struct Accepted {
 const MAX_CONNECTIONS: usize = 16_384;
 pub const MIN_FLOW_CAPACITY: usize = 1024;
 const EVICT_SCAN: usize = 64;
+const RESET_BURST: u32 = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StackConfig {
@@ -137,6 +140,7 @@ pub struct TcpStack {
     receiving: usize,
     receive_epoch: u64,
     batch_now: Option<u64>,
+    resets_left: u32,
     flow_owner: Option<Arc<dyn FlowOwner>>,
     inline: InlineSlot,
 }
@@ -164,6 +168,7 @@ impl TcpStack {
             receiving: 0,
             receive_epoch: 0,
             batch_now: None,
+            resets_left: RESET_BURST,
             flow_owner: None,
             inline: InlineSlot::default(),
         }
@@ -422,6 +427,27 @@ impl TcpStack {
         }
     }
 
+    /// Hands an ICMP error to the connection whose segment it quotes. False when `view` is
+    /// not an ICMP error about TCP, which leaves it to the host. A caller that gathers
+    /// arrivals [`flush`](Self::flush)es them first, so the error meets the state they leave.
+    pub fn icmp_error(&mut self, view: &IpView<'_>, egress: &mut dyn Egress) -> bool {
+        let Some((error, quoted)) = crate::icmp::parse_error(view) else {
+            return false;
+        };
+        self.flush_inline(egress);
+        let Some(&index) = self.by_addr.get(&(quoted.local, quoted.remote)) else {
+            return true;
+        };
+        let id = self.id_of(index);
+        let Some(mut conn) = self.take(id) else {
+            return true;
+        };
+        conn.tcb
+            .on_icmp_error(error, quoted.seq, &mut conn.shared.lock(), &mut self.wakes);
+        self.settle(id, conn, egress);
+        true
+    }
+
     pub(super) fn lookup_tcp<'a>(
         &self,
         src: IpAddr,
@@ -514,8 +540,8 @@ impl TcpStack {
                 conn.socket = None;
             }
         }
-        if let Some((local, remote, seq, ack)) = conn.tcb.take_reset() {
-            send_rst_raw(egress, local, remote, seq, Some(ack));
+        if let Some((local, remote, reset)) = conn.tcb.take_reset() {
+            self.send_reset(egress, local, remote, reset);
         }
         if conn.tcb.is_closed() && !conn.draining() {
             self.remove(id, conn);
@@ -562,6 +588,7 @@ impl TcpStack {
     /// Runs application notifications and due timers and sends what is pending. Returns
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
+        self.resets_left = RESET_BURST;
         self.flush_inline(egress);
         let now = self.now();
         self.run_dirty(now, egress);
@@ -682,9 +709,6 @@ impl TcpStack {
                     }
                 }
             }
-            if let Some((local, remote, seq, ack)) = conn.tcb.take_reset() {
-                send_rst_raw(egress, local, remote, seq, Some(ack));
-            }
             if conn.tcb.is_closed() && !conn.draining() {
                 self.remove(id, conn);
                 continue;
@@ -722,23 +746,34 @@ impl TcpStack {
         !self.blocked.is_empty()
     }
 
-    /// Closes every connection; their streams fail with `ConnectionReset`.
-    pub fn shutdown(&mut self) {
+    /// Closes every connection and resets its peer unless it is in TIME_WAIT; their streams
+    /// fail with `ConnectionReset`.
+    pub fn shutdown(&mut self, egress: &mut dyn Egress) {
         self.claim_pending_inline_for_shutdown();
         self.inline.disable();
-        for slot in &mut self.slots {
-            if let Some(conn) = slot.conn.take() {
-                let mut state = conn.shared.lock();
-                let unclaimed = state.attach.take();
-                if let Some(socket) = conn.socket.as_deref() {
-                    socket.close(&mut state, Err(io::ErrorKind::ConnectionReset));
-                } else if let Some(socket) = unclaimed.as_deref() {
-                    socket.close(&mut state, Err(io::ErrorKind::ConnectionReset));
-                }
-                state.passthrough = None;
-                for waker in state.fail(io::ErrorKind::ConnectionReset) {
+        let kind = io::ErrorKind::ConnectionReset;
+        for index in 0..self.slots.len() {
+            let Some(mut conn) = self.slots.get_mut(index).and_then(|slot| slot.conn.take()) else {
+                continue;
+            };
+            let mut state = conn.shared.lock();
+            let unclaimed = state.attach.take();
+            if let Some(socket) = conn.socket.as_deref() {
+                socket.close(&mut state, Err(kind));
+            } else if let Some(socket) = unclaimed.as_deref() {
+                socket.close(&mut state, Err(kind));
+            }
+            state.passthrough = None;
+            if conn.tcb.is_time_wait() {
+                for waker in state.fail(kind) {
                     self.wakes.add(waker);
                 }
+            } else {
+                conn.tcb.abort(&mut state, &mut self.wakes, kind);
+            }
+            drop(state);
+            if let Some((local, remote, reset)) = conn.tcb.take_reset() {
+                self.send_reset(egress, local, remote, reset);
             }
         }
         self.by_addr.clear();

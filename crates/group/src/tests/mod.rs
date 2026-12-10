@@ -1,3 +1,4 @@
+mod allocations;
 mod build;
 mod delays;
 mod dialing;
@@ -6,6 +7,7 @@ mod providers;
 mod public_suffix;
 mod selection_alg;
 mod smart;
+mod smart_clock;
 mod smart_wire;
 mod views;
 
@@ -450,6 +452,17 @@ pub(crate) fn completed(delay: u16) -> crate::health::ProbeResult {
 
 pub(crate) fn key(url: &str) -> crate::TestUrl {
     crate::TestUrl::new(url).unwrap()
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a loopback port nothing listens on yields the system's own refusal"
+)]
+pub fn refused_by_the_system() -> io::Error {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    std::net::TcpStream::connect(addr).unwrap_err()
 }
 
 pub fn profile(yaml: &str) -> Profile {

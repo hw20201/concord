@@ -6,12 +6,12 @@ mod url;
 use std::net::IpAddr;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 
 use crate::eval::Ev;
 use crate::index::{HashIdx, SuffixHash, hash_key};
 use crate::table::{RuleTable, TableBuilder};
-use crate::text::wildcard_match;
 
 pub(crate) use url::{CompiledUrl, UrlCache, UrlNode, UrlRun, UrlSet, UrlSlots};
 
@@ -20,8 +20,11 @@ pub(crate) enum DomainItem {
     Suffix,
     Keyword,
     Wildcard,
-    Regex(Matcher),
+    Regex(Box<Matcher>),
 }
+
+// A run holds one item per rule.
+const _: () = assert!(size_of::<DomainItem>() <= 16);
 
 enum Keywords {
     None,
@@ -76,7 +79,7 @@ impl DomainRun {
                     Some(literal) => subdomain.push((hash_key(literal), idx)),
                     None => wildcards.push((idx, payload.as_bytes().into())),
                 },
-                DomainItem::Regex(matcher) => regexes.push((idx, matcher)),
+                DomainItem::Regex(matcher) => regexes.push((idx, *matcher)),
             }
         }
         let keywords = if keywords.is_empty() {
