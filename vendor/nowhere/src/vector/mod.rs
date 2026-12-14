@@ -32,7 +32,7 @@ use self::config::VectorConfig;
 // `TcpTunnel`'s `AsyncRead`/`AsyncWrite` implementations.
 pub use self::client::{ClientSockets, PortalClient};
 pub use self::config::PortalClientConfig;
-pub(crate) use self::flow::{BoxReader, BoxWriter, TcpTunnelGuard};
+pub(crate) use self::flow::{BoxReader, BoxWriter, TcpTunnelGuard, wait_connection_closed};
 pub use self::flow::{OpenFlowError, TcpTunnel};
 // Concord: public so Concord's proxy crate can fetch a leaf certificate's
 // fingerprint for the `pin=` workflow without going through the toolbox.

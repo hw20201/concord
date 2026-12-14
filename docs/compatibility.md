@@ -137,7 +137,8 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | Default route options of the TUN on Windows, with `auto-route` | Left as another program sets them. A RAS connection that uses the default gateway on the remote network disables the TUN's default route and makes its metric automatic, so traffic can go past the TUN | The default route is enabled again and the metric set back to 0, in the address families the TUN routes, at start and on every interface or route change, noted at `info`. As in newer sing-tun |
 | A failure while taking the TUN down | Dropped | Logged, a route that cannot be removed as an error. In the Rust API, `TunRunner::stop` returns nothing |
 
-Nowhere (NW3) uses Nowhere 3.6.1. Morph defaults to `grade: core` and `cipher: aes`
+Concord embeds Nowhere 3.6.2 (NW3). TCP and UDP work with 3.6.0 and 3.6.1 peers when the
+Morph settings match. Morph defaults to `grade: core` and `cipher: aes`
 (AES-128-CTR); `grade: full` and `cipher: chacha` (ChaCha20-IETF) remain available. The same
 selection applies to the TCP/TLS and UDP/QUIC carriers. When Morph is enabled, the node and
 Portal must select the same grade and cipher; they do not negotiate them. Profiles omitting
