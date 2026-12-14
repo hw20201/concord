@@ -751,10 +751,8 @@ mod tests {
     }
 
     fn texts(def: &ProxyDef) -> Vec<String> {
-        crate::proxy::proxy_notes(def)
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect()
+        let ignored = def.ignored.iter().map(ToString::to_string);
+        ignored.chain(crate::proxy::proxy_notes(def)).collect()
     }
 
     fn def(value: Value) -> ProxyDef {
@@ -1006,8 +1004,8 @@ mod tests {
                 json!({"name": "w", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto",
                        "network": "ws", "ws-path": "/p", "ws-headers": {"Host": "h"}}),
                 vec![
-                    "ws-path is ignored: it was removed; write ws-opts.path",
-                    "ws-headers is ignored: it was removed; write ws-opts.headers",
+                    "ws-path is ignored: it was removed and ws-opts.path is not set, so the path is /",
+                    "ws-headers is ignored: it was removed and ws-opts.headers is not set",
                 ],
             ),
             (

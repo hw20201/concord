@@ -2,7 +2,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
 use super::types::*;
-use crate::report::Level;
 
 /// A WireGuard `dns` entry the core can use, and whether it is TCP: plain UDP, or `udp://` or `tcp://` with an
 /// address.
@@ -89,49 +88,42 @@ fn unavailable_congestion(kind: &ProxyKind) -> Option<&str> {
     name.eq_ignore_ascii_case("bbr3").then_some(name.as_str())
 }
 
-/// What the node's options say that the app should show, beyond what makes it unsupported, each with the level it is
-/// reported at.
-pub fn proxy_notes(def: &ProxyDef) -> Vec<(Level, String)> {
-    let mut out: Vec<(Level, String)> = def
-        .ignored
-        .iter()
-        .map(|note| (note.level, note.to_string()))
-        .collect();
-    if let ProxyKind::Nowhere(_) = &def.kind {
-        let bypassed: Vec<&str> = [
-            (!def.common.dialer_proxy.is_empty()).then_some("dialer-proxy"),
-            (!def.common.interface_name.is_empty()).then_some("interface-name"),
-            (def.common.routing_mark != 0).then_some("routing-mark"),
-            def.common.tfo.then_some("tfo"),
-            def.common.mptcp.then_some("mptcp"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if !bypassed.is_empty() {
-            out.push((
-                Level::Warning,
-                format!(
-                    "{} {} not applied: Nowhere dials with its own sockets",
-                    bypassed.join(", "),
-                    if bypassed.len() == 1 { "is" } else { "are" }
-                ),
-            ));
-        }
+pub(crate) fn nowhere_dial_warning(def: &ProxyDef) -> Option<String> {
+    if !matches!(def.kind, ProxyKind::Nowhere(_)) {
+        return None;
     }
+    let bypassed: Vec<&str> = [
+        (!def.common.dialer_proxy.is_empty()).then_some("dialer-proxy"),
+        (!def.common.interface_name.is_empty()).then_some("interface-name"),
+        (def.common.routing_mark != 0).then_some("routing-mark"),
+        def.common.tfo.then_some("tfo"),
+        def.common.mptcp.then_some("mptcp"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!bypassed.is_empty()).then(|| {
+        format!(
+            "{} {} not applied: Nowhere dials with its own sockets",
+            bypassed.join(", "),
+            if bypassed.len() == 1 { "is" } else { "are" }
+        )
+    })
+}
+
+/// What the node's options say that the app should show, beyond the keys it ignores and what makes
+/// it unsupported.
+pub(crate) fn proxy_notes(def: &ProxyDef) -> Vec<String> {
+    let mut out = Vec::new();
     if let Some(name) = unavailable_congestion(&def.kind) {
-        out.push((
-            Level::Info,
-            format!(
-                "ip-stack.congestion-controller {name} is not available, so cubic runs instead"
-            ),
+        out.push(format!(
+            "ip-stack.congestion-controller {name} is not available, so cubic runs instead"
         ));
     }
     for (key, value) in fingerprints(&def.kind) {
         if let Some(modern) = deprecated_fingerprint(value) {
-            out.push((
-                Level::Info,
-                format!("{key} `{value}` is deprecated and is treated as `{modern}`"),
+            out.push(format!(
+                "{key} `{value}` is deprecated and is treated as `{modern}`"
             ));
         }
     }
@@ -156,18 +148,17 @@ pub fn proxy_notes(def: &ProxyDef) -> Vec<(Level, String)> {
         .chain(cookies)
         .collect();
         if !unapplied.is_empty() {
-            out.push((
-                Level::Info,
-                format!("amnezia-wg-option {} are not applied", unapplied.join(", ")),
+            out.push(format!(
+                "amnezia-wg-option {} are not applied",
+                unapplied.join(", ")
             ));
         }
         if amnezia.random_trailers {
-            out.push((
-                Level::Info,
+            out.push(
                 "amnezia-wg-option random-trailers is applied to handshake messages only, \
                  not to transport messages"
                     .to_string(),
-            ));
+            );
         }
     }
     let remote_dns = match &def.kind {
@@ -183,12 +174,9 @@ pub fn proxy_notes(def: &ProxyDef) -> Vec<(Level, String)> {
             .map(|(index, _)| format!("dns[{index}]"))
             .collect();
         if !skipped.is_empty() && skipped.len() < dns.len() {
-            out.push((
-                Level::Info,
-                format!(
-                    "{} skipped: only plain UDP and TCP servers are used",
-                    skipped.join(", ")
-                ),
+            out.push(format!(
+                "{} skipped: only plain UDP and TCP servers are used",
+                skipped.join(", ")
             ));
         }
     }
@@ -207,9 +195,9 @@ mod tests {
             panic!("not a map")
         };
         match parse_proxy(&map, &Capabilities::full()).unwrap() {
-            ProxyParse::Ok(def) => proxy_notes(&def)
+            ProxyParse::Ok(def) => nowhere_dial_warning(&def)
                 .into_iter()
-                .map(|(_, text)| text)
+                .chain(proxy_notes(&def))
                 .collect(),
             ProxyParse::Quarantined { reason, .. } => panic!("{reason}"),
         }

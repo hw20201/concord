@@ -3,7 +3,7 @@
 //! Everything else the load report says is `info`, which only reaches the log. A code that holds
 //! both levels is told apart by its path.
 
-use concord_config::{Level, LoadOptions, load_str};
+use concord_config::{Level, LoadOptions, Platform, Profile, load_str};
 
 const NODES: &str = "\
 proxies:
@@ -11,13 +11,20 @@ proxies:
   - {name: ts, type: easytier}
 ";
 
+/// Linux, where every key mihomo acts on anywhere is acted on.
+fn load(text: &str) -> Profile {
+    let options = LoadOptions {
+        platform: Platform::Linux,
+        ..LoadOptions::default()
+    };
+    load_str(text, &options).unwrap()
+}
+
 fn levels(text: &str) -> Vec<(Level, &'static str, String)> {
-    let profile = load_str(text, &LoadOptions::default()).unwrap();
-    profile
-        .report
-        .warnings
+    load(text)
+        .warnings()
         .iter()
-        .map(|w| (w.level, w.code, w.path.clone()))
+        .map(|w| (w.level(), w.code(), w.path().to_string()))
         .collect()
 }
 
@@ -37,7 +44,7 @@ fn what_changes_where_traffic_goes_or_which_nodes_work_is_a_warning() {
          - {{name: dflt, type: select, proxies: [a, ts], default-selected: ts}}\n"
     );
     for (code, path) in [
-        ("proxy_quarantined", "proxies[1]"),
+        ("proxy_quarantined", "proxies.ts"),
         ("group_members_dropped", "proxy-groups.mixed"),
         ("group_refused", "proxy-groups.only"),
         ("group_default_ignored", "proxy-groups.dflt"),
@@ -190,23 +197,18 @@ fn what_changes_no_behaviour_is_info() {
 }
 
 #[test]
-fn an_ignored_key_that_makes_a_node_or_group_behave_differently_is_a_warning() {
+fn a_node_or_group_key_mihomo_ignores_too_is_info() {
     let ws = "proxies:\n  - {name: w, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: ws, ws-path: /x}\n";
-    assert_reported(ws, Level::Warning, "proxy_option", "proxies[0]");
+    assert_reported(ws, Level::Info, "proxy_option", "proxies[0]");
     let headers = "proxy-providers:\n  p:\n    type: inline\n    payload:\n      - {name: w, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: ws, ws-headers: {Host: h}}\n";
-    assert_reported(
-        headers,
-        Level::Warning,
-        "proxy_option",
-        "proxy-providers.p[0]",
-    );
+    assert_reported(headers, Level::Info, "proxy_option", "proxy-providers.p[0]");
     for key in ["routing-mark: 7", "interface-name: en0", "dialer-proxy: x"] {
         let text =
             format!("proxy-groups:\n  - {{name: g, type: select, proxies: [DIRECT], {key}}}\n");
         let name = key.split(':').next().unwrap();
         assert_reported(
             &text,
-            Level::Warning,
+            Level::Info,
             "not_applied",
             &format!("proxy-groups.g.{name}"),
         );
@@ -276,18 +278,17 @@ fn an_entry_hosts_skips_and_a_default_listener_option_are_info() {
     assert_reported(
         "tuic-server: {enable: true, listen: \"127.0.0.1:7900\", users: {9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68: pw}, cwnd: 4294967296}\n",
         Level::Info,
-        "out_of_range",
+        "listener_option",
         "tuic-server.cwnd",
     );
 }
 
 #[test]
 fn a_profile_with_only_info_has_no_warning() {
-    let profile = load_str(
-        "foo: bar\niptables: {enable: true}\ndns: {fake-ip-ttl: -1}\n",
-        &LoadOptions::default(),
-    )
-    .unwrap();
-    assert!(!profile.report.warnings.is_empty());
-    assert!(!profile.report.has_warnings(), "{:?}", profile.report);
+    let reported = load("foo: bar\niptables: {enable: true}\ndns: {fake-ip-ttl: -1}\n").warnings();
+    assert!(!reported.is_empty());
+    assert!(
+        reported.iter().all(|w| w.level() == Level::Info),
+        "{reported:?}"
+    );
 }

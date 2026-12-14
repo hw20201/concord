@@ -89,6 +89,43 @@ impl OutboundKind {
     pub fn is_direct(self) -> bool {
         matches!(self, OutboundKind::Direct | OutboundKind::Compatible)
     }
+
+    /// mihomo's `IsL3Protocol`: a DNS upstream's connection through such an outbound is given
+    /// an address, as the outbound would look a name up itself, maybe through that upstream.
+    pub fn is_l3(self) -> bool {
+        match self {
+            OutboundKind::Direct
+            | OutboundKind::Compatible
+            | OutboundKind::WireGuard
+            | OutboundKind::Masque
+            | OutboundKind::OpenVpn
+            | OutboundKind::Tailscale => true,
+            OutboundKind::Reject
+            | OutboundKind::RejectDrop
+            | OutboundKind::Pass
+            | OutboundKind::PassRule
+            | OutboundKind::Dns
+            | OutboundKind::Rematch
+            | OutboundKind::Shadowsocks
+            | OutboundKind::ShadowsocksR
+            | OutboundKind::Snell
+            | OutboundKind::Socks5
+            | OutboundKind::GostRelay
+            | OutboundKind::Http
+            | OutboundKind::Vmess
+            | OutboundKind::Vless
+            | OutboundKind::Trojan
+            | OutboundKind::Hysteria
+            | OutboundKind::Hysteria2
+            | OutboundKind::Tuic
+            | OutboundKind::Ssh
+            | OutboundKind::Mieru
+            | OutboundKind::AnyTls
+            | OutboundKind::ShadowQuic
+            | OutboundKind::Nowhere
+            | OutboundKind::Naive => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -523,5 +560,22 @@ impl<'a> DialCx<'a> {
     pub fn remaining(&self) -> Option<std::time::Duration> {
         self.deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutboundKind::{Compatible, Direct, Masque, OpenVpn, Tailscale, WireGuard};
+
+    #[test]
+    fn nowhere_takes_a_dns_upstream_by_name() {
+        assert!(!super::OutboundKind::Nowhere.is_l3());
+    }
+
+    #[test]
+    fn direct_and_the_tunnel_outbounds_are_l3() {
+        for kind in [Direct, Compatible, WireGuard, Masque, OpenVpn, Tailscale] {
+            assert!(kind.is_l3(), "{kind:?}");
+        }
     }
 }
