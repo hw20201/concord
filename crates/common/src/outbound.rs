@@ -122,6 +122,7 @@ impl OutboundKind {
             | OutboundKind::Mieru
             | OutboundKind::AnyTls
             | OutboundKind::ShadowQuic
+            | OutboundKind::Nowhere
             | OutboundKind::Naive => false,
         }
     }
