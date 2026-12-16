@@ -608,7 +608,9 @@ async fn tls13_echo() -> (
     tls13_echo_with_tickets(2).await
 }
 
-async fn tls13_echo_with_tickets(tickets: usize) -> (
+async fn tls13_echo_with_tickets(
+    tickets: usize,
+) -> (
     SocketAddr,
     rustls_pki_types::CertificateDer<'static>,
     concord_test_support::tap::Seen,
