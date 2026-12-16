@@ -29,20 +29,23 @@ sends, receives and echoes.
   with and without a loop that keeps the CPUs awake, and none appear on this page.
 - Linux: the figure is the ratio of the medians over rounds, with a 95% bootstrap interval. It counts as a lead or a
   deficit only when the interval excludes no change and a Mann-Whitney test gives p < 0.05; otherwise it is a tie.
-- macOS: there is no CPU pinning, so all four processes share the VM's CPUs and whole rounds move together. The ratio
-  is taken within each round and averaged, with a 95% bootstrap interval. It counts only when the interval excludes
-  no change and the difference is larger than the resolution: the smallest difference a run of Concord against
-  itself could tell from noise. Rounds disturbed by other work on the host are dropped (one `hysteria2` round).
+- macOS, SOCKS5 port: there is no CPU pinning, so all four processes share the VM's CPUs and whole rounds move
+  together. The ratio is taken within each round and averaged, with a 95% bootstrap interval. It counts only when the
+  interval excludes no change and the difference is larger than the resolution: the smallest difference a run of Concord
+  against itself could tell from noise. Rounds disturbed by other work on the host are dropped (one `hysteria2` round).
 
 ## Setup
 
 - Concord: a pre-release build of 0.1.0. The Linux and macOS builds differ on the measured paths only in zeroing
   cipher keys when they are freed. Changes to the data path made after these runs are not measured on this page. Later
-  sections note where a newer pre-release build of 0.1.0 was measured.
+  sections note where a newer pre-release build of 0.1.0 was measured, and where a cell was measured again on a later
+  build against the same reference.
 - mihomo: `v1.19.33`, built from upstream with `CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ldflags '-s -w'`.
 - `sing-box` (Linux TUN): `v1.15.0-alpha.13`, built from upstream with `CGO_ENABLED=0 go build -trimpath -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=1.15.0-alpha.13' -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -buildid=" -tags "with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale,with_ccm,with_ocm,with_cloudflared,with_naive_outbound,with_usbip,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0,with_purego" ./cmd/sing-box`.
+- `sing-box` (macOS and Windows TUN): `v1.15.0-alpha.17`, built the same way with that version number, with Go 1.27.4.
 - Linux: an Ubuntu 26.04 arm64 VM with 8 vCPUs, 7.2 GiB and kernel 7.0, on an Apple M4 Pro.
-- macOS: a macOS 27.2 arm64 VM with 4 vCPUs and 6 GiB, on the same machine.
+- macOS, SOCKS5 port: a macOS 27.2 arm64 VM with 4 vCPUs and 6 GiB, on the same machine. The TUN section gives its own
+  VM.
 
 Absolute numbers depend on the machine and are not given; compare ratios only within one platform.
 
@@ -180,6 +183,82 @@ marks a metric whose run of Concord against itself varied too much between round
 | UDP, round-trip p99 | -19.4% | -25.4% | -21.5% | | -32.8% | 19.4% / 15.7% |
 | Peak memory during download | -72.8% | -70.4% | -69.6% | -55.8% | -66.4% | |
 
+### TUN
+
+macOS TUN is measured against `sing-box` `v1.15.0-alpha.17` (`sing-tun` `95b95fdbf4fc`) on its default Go TUN stack at
+MTU 1500, with pre-release builds of Concord 0.1.0 from December 10–11, 2026. The core and the load run in a macOS 27.2
+arm64 VM with 8 vCPUs and 8 GiB; the origin and the proxy server (mihomo `v1.19.33`) run on the host, an Apple M4 Pro,
+across the VM's network. `direct` has no proxy server; the other two columns reach it with Shadowsocks 2022
+(`2022-blake3-aes-128-gcm`) or SOCKS5. Download and upload are one TCP flow at full speed, request/response is 64 bytes
+each way on one connection, and UDP is an echo of 1,200-byte datagrams with 64 in flight.
+
+Each trial starts a fresh core and measures 5 s after 2 s of warm-up, and the two cores alternate which goes first.
+There are six rounds for `direct` (five, of 10 s each, for its request/response), three through the proxy server and
+eight for UDP through it. Each figure is the median over rounds of the ratio within the round, with a 95% bootstrap
+interval; over three rounds that interval is the range of the three. It counts as a lead or a deficit only when the
+interval excludes no change and the difference is over 5% for `direct`, or over 10% through the proxy server;
+otherwise it is a tie. CPU is the core process's own. Positive figures on CPU or latency rows mean Concord is slower or
+uses more CPU than `sing-box`.
+
+SOCKS5 UDP CPU was measured again with a pre-release build of 0.1.0 from December 12, 2026, after Concord began
+receiving relayed datagrams in batches (`recvmsg_x`), against the same `sing-box` build, proxy server and VM, over eight
+rounds: -6.3% [-10.2%, -4.8%], a tie under the 10% margin. The first run gave +10.2% [+8.9%, +11.2%] (trails). Against
+the build just before it, the change used 15.1% [13.8%, 16.0%] less CPU per GB on that cell and moved the median UDP CPU
+on `direct` and Shadowsocks 2022 by less than 5%.
+
+| Metric | `direct` | Shadowsocks 2022 | SOCKS5 |
+|---|---|---|---|
+| Download, Gbit/s | tie (-2.8%) | tie (-4.9%) | tie (+1.8%) |
+| Download, core CPU per GB | tie (+3.6%) | tie (+4.0%) | tie (-6.5%) |
+| Upload, Gbit/s | tie (+1.7%) | tie (+0.8%) | tie (+2.3%) |
+| Upload, core CPU per GB | -8.2% [-8.9%, -6.6%] | -15.3% [-17.5%, -14.7%] | tie (-8.3%) |
+| Request/response, transactions/s | tie (-0.8%) | +30.3% [+28.6%, +30.7%] | tie (+2.0%) |
+| Request/response, core CPU per transaction | tie (-1.3%) | -36.7% [-36.7%, -36.4%] | tie (+4.9%) |
+| Request/response, p50 latency | tie (+0.2%) | -23.5% [-23.6%, -23.2%] | tie (-0.4%) |
+| Request/response, p99 latency | tie (-0.4%) | -17.6% [-17.7%, -17.3%] | tie (+1.0%) |
+| UDP, Mbit/s | tie (-2.7%) | tie (+1.5%) | tie (+0.1%) |
+| UDP, core CPU per GB | tie (-1.5%) | -42.0% [-42.4%, -41.2%] | tie (-6.3%) |
+| UDP, round-trip p99 | tie (+3.1%) | tie (+2.0%) | tie (+3.1%) |
+| Peak memory across workloads | -47.0% to -62.6% | -46.9% to -65.0% | -45.4% to -62.9% |
+
+## Windows
+
+Windows is measured in a Windows 11 ARM64 virtual machine (build 10.0.26300, 6 vCPUs, 8 GiB) on an Apple M4 Pro, not
+on a native Windows machine.
+
+### TUN
+
+TUN is measured against `sing-box` `v1.15.0-alpha.17` (`sing-tun` `95b95fdbf4fc`) on its default Go TUN stack at MTU
+1500 over `wintun`, with pre-release builds of Concord 0.1.0 from December 11, 2026. The core and the load run in the
+VM; the origin and the proxy server (mihomo `v1.19.33`) run on the host, across the VM's network. The columns and
+workloads are those of macOS TUN above.
+
+In the first run each cell has five rounds. Each trial starts a fresh core and measures 5 s after 2 s of warm-up, and
+the two cores alternate which goes first. Each figure is the median over rounds of the ratio within the round, with a
+95% bootstrap interval. It counts as a lead or a deficit only when the interval excludes no change and the difference is
+over 5% for `direct`, or over 10% through the proxy server; otherwise it is a tie. CPU is the core process's own, which
+leaves out what the `wintun` driver spends in system threads. Positive figures on CPU or latency rows mean Concord is
+slower or uses more CPU than `sing-box`. Results swing widely from round to round in this VM, so some large differences
+between the medians are still ties. UDP Mbit/s and CPU on `direct` and SOCKS5 were measured again with a pre-release
+build of 0.1.0 from December 12, 2026, against the same `sing-box` build, VM and host-side servers, over 28 rounds each.
+The first run, over five rounds, gave `direct` -8.1% [-14.6%, -4.2%] Mbit/s and +20.7% [+6.4%, +28.0%] CPU per GB, and
+SOCKS5 a tie (+0.1%) and +16.6% [+13.8%, +27.7%].
+
+| Metric | `direct` | Shadowsocks 2022 | SOCKS5 |
+|---|---|---|---|
+| Download, Gbit/s | tie (+8.5%) | tie (+6.6%) | tie (-1.9%) |
+| Download, core CPU per GB | tie (-2.6%) | tie (+4.3%) | tie (-24.0%) |
+| Upload, Gbit/s | tie (-5.5%) | tie (-3.2%) | tie (-5.1%) |
+| Upload, core CPU per GB | -33.1% [-40.1%, -22.0%] | tie (-11.3%) | -36.1% [-53.4%, -12.4%] |
+| Request/response, transactions/s | tie (+23.9%) | tie (+5.8%) | tie (+48.2%) |
+| Request/response, core CPU per transaction | tie (-0.7%) | -18.3% [-44.2%, -14.6%] | tie (-5.9%) |
+| Request/response, p50 latency | tie (-24.3%) | tie (-0.3%) | tie (-34.7%) |
+| Request/response, p99 latency | tie (-17.6%) | tie (-7.3%) | tie (-17.0%) |
+| UDP, Mbit/s | tie (-4.6%) | tie (-2.0%) | tie (+1.0%) |
+| UDP, core CPU per GB | +18.8% [+4.1%, +30.3%] (trails) | -39.4% [-46.0%, -29.7%] | +19.6% [+11.5%, +25.8%] (trails) |
+| UDP, round-trip p99 | tie (-0.2%) | tie (-3.3%) | tie (-5.7%) |
+| Peak memory across workloads | -68.9% to -75.9% | -64.0% to -75.1% | -69.0% to -74.9% |
+
 ## Android
 
 Concord inside an Android host app, against the same app on its Go core (a mihomo fork), on a phone with a Qualcomm
@@ -235,26 +314,31 @@ CPU per transaction; `tuic` -25.0% download, -45.8% upload, -26.8% four flows, -
 `wireguard` -45.0% download, -11.2% upload, -36.5% four flows, -20.8% UDP and -40.1% per transaction. Peak memory
 against SFA was -45.1% to -54.7% across the three protocols.
 
-**A link that loads the core.** The Android emulator (arm64, API 34, 4 vCPUs, 4 GiB, on an Apple M4 Pro) runs the
-origin and a SOCKS5 relay (the sing-box command-line client) inside itself, so no traffic leaves it and the apps,
-not a link, set the rate. The host app on Concord is compared with SFA, the sing-box app, on its default TUN stack
-(sing-tun's Go stack). Each app sends the bench's load to the relay through its own VPN at the same MTU, one flow per
-workload and four for "four flows". Each app ran five rounds of 10 s, each in a fresh process with the order rotating,
-in one emulator session per MTU. CPU is the app process's own CPU time; figures are judged as on Linux.
+**A link that loads the core.** The Android emulator (arm64, API 34, 4 vCPUs, 4 GiB, on an Apple M4 Pro) runs the origin
+and a SOCKS5 relay (the sing-box command-line client) inside itself, so no traffic leaves it and the apps, not a link,
+set the rate. The host app on Concord is compared with SFA, the sing-box app, on its default TUN stack (sing-tun's Go
+stack). Each app sends the bench's load to the relay through its own VPN at the same MTU, one flow per workload and four
+for "four flows". In the first session each app ran five rounds of 10 s, each in a fresh process with the order
+rotating, in one emulator session per MTU. CPU is the app process's own CPU time; figures are judged as on Linux.
 
 | Metric | MTU 1500 | MTU 9000 |
 |---|---|---|
-| Download, Gbit/s | +18.6% | tie (-2.8%) |
-| Download, CPU per GB | -18.6% | tie (+2.2%) |
-| Upload, Gbit/s | +17.8% | tie (-12.7%) |
-| Upload, CPU per GB | -13.2% | tie (-15.8%) |
+| Download, Gbit/s | +18.6% | tie (+1.8%) |
+| Download, CPU per GB | -18.6% | -3.7% [-12%, -2%] |
+| Upload, Gbit/s | +17.8% | tie (-3.7%) |
+| Upload, CPU per GB | -13.2% | -23.2% [-28%, -19%] |
 | Four flows, Gbit/s | +30.5% | tie (+0.7%) |
 | Four flows, CPU per GB | -25.4% | tie (-2.4%) |
 | Peak memory | -40% to -45% | -43% to -46% |
 
-Fairness among the four flows is 1.000 in both apps. In this setup the TUN queue drops about one packet per MB of upload,
-so upload exercises out-of-order reassembly; before reassembly stopped copying a whole out-of-order range for
-each segment, Concord's upload at MTU 1500 was 17% below SFA's at 29% more CPU per GB.
+At MTU 9000, download and upload were measured again on December 11, 2026, with a pre-release build of 0.1.0 from that
+day against SFA `v1.15.0-alpha.13`, on the same emulator, relay and MTU: eight rounds that rotate Concord, a second copy
+of the same Concord app and SFA, each in a fresh process. The two Concord copies differed by +1.3% [-5%, +7%] in upload
+rate, the setup's own noise; the CPU leads have Mann-Whitney p = 0.005 (download) and p < 0.001 (upload). The first
+session gave -2.8% and -12.7% for the rates and +2.2% and -15.8% for CPU per GB. Fairness among the four flows is 1.000
+in both apps. In this setup the TUN queue drops about one packet per MB of upload, so upload exercises out-of-order
+reassembly; before reassembly stopped copying a whole out-of-order range for each segment, Concord's upload at MTU 1500
+was 17% below SFA's at 29% more CPU per GB.
 
 ## Tailscale Node Connections
 
@@ -284,8 +368,9 @@ call finds a goroutine waiting, so calling only when one waits would save none o
 
 ## Not Covered Yet
 
-- Windows, apart from the Tailscale node connections above.
-- TUN on macOS: macOS results are through the SOCKS5 port; Linux TUN covers `direct` only.
+- Windows, apart from TUN and the Tailscale node connections above.
+- TUN: on Linux anything but `direct`; on macOS and Windows several flows at once, new connections, UDP
+  request/response, the proxy server's CPU, and proxy protocols other than Shadowsocks 2022 and SOCKS5.
 - The other protocols and workloads (several flows at once on the SOCKS5 set, idle connections, large profiles), and
   links with added delay or loss.
 - On Android: proxy protocols other than `hysteria2`, `tuic` and `wireguard`, new connections, and a link that loads
@@ -318,3 +403,47 @@ arm runs as a diagnostic arm while `sing-box` remains the reference. `xtask benc
 release and writes the run to `target/bench/runs/<time>/`: `report.md` gives each metric's median and Concord's ratio
 to the reference with its interval, and `results.json` holds every trial. Run nothing else on the machine while it
 measures.
+
+For macOS or Windows TUN, build `concord` and `concord-bench` in release
+(`cargo build --release --locked -p concord-desktop -p bench`) and build `sing-box` `v1.15.0-alpha.17` with Go 1.27.4
+and the flags above. Start the core under test with its TUN on, as root or as administrator, with this profile for
+Concord:
+
+```yaml
+tun: {enable: true, stack: system, auto-route: true, auto-detect-interface: true, mtu: 1500}
+dns: {enable: false}
+ipv6: false
+log-level: error
+find-process-mode: off
+rules: ["MATCH,DIRECT"]
+```
+
+or this configuration for `sing-box`:
+
+```json
+{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "tun", "mtu": 1500, "address": ["172.19.0.1/30"], "auto_route": true}],
+  "outbounds": [{"type": "direct", "tag": "out"}],
+  "route": {"auto_detect_interface": true, "final": "out"}
+}
+```
+
+For the other two columns, make the proxy server the only outbound in each: a node under `proxies` named by the `MATCH`
+rule for Concord, a `shadowsocks` or `socks` outbound for `sing-box`. Then measure one workload of the running core
+against an origin on another machine:
+
+```sh
+# On the other machine:
+concord-bench origin --bind <its address> --base-port 47000
+# Beside the core, as root or as administrator:
+concord-bench run --attach concord=pid:<core's pid> --via tun --origin <that address>:47000 \
+  --workloads tcp-down --rounds 1 --duration 5 --warmup 2 --out <dir>
+```
+
+The workloads are `tcp-down`, `tcp-up`, `tcp-rr` and `udp-stream`; `direct` `tcp-rr` on macOS ran with `--duration 10`.
+A trial is one such run against a freshly started core, and a round is one trial of each core; `results.json` in
+`<dir>` holds the trial's figures. For each figure, divide Concord's value by `sing-box`'s within each round and take
+the median of those ratios; its 95% interval runs from the 2.5th to the 97.5th percentile of the medians of 10,000
+resamples of the rounds, drawn with replacement. Peak memory (`peak_mib`) is instead the ratio of the two cores'
+medians.

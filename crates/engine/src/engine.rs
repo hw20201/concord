@@ -52,7 +52,6 @@ mod lifecycle;
 mod lifecycle_tests;
 #[cfg(test)]
 mod mesh_tests;
-#[cfg_attr(not(feature = "mitm"), path = "engine/mitm_disabled.rs")]
 mod mitm;
 mod providers;
 mod proxies;
@@ -70,10 +69,9 @@ mod views;
 
 pub use commit::LifeTicket;
 pub(crate) use commit::{Claim, Lifetime};
-pub use mitm::MitmService;
-#[cfg(feature = "mitm")]
 pub use mitm::{
-    ConnectionExchanges, FailureReason, FetchFailure, ModuleStatus, ResourceState, ResourceStatus,
+    ConnectionExchanges, FailureReason, FetchFailure, MitmService, ModuleStatus, ResourceState,
+    ResourceStatus,
 };
 pub use providers::Providers;
 pub(crate) use update::same_home;
@@ -118,7 +116,7 @@ pub struct SetupRequest {
 /// of one it rejected.
 struct Candidate {
     built: apply::Built,
-    limits: mitm::ResolvedLimits,
+    limits: concord_mitm::Limits,
     save: Option<Vec<u8>>,
     rejected: Option<Failure>,
 }
@@ -171,7 +169,7 @@ pub struct Engine {
     tun_config: StdMutex<Option<(TunConfig, Option<Prefix>, bool)>>,
     dns_server: AsyncMutex<Option<DnsServer>>,
     faults: Faults,
-    warnings: ArcSwap<Vec<WarningView>>,
+    warnings: ArcSwap<ConfigWarnings>,
     runtime_settings: StdMutex<RuntimeSettings>,
     dns_update_seq: AtomicU64,
     pub(crate) mitm: Arc<MitmService>,
@@ -289,7 +287,6 @@ impl Engine {
             table.clone(),
             fetcher.clone(),
             ordered_events.clone(),
-            config.android,
         ));
         let lifetime = Arc::<Lifetime>::default();
         let pressure = Arc::new(PressureArbiter::new(
@@ -321,6 +318,7 @@ impl Engine {
             events,
             fetcher,
             rule_providers: ArcSwapOption::empty(),
+            dns_endpoint: Arc::default(),
             fake_ip_store: Arc::default(),
             android: config.android,
             proxy_tasks,
@@ -342,7 +340,7 @@ impl Engine {
             tun_config: StdMutex::new(None),
             dns_server: AsyncMutex::new(None),
             faults: Faults::default(),
-            warnings: ArcSwap::from_pointee(Vec::new()),
+            warnings: ArcSwap::default(),
             runtime_settings: StdMutex::default(),
             dns_update_seq: AtomicU64::new(0),
             mitm,
@@ -561,7 +559,8 @@ impl Engine {
         let host_credential = host_credential.filter(|_| rejected.is_none());
         built.applied.inbound_tls = reconcile::InboundTls::from_trust(built.trust.clone());
         if !standalone {
-            crate::views::host_owns_controller(&mut built.applied.general, &mut built.warnings);
+            let settled = &mut built.warnings.settled;
+            crate::views::host_owns_controller(&mut built.applied.general, settled);
         }
         #[cfg(test)]
         self.pause_after_setup_read().await;
@@ -578,7 +577,7 @@ impl Engine {
             .await?;
 
         let engine = Arc::clone(self);
-        let returned = built.warnings.clone();
+        let returned = built.warnings.read();
         self.hand_over(async move {
             let committed = Arc::clone(&engine)
                 .commit_prepared_setup(
@@ -646,7 +645,7 @@ impl Engine {
         built.restore_selections = false;
         Ok(Candidate {
             built,
-            limits: self.mitm.default_limits(),
+            limits: concord_mitm::Limits::defaults(),
             save: None,
             rejected: Some(Failure::config_rejected(err)),
         })

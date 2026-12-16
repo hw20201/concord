@@ -34,12 +34,12 @@ pub use rules::{
     parse_map_local, parse_url_rewrite,
 };
 pub use script::{
-    EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, ScriptDef, ScriptKind,
-    parse_script,
+    EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, ScriptBodyMode, ScriptDef,
+    ScriptKind, parse_script,
 };
 
 use crate::Map;
-use crate::report::LoadReport;
+use crate::report::{Cause, LoadReport};
 use text::quote;
 
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -443,7 +443,7 @@ pub(crate) fn load(
         Ok(section) => section,
         Err(err) => {
             report.warn(
-                "mitm_section",
+                Cause::MitmSection,
                 "mitm",
                 format!("the section cannot be read: {err}"),
             );
@@ -460,7 +460,7 @@ pub(crate) fn load(
                 .map(|number| format!("line {number}: "))
                 .unwrap_or_default();
             report.warn(
-                "mitm_line",
+                Cause::MitmLine,
                 format!("mitm.{}[{}]", line.list, line.index),
                 format!("{at}{}: {}", quote(line.text), line.error),
             );
@@ -477,18 +477,34 @@ mod tests {
     fn mitm_warnings(profile: &str) -> Vec<(String, String, String)> {
         let profile = load_str(profile, &LoadOptions::default()).unwrap();
         profile
-            .report
-            .warnings
+            .warnings()
             .iter()
-            .filter(|warning| warning.path.starts_with("mitm"))
+            .filter(|warning| warning.path().starts_with("mitm"))
             .map(|warning| {
                 (
-                    warning.code.to_string(),
-                    warning.path.clone(),
-                    warning.message.clone(),
+                    warning.code().to_string(),
+                    warning.path().to_string(),
+                    warning.message().to_string(),
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_bad_script_line_reports_the_quoted_input() {
+        let line = "x = type=network-changed,script-path=https://alice:secret@cdn.test:8443/private?key=value#fragment";
+        let warnings = mitm_warnings(&format!(
+            "mitm:\n  enable: true\n  script:\n    - '{line}'\n"
+        ));
+        assert_eq!(warnings.len(), 1);
+        let (_, key, message) = &warnings[0];
+        assert_eq!(key, "mitm.script[0]");
+        assert!(message.contains("line 4:"), "{message}");
+        assert!(message.contains(&format!("\"{line}\"")), "{message}");
+        assert!(
+            message.contains("network-changed scripts are not supported"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -547,9 +563,9 @@ mitm:
         )
         .unwrap();
         assert!(!profile.mitm.enable);
-        assert_eq!(profile.report.warnings.len(), 1);
-        assert_eq!(profile.report.warnings[0].code, "mitm_section");
-        assert_eq!(profile.report.warnings[0].path, "mitm");
+        assert_eq!(profile.warnings().len(), 1);
+        assert_eq!(profile.warnings()[0].code(), "mitm_section");
+        assert_eq!(profile.warnings()[0].path(), "mitm");
     }
 
     #[test]

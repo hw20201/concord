@@ -1,9 +1,4 @@
-//! `warning` is for what changes behaviour: where traffic goes, whether a node or a group works,
-//! how DNS resolves, what the TUN captures, whether an inbound starts, whether MITM rules apply.
-//! Everything else the load report says is `info`, which only reaches the log. A code that holds
-//! both levels is told apart by its path.
-
-use concord_config::{Level, LoadOptions, load_str};
+use concord_config::{Level, LoadOptions, Platform, Profile, load_str};
 
 const NODES: &str = "\
 proxies:
@@ -11,13 +6,20 @@ proxies:
   - {name: ts, type: easytier}
 ";
 
+/// Linux, where every key mihomo acts on anywhere is acted on.
+fn load(text: &str) -> Profile {
+    let options = LoadOptions {
+        platform: Platform::Linux,
+        ..LoadOptions::default()
+    };
+    load_str(text, &options).unwrap()
+}
+
 fn levels(text: &str) -> Vec<(Level, &'static str, String)> {
-    let profile = load_str(text, &LoadOptions::default()).unwrap();
-    profile
-        .report
-        .warnings
+    load(text)
+        .warnings()
         .iter()
-        .map(|w| (w.level, w.code, w.path.clone()))
+        .map(|w| (w.level(), w.code(), w.path().to_string()))
         .collect()
 }
 
@@ -37,7 +39,7 @@ fn what_changes_where_traffic_goes_or_which_nodes_work_is_a_warning() {
          - {{name: dflt, type: select, proxies: [a, ts], default-selected: ts}}\n"
     );
     for (code, path) in [
-        ("proxy_quarantined", "proxies[1]"),
+        ("proxy_quarantined", "proxies.ts"),
         ("group_members_dropped", "proxy-groups.mixed"),
         ("group_refused", "proxy-groups.only"),
         ("group_default_ignored", "proxy-groups.dflt"),
@@ -85,7 +87,8 @@ fn what_changes_how_dns_resolves_is_a_warning() {
 
 #[test]
 fn only_a_tun_key_that_moves_the_capture_scope_is_a_warning() {
-    let text = "tun:\n  enable: true\n  exclude-uid-range: ['1:2']\n  route-address-set: [x]\n  \
+    let text = "tun:\n  enable: true\n  exclude-uid-range: ['1:2']\n  auto-redirect: true\n  \
+                route-address-set: [x]\n  \
                 include-package: [a.b]\n  exclude-package: [c.d]\n  include-android-user: [0]\n  \
                 dns-mode: fake\n";
     for path in ["tun.exclude-uid-range", "tun.route-address-set"] {
@@ -121,12 +124,6 @@ fn an_inbound_that_does_not_start_is_a_warning() {
         "out_of_range",
         "socks-port",
     );
-}
-
-#[test]
-fn a_listener_that_serves_without_the_tls_it_asks_for_is_a_warning() {
-    let text = "listeners:\n  - {name: in, type: http, port: 7000, certificate: cert.pem}\n";
-    assert_reported(text, Level::Warning, "listener_option", "listeners[0]");
 }
 
 #[test]
@@ -190,23 +187,18 @@ fn what_changes_no_behaviour_is_info() {
 }
 
 #[test]
-fn an_ignored_key_that_makes_a_node_or_group_behave_differently_is_a_warning() {
+fn a_node_or_group_key_mihomo_ignores_too_is_info() {
     let ws = "proxies:\n  - {name: w, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: ws, ws-path: /x}\n";
-    assert_reported(ws, Level::Warning, "proxy_option", "proxies[0]");
+    assert_reported(ws, Level::Info, "proxy_option", "proxies[0]");
     let headers = "proxy-providers:\n  p:\n    type: inline\n    payload:\n      - {name: w, type: vmess, server: x, port: 1, uuid: u, cipher: auto, network: ws, ws-headers: {Host: h}}\n";
-    assert_reported(
-        headers,
-        Level::Warning,
-        "proxy_option",
-        "proxy-providers.p[0]",
-    );
+    assert_reported(headers, Level::Info, "proxy_option", "proxy-providers.p[0]");
     for key in ["routing-mark: 7", "interface-name: en0", "dialer-proxy: x"] {
         let text =
             format!("proxy-groups:\n  - {{name: g, type: select, proxies: [DIRECT], {key}}}\n");
         let name = key.split(':').next().unwrap();
         assert_reported(
             &text,
-            Level::Warning,
+            Level::Info,
             "not_applied",
             &format!("proxy-groups.g.{name}"),
         );
@@ -236,17 +228,17 @@ fn a_node_option_read_differently_in_a_provider_is_info() {
 }
 
 #[test]
-fn a_tun_key_that_moves_the_address_or_the_redirect_is_a_warning() {
+fn tun_address_keys_warn_and_redirect_is_info() {
     let text = "tun:\n  enable: true\n  inet6-address: ['fdfe::1/126']\n  auto-redirect: true\n  \
                 loopback-address: ['10.7.0.1']\n  auto-redirect-input-mark: 1\n  iproute2-table-index: 9\n";
-    for path in [
-        "tun.inet6-address",
-        "tun.auto-redirect",
-        "tun.loopback-address",
-    ] {
+    for path in ["tun.inet6-address", "tun.loopback-address"] {
         assert_reported(text, Level::Warning, "unsupported_key", path);
     }
-    for path in ["tun.auto-redirect-input-mark", "tun.iproute2-table-index"] {
+    for path in [
+        "tun.auto-redirect",
+        "tun.auto-redirect-input-mark",
+        "tun.iproute2-table-index",
+    ] {
         assert_reported(text, Level::Info, "unsupported_key", path);
     }
 }
@@ -276,18 +268,149 @@ fn an_entry_hosts_skips_and_a_default_listener_option_are_info() {
     assert_reported(
         "tuic-server: {enable: true, listen: \"127.0.0.1:7900\", users: {9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68: pw}, cwnd: 4294967296}\n",
         Level::Info,
-        "out_of_range",
+        "listener_option",
         "tuic-server.cwnd",
     );
 }
 
 #[test]
 fn a_profile_with_only_info_has_no_warning() {
-    let profile = load_str(
-        "foo: bar\niptables: {enable: true}\ndns: {fake-ip-ttl: -1}\n",
-        &LoadOptions::default(),
+    let reported = load("foo: bar\niptables: {enable: true}\ndns: {fake-ip-ttl: -1}\n").warnings();
+    assert!(!reported.is_empty());
+    assert!(
+        reported.iter().all(|w| w.level() == Level::Info),
+        "{reported:?}"
+    );
+}
+
+#[test]
+fn unknown_entry_keys_report_once_without_values_or_changes_to_selection() {
+    let text = "
+proxies:
+  - {name: a, type: direct, Dialer_Prox: hidden-value}
+proxy-groups:
+  - {name: pick, type: select, proxies: [a], use: [p], filte: hidden-value}
+proxy-providers:
+  p:
+    type: inline
+    filte: hidden-value
+    payload:
+      - {name: b, type: direct, udpp: hidden-value}
+rule-providers:
+  r: {type: inline, behavior: domain, payload: [a.test], intervall: hidden-value}
+rules: ['MATCH,pick']
+";
+    let profile = load(text);
+    let mut clean = text.replace("    filte: hidden-value\n", "");
+    for key in ["Dialer_Prox", "filte", "udpp", "intervall"] {
+        clean = clean.replace(&format!(", {key}: hidden-value"), "");
+    }
+    let baseline = load(&clean);
+    assert_eq!(profile.groups[0].proxies, baseline.groups[0].proxies);
+    assert_eq!(
+        profile.groups[0].use_providers,
+        baseline.groups[0].use_providers
+    );
+    let candidate = serde_json::json!({"name":"n", "type":"direct"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let selected = |p: &Profile| {
+        p.proxy_providers[0]
+            .select_proxies(vec![candidate.clone()])
+            .unwrap()
+    };
+    assert_eq!(selected(&profile), selected(&baseline));
+    assert_eq!(
+        profile.rule_providers[0].source,
+        baseline.rule_providers[0].source
+    );
+    let warnings = profile.warnings();
+    assert_eq!(warnings.len(), 5, "{warnings:?}");
+    for (path, key, node) in [
+        ("proxies[0]", "Dialer_Prox", Some("a")),
+        ("proxy-providers.p[0]", "udpp", Some("b")),
+        ("proxy-groups.pick.filte", "filte", None),
+        ("proxy-providers.p.filte", "filte", None),
+        ("rule-providers.r.intervall", "intervall", None),
+    ] {
+        let notice = warnings.iter().find(|w| w.path() == path).unwrap();
+        assert_eq!(notice.level(), Level::Info);
+        assert_eq!(
+            notice.code(),
+            if node.is_some() {
+                "proxy_option"
+            } else {
+                "unknown_key"
+            }
+        );
+        assert_eq!(notice.key(), Some(key));
+        assert_eq!(notice.subject().map(|s| s.name.as_str()), node);
+        assert!(!notice.message().contains("hidden-value"));
+    }
+}
+
+#[test]
+fn unknown_entry_keys_skip_folded_aliases_templates_and_inactive_fields() {
+    let text = "
+shared: &shared
+  type: vmess
+  server: a.test
+  port: 443
+  uuid: u
+  cipher: auto
+  WS_Opts: malformed-but-inactive
+  Mekya_Opts: []
+  mkcp-opts: malformed-but-inactive
+proxies:
+  - {<<: *shared, name: a, IP_VERSION: dual, ip-version: ipv4}
+  - {name: wg, type: wireguard, private-key: k, ip: 10.0.0.1, port: [], peers: [{server: b.test, port: 1, public-key: p, allowed-ips: [0.0.0.0/0]}]}
+proxy-groups:
+  - {name: pick, type: select, include-all: true, include-all-proxies: [], tolerance: []}
+proxy-providers:
+  p:
+    Type: inline
+    url: []
+    override: {up: 5, udp-over-tcp: true, skip-cert-verify: true}
+    payload: [{name: b, type: direct}]
+rule-providers:
+  r: {type: inline, behavior: domain, header: [], payload: [a.test]}
+";
+    let warnings = load(text).warnings();
+    assert!(
+        warnings
+            .iter()
+            .all(|w| !w.message().contains("unknown key")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn only_vmess_recognizes_its_inactive_mekya_and_mkcp_options() {
+    let warnings = load(
+        "
+proxies:
+  - {name: v, type: vmess, server: a.test, port: 443, uuid: u, cipher: auto, network: tcp, mekya-opts: {}, mkcp-opts: {}, mkcp-opt: typo}
+  - {name: other, type: vless, server: a.test, port: 443, uuid: u, mekya-opts: {}, mkcp-opts: {}}
+proxy-providers:
+  sub:
+    type: inline
+    payload:
+      - {name: n, type: vmess, server: a.test, port: 443, uuid: u, cipher: auto, network: ws, mekya-opts: [], mkcp-opts: []}
+",
     )
-    .unwrap();
-    assert!(!profile.report.warnings.is_empty());
-    assert!(!profile.report.has_warnings(), "{:?}", profile.report);
+    .warnings();
+    let unknown: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.message().contains("unknown key"))
+        .map(|w| (w.path(), w.key()))
+        .collect();
+    assert_eq!(
+        unknown,
+        [
+            ("proxies[0]", Some("mkcp-opt")),
+            ("proxies[1]", Some("mekya-opts")),
+            ("proxies[1]", Some("mkcp-opts")),
+        ]
+    );
 }

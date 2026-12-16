@@ -2,11 +2,10 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use concord_common::cidr::IpCidrSet;
 use concord_common::{
-    BoxStream, FlowHandler, FlowMeta, IcmpAnswer, Initiator, Origin, SockOpts, Tasks, UdpFlow,
-    UdpPayload, UdpReply,
+    BoxStream, FlowHandler, FlowMeta, IcmpAnswer, Origin, SockOpts, Tasks, UdpFlow, UdpPayload,
+    UdpReply,
 };
 use concord_config::net::IpCidr;
 use concord_config::tun::TunConfig;
@@ -15,8 +14,8 @@ use concord_platform::Platform;
 #[cfg(unix)]
 use concord_tun::StartError;
 use concord_tun::{
-    Congestion, DeviceSource, DnsHijack, HandlerSink, IdRange, Prefix, SelfExclusion, Starting,
-    TunDeps, TunOptions, TunRunner,
+    Congestion, DeviceSource, HandlerSink, IdRange, Prefix, SelfExclusion, Starting, TunDeps,
+    TunOptions, TunRunner,
 };
 use concord_tunnel::Tunnel;
 
@@ -26,9 +25,6 @@ use crate::error::Failure;
 const DEFAULT_MTU: u32 = 9000;
 const DEFAULT_INET4: &str = "198.18.0.1/30";
 const DEFAULT_INET6: &str = "fdfe:dcba:9876::1/126";
-
-/// What the TUN device asks of DNS, against whichever config is in force.
-struct TunnelDns(Tunnel);
 
 /// mihomo's order: the core's dials bind past the device before its routes go in, and follow
 /// the routing table again only once the routes are gone. Sessions and resolver connections
@@ -58,19 +54,6 @@ impl SelfExclusion for KeepOffDevice {
     fn release(&self) {
         self.sockets.set_auto_detect_interface(false);
         self.platform.set_excluded_interfaces(Vec::new());
-    }
-}
-
-#[async_trait]
-impl DnsHijack for TunnelDns {
-    async fn answer(&self, query: &[u8]) -> Option<Vec<u8>> {
-        let runtime = self.0.runtime()?;
-        runtime.dns.handle_query_udp(query, Initiator::App).await
-    }
-
-    async fn answer_stream(&self, query: &[u8]) -> Option<Vec<u8>> {
-        let runtime = self.0.runtime()?;
-        runtime.dns.handle_query(query, Initiator::App).await
     }
 }
 
@@ -152,6 +135,15 @@ pub(crate) fn inet4_of(fake_ip_range: Option<IpCidr>) -> Option<Prefix> {
         Some(range) => Prefix::new(range.addr, 30),
         None => Prefix::parse(DEFAULT_INET4),
     }
+}
+
+/// A TUN address on a host without IPv6 fails the whole start. Windows keeps `::1` with IPv6
+/// disabled, so loopback does not count there; elsewhere `::1` alone can be a host with no link
+/// up, which gets IPv6 later. A link-local address counts for the same reason.
+pub(crate) fn host_has_ipv6(addrs: &[IpAddr]) -> bool {
+    addrs
+        .iter()
+        .any(|ip| ip.is_ipv6() && !(cfg!(windows) && ip.is_loopback()))
 }
 
 pub(crate) fn options_of(config: &TunConfig, inet4: Option<Prefix>, ipv6: bool) -> TunOptions {
@@ -264,7 +256,7 @@ pub(crate) fn start_runner(
                 &options.inbound_name,
                 tasks.clone(),
             )),
-            dns: Some(Arc::new(TunnelDns(tunnel.clone()))),
+            dns: Some(tunnel.live_dns()),
             congestion,
             exclusion,
             tasks,
@@ -394,6 +386,18 @@ mod tests {
             Prefix::parse(DEFAULT_INET6).into_iter().collect::<Vec<_>>()
         );
         assert!(options_of(&config, None, false).inet6_address.is_empty());
+    }
+
+    #[test]
+    fn the_v6_address_needs_ipv6_on_the_host() {
+        let on = |list: &[&str]| {
+            let addrs: Vec<IpAddr> = list.iter().map(|ip| ip.parse().unwrap()).collect();
+            host_has_ipv6(&addrs)
+        };
+        assert!(!on(&["127.0.0.1", "192.168.1.2"]));
+        assert_eq!(on(&["127.0.0.1", "::1"]), !cfg!(windows));
+        assert!(on(&["::1", "fe80::1"]));
+        assert!(on(&["::1", "2001:db8::2"]));
     }
 
     #[test]

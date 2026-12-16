@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use super::{EngineStatus, Issue, Json, LogLevel, Output, ProfileRef, Warning};
+use super::{
+    EngineStatus, FindProcessMode, Issue, Json, LogLevel, Output, ProfileRef, TunnelMode, Warning,
+};
 
 dto! {
     pub struct ClientInfo {
@@ -62,10 +64,6 @@ dto! {
         pub sdk_int: Option<i32>,
     }
 
-    pub struct CoreStats {
-        pub rss: u64,
-    }
-
     pub struct SetPressureParams {
         pub level: i32,
     }
@@ -81,6 +79,9 @@ dto! {
         pub features: Features,
     }
 
+    /// What `core.lastWarnings` answers: the warnings of the config in force. Those about a proxy
+    /// provider's nodes are those of the content it holds now, so read again after its
+    /// `resourceUpdate` says `updated`.
     pub struct WarningList {
         pub warnings: Vec<Warning>,
     }
@@ -209,9 +210,9 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mixed_port: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub find_process_mode: Option<String>,
+        pub find_process_mode: Option<FindProcessMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub mode: Option<String>,
+        pub mode: Option<TunnelMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub log_level: Option<LogLevel>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

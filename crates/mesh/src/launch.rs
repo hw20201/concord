@@ -708,14 +708,14 @@ pub(super) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use concord_common::{IpVersion, SockOpts};
+    use concord_common::SockOpts;
     use concord_tsnet::{Event, Host};
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::slot::{ApplyResult, DirReceipts, GenerationEnv, StartRequest};
     use crate::tailnet::Tailnet;
-    use crate::testing::test_env;
+    use crate::testing::{login_ready, test_env};
 
     #[derive(Default)]
     pub(in super::super) struct HandoverLog {
@@ -1024,7 +1024,8 @@ pub(super) mod tests {
         h.launch.link_changed();
         assert_eq!(h.state.link_changes.load(Ordering::SeqCst), 1);
 
-        h.bridge.event(Event::LoginUrl("https://login.test/a"));
+        h.bridge
+            .event(Event::Login(&login_ready("https://login.test/a")));
         h.launch.link_changed();
         assert_eq!(h.state.link_changes.load(Ordering::SeqCst), 2);
 
@@ -1073,7 +1074,8 @@ pub(super) mod tests {
         h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
         let first = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
 
-        h.bridge.event(Event::LoginUrl("https://login.test/reauth"));
+        h.bridge
+            .event(Event::Login(&login_ready("https://login.test/reauth")));
         assert!(h.slot.is_running());
         let err = failed(wait_tunnel(&h.slot, WAIT).await);
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -1091,7 +1093,7 @@ pub(super) mod tests {
         assert!(!h.state.dropped.load(Ordering::SeqCst));
 
         h.bridge
-            .event(Event::LoginUrl("https://login.test/reauth2"));
+            .event(Event::Login(&login_ready("https://login.test/reauth2")));
         wait_until(|| !same_ip.usable()).await;
         h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.4"}"#));
         let recovered = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
@@ -1301,7 +1303,8 @@ pub(super) mod tests {
         h.bridge.readable();
         wait_until(|| h.state.handover.in_visit.load(Ordering::SeqCst)).await;
 
-        h.bridge.event(Event::LoginUrl("https://login.test/reauth"));
+        h.bridge
+            .event(Event::Login(&login_ready("https://login.test/reauth")));
         wait_until(|| !first.usable()).await;
         let login_err = failed(wait_tunnel(&h.slot, WAIT).await);
         assert_eq!(login_err.kind(), io::ErrorKind::PermissionDenied);
@@ -1347,7 +1350,8 @@ pub(super) mod tests {
         h.bridge.readable();
         wait_until(|| h.state.handover.in_visit.load(Ordering::SeqCst)).await;
 
-        h.bridge.event(Event::LoginUrl("https://login.test/reauth"));
+        h.bridge
+            .event(Event::Login(&login_ready("https://login.test/reauth")));
         wait_until(|| !first.usable()).await;
         wait_until(|| !h.slot.is_running()).await;
         assert!(
@@ -1419,7 +1423,6 @@ pub(super) mod tests {
                     attempt,
                     exit: Arc::new(Mutex::new(Some(exit))),
                     platform: crate::testing::test_platform(),
-                    version: IpVersion::default(),
                 },
                 &node_tasks,
             );
@@ -1563,7 +1566,6 @@ pub(super) mod tests {
             attempt: attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: crate::testing::test_platform(),
-            version: IpVersion::default(),
         };
         // Cancel parent `Tasks` BEFORE `Launch::spawn_with` spawns `supervise` so the future is
         // dropped before its first poll; pre-constructed `AttemptExit` must still fail
@@ -1644,7 +1646,7 @@ pub(super) mod tests {
         let h = mock_launch(&tracked.tasks);
         let bridge = h.bridge.clone();
         *lock(&h.state.handover.on_open) = Some(Box::new(move || {
-            bridge.event(Event::LoginUrl("https://login.test/open"));
+            bridge.event(Event::Login(&login_ready("https://login.test/open")));
         }));
         h.bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.2"}"#));
         wait_until(|| h.state.handover.closes.load(Ordering::SeqCst) == 1).await;
@@ -1712,7 +1714,8 @@ pub(super) mod tests {
         );
         // Part B: after `NeedsLogin(v4)`, neither the stale `Ready(v3)` nor a future `Ready(v5)`
         // may land.
-        h.bridge.event(Event::LoginUrl("https://login.test/v4"));
+        h.bridge
+            .event(Event::Login(&login_ready("https://login.test/v4")));
         assert_eq!(
             slot.needs_login_url().as_deref(),
             Some("https://login.test/v4")
@@ -1830,7 +1833,6 @@ pub(super) mod tests {
             attempt: attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: crate::testing::test_platform(),
-            version: IpVersion::Dual,
         };
         let state = Arc::new(MockState::default());
         state.no_rx.store(true, Ordering::SeqCst);

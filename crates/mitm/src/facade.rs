@@ -15,12 +15,12 @@ use crate::ca::{Authority, CaError, CertificateInfo, PreparedCa};
 use crate::capture::{Body, CaptureStore, Exchange, ExchangeList, QueryAnswer};
 use crate::config::{
     Applied, CompiledSection, ParseEnv, PreparedCandidate, RawConfig, SectionError, Validation,
-    check_def_for,
+    check_def,
 };
 use crate::cron::LocalClock;
 use crate::engine::{MitmEngine, Shared};
 use crate::leave::{HostPin, Section};
-use crate::limits::{Limits, LimitsProfile, Pressure, ScriptPool};
+use crate::limits::{JQ_MEMORY, JqGate, Limits, Pressure, ScriptPool};
 use crate::module_view::{ModuleView, view_module};
 use crate::rules::PreparedResources;
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
@@ -68,8 +68,6 @@ pub struct MitmEnv {
     pub events: Arc<dyn EventSink>,
     /// Where the engines of the sections committed before the next `commit` run.
     pub tasks: Tasks,
-    /// Selects the platform default MITM memory profile (`Android` vs `Desktop`).
-    pub android: bool,
 }
 
 #[derive(Default)]
@@ -139,7 +137,6 @@ pub struct CommitOutcome {
 pub struct Mitm {
     #[cfg(feature = "script")]
     quickjs: Option<Arc<crate::quickjs::QuickJs>>,
-    profile: LimitsProfile,
     shared: Arc<Shared>,
     state: Mutex<State>,
     current: Arc<ArcSwapOption<MitmEngine>>,
@@ -174,14 +171,9 @@ fn lock(mutex: &Mutex<State>) -> MutexGuard<'_, State> {
     concord_common::sync::lock(mutex)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "blocking prepare step assembling single-read resources, candidate compilation, and CA"
-)]
 fn prepare_blocking(
     def: MitmDef,
     limits: Limits,
-    profile: LimitsProfile,
     trust: Arc<TrustStore>,
     inline_files: HashMap<String, Vec<u8>>,
     previous: Option<(Arc<Applied>, Arc<TrustStore>)>,
@@ -198,8 +190,7 @@ fn prepare_blocking(
             trusted: None,
         };
     }
-    let candidate =
-        PreparedCandidate::prepare_with_resolved(def, profile, Ok(limits), env, &prepared);
+    let candidate = PreparedCandidate::prepare_with_resolved(def, Ok(limits), env, &prepared);
     let compiled = candidate.compiled;
     let prepared_ca = if compiled.config.enable && compiled.config.decrypt_tls {
         authority
@@ -218,11 +209,45 @@ fn prepare_blocking(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryUsage {
+    pub capture_bytes: Option<(u64, u64)>,
+    pub budgets: Option<PoolBudgets>,
+    pub cached_leaves: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PoolBudgets {
+    pub body_bytes: (u64, u64),
+    pub quick_js_slots: (u64, u64),
+    pub quick_js_bytes: (u64, u64),
+    pub jq_slots: (u64, u64),
+    pub jq_tree_bytes: (u64, u64),
+}
+
 impl Mitm {
+    pub fn memory_usage(&self, detail: bool) -> Option<MemoryUsage> {
+        self.current.load_full()?;
+        let shared = &self.shared;
+        Some(MemoryUsage {
+            capture_bytes: shared.captures.byte_usage(),
+            cached_leaves: detail.then(|| shared.authority.leaf_memory()).flatten(),
+            budgets: detail.then(|| {
+                let (quick_js_slots, quick_js_bytes) = shared.script_pool.usage();
+                PoolBudgets {
+                    body_bytes: shared.bodies.usage(),
+                    quick_js_slots,
+                    quick_js_bytes,
+                    jq_slots: shared.jq.slots.usage(),
+                    jq_tree_bytes: shared.jq.memory.usage(),
+                }
+            }),
+        })
+    }
+
     pub fn new(env: MitmEnv) -> Mitm {
         let trust = Arc::new(ArcSwap::new(env.trust));
-        let profile = LimitsProfile::from_android(env.android);
-        let defaults = Limits::defaults_for(profile);
+        let defaults = Limits::defaults();
         let script_pool =
             ScriptPool::new(defaults.script_memory as usize, defaults.script_concurrency);
         #[cfg(feature = "script")]
@@ -239,7 +264,7 @@ impl Mitm {
         let pressure = Arc::new(Pressure::default());
         let shared = Arc::new(Shared {
             authority: Arc::new(Authority::new(env.home)),
-            captures: CaptureStore::new_for(pressure.clone(), profile),
+            captures: CaptureStore::new(pressure.clone()),
             pressure,
             trust,
             dialer: env.dialer,
@@ -247,7 +272,7 @@ impl Mitm {
             clock: env.clock,
             events: env.events,
             script_pool,
-            jq_slots: ScriptPool::slots(defaults.script_concurrency),
+            jq: JqGate::new(defaults.script_concurrency, JQ_MEMORY),
             bodies: crate::body_pool::BodyPool::new(
                 usize::try_from(defaults.body_buffer).unwrap_or(1),
             ),
@@ -255,7 +280,6 @@ impl Mitm {
         Mitm {
             #[cfg(feature = "script")]
             quickjs,
-            profile,
             shared,
             state: Mutex::default(),
             current: Arc::new(ArcSwapOption::empty()),
@@ -310,7 +334,7 @@ impl Mitm {
     }
 
     pub fn validate(&self, raw: &RawConfig) -> Validation {
-        check_def_for(&MitmDef::read(raw), &self.parse_env(), self.profile)
+        check_def(&MitmDef::read(raw), &self.parse_env())
     }
 
     pub fn read_module(
@@ -347,22 +371,12 @@ impl Mitm {
             return Ok(PreparedMitm::disable());
         };
         let def = *def;
-        let profile = self.profile;
         let previous = self.snapshot_applied();
         let env = self.parse_env();
         let authority = Arc::clone(&self.shared.authority);
         tasks
             .spawn_blocking(move || {
-                prepare_blocking(
-                    def,
-                    limits,
-                    profile,
-                    trust,
-                    inline_files,
-                    previous,
-                    &env,
-                    &authority,
-                )
+                prepare_blocking(def, limits, trust, inline_files, previous, &env, &authority)
             })
             .await
             .map_err(|err| PrepareError::Aborted(err.to_string()))
@@ -373,12 +387,12 @@ impl Mitm {
         let current = lock(&self.state)
             .applied
             .as_ref()
-            .map(|applied| applied.errors(true))
+            .map(|applied| applied.section_errors())
             .unwrap_or_default();
         prepared
             .errors()
             .into_iter()
-            .filter(|error| !current.contains(&error.text))
+            .filter(|error| !current.contains(error))
             .collect()
     }
 

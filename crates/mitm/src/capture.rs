@@ -8,7 +8,7 @@ use concord_common::intercept::{ConnTag, RuleLabel};
 use concord_common::sync::lock;
 use time::OffsetDateTime;
 
-use crate::limits::{Limits, LimitsProfile, PRESSURE_NO_BODIES, Pressure};
+use crate::limits::{Limits, PRESSURE_NO_BODIES, Pressure};
 use crate::script::HeaderList;
 
 mod query;
@@ -72,13 +72,8 @@ pub struct CaptureStore {
 }
 
 impl CaptureStore {
-    #[cfg(test)]
     pub fn new(pressure: Arc<Pressure>) -> Arc<CaptureStore> {
-        Self::new_for(pressure, LimitsProfile::current())
-    }
-
-    pub fn new_for(pressure: Arc<Pressure>, profile: LimitsProfile) -> Arc<CaptureStore> {
-        let defaults = Limits::defaults_for(profile);
+        let defaults = Limits::defaults();
         Arc::new(CaptureStore {
             on: AtomicBool::new(false),
             inner: Mutex::new(StoreInner {
@@ -119,6 +114,14 @@ impl CaptureStore {
         let mut inner = lock(&self.inner);
         (inner.max_entries, inner.max_bytes, inner.max_body) = (entries, bytes, body);
         inner.evict();
+    }
+
+    pub(crate) fn byte_usage(&self) -> Option<(u64, u64)> {
+        let inner = lock(&self.inner);
+        Some((
+            inner.bytes.try_into().ok()?,
+            inner.max_bytes.try_into().ok()?,
+        ))
     }
 
     pub fn max_entries(&self) -> usize {
@@ -724,7 +727,7 @@ mod tests {
 
     #[test]
     fn the_oldest_goes_first_past_the_entry_limit() {
-        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        let defaults = Limits::defaults();
         let (_, store) = store();
         store.limit(2, defaults.capture_bytes, defaults.max_body_size);
         let caps: Vec<Cap> = (0..3)
@@ -746,7 +749,7 @@ mod tests {
 
     #[test]
     fn bodies_are_kept_up_to_the_limit_and_never_resume() {
-        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        let defaults = Limits::defaults();
         let (_, store) = store();
         store.limit(10, defaults.capture_bytes, 8);
         let cap = begin(&store, "https://a.test/");
@@ -806,7 +809,7 @@ mod tests {
 
     #[test]
     fn the_byte_limit_drops_the_oldest() {
-        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        let defaults = Limits::defaults();
         let (_, store) = store();
         store.limit(100, 3 * EXCHANGE_OVERHEAD, defaults.max_body_size);
         let first = begin(&store, "https://a.test/1");
@@ -818,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn json_matches_the_wire_names() {
+    fn an_exchange_names_its_reason_actions_and_answer() {
         let (_, store) = store();
         let cap = begin(&store, "https://a.test/");
         cap.responded(200, || {
@@ -828,40 +831,18 @@ mod tests {
         cap.note("script", PHASE_RESPONSE, "Sample", Some("Sample note"));
         cap.note("header-rewrite", PHASE_REQUEST, "", Some("Sample note"));
         cap.answered(AnsweredBy::MapLocal);
-        let json = serde_json::to_value(store.find(cap.id().unwrap()).unwrap()).unwrap();
-        for key in [
-            "id",
-            "start",
-            "pending",
-            "duration",
-            "method",
-            "url",
-            "status",
-            "request-size",
-            "response-size",
-            "proto",
-            "ttfb",
-            "request-header",
-            "response-header",
-            "actions",
-        ] {
-            assert!(json.get(key).is_some(), "{key} in {json}");
-        }
-        assert!(json.get("error").is_none() && json.get("connection").is_none());
-        assert_eq!(json["reason"], "OK");
+        let exchange = store.find(cap.id().unwrap()).unwrap();
+        assert!(exchange.summary.error.is_empty() && exchange.connection.is_empty());
+        assert_eq!(exchange.reason, "OK");
         let pending = begin(&store, "https://a.test/pending");
         let unnamed = begin(&store, "https://a.test/unnamed");
         unnamed.responded(599, HeaderList::new);
         for cap in [pending, unnamed] {
-            let json = serde_json::to_value(store.find(cap.id().unwrap()).unwrap()).unwrap();
-            assert!(json.get("reason").is_none(), "{json}");
+            assert_eq!(store.find(cap.id().unwrap()).unwrap().reason, "");
         }
-        assert_eq!(json["actions"][1]["kind"], "script");
-        assert_eq!(
-            json["action-kinds"],
-            serde_json::json!(["header-rewrite", "script"])
-        );
-        assert_eq!(json["answer"], "map-local");
+        assert_eq!(exchange.actions[1].kind, "script");
+        assert_eq!(exchange.summary.action_kinds, ["header-rewrite", "script"]);
+        assert_eq!(exchange.summary.answer, Some(AnsweredBy::MapLocal));
     }
 
     #[test]
@@ -892,16 +873,13 @@ mod tests {
         let via_list = cap_store.exchanges("c1").exchanges;
         let via_find = cap_store.find(cap.id().unwrap()).unwrap().summary;
         assert_eq!(via_list.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&via_list[0]).unwrap(),
-            serde_json::to_value(&via_find).unwrap()
-        );
+        assert_eq!(format!("{:?}", via_list[0]), format!("{via_find:?}"));
 
         let (_, evict_store) = store();
         let first = begin(&evict_store, "https://a.test/first");
         let second = begin(&evict_store, "https://a.test/second");
         let combined = first.held_bytes() + second.held_bytes();
-        let defaults = Limits::defaults_for(LimitsProfile::Desktop);
+        let defaults = Limits::defaults();
         evict_store.limit(100, combined + 64, defaults.max_body_size);
         assert!(evict_store.find(first.id().unwrap()).is_some());
         second.note(

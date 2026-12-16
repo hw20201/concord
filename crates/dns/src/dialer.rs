@@ -1,9 +1,10 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
+use concord_common::dial::{DnsHop, THROUGH};
 use concord_common::mesh::{MeshClaims, policy_for};
 use concord_common::packet::PacketBuf;
 use concord_common::{
@@ -11,11 +12,13 @@ use concord_common::{
     recv_packet, send_packet,
 };
 use concord_quic::SessionSocket;
+use hickory_proto::op::Message;
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::engine::Resolver;
 use crate::msg::MAX_MESSAGE_BYTES;
 use crate::resolver::{DNS_TIMEOUT, Group};
 
@@ -39,17 +42,26 @@ pub trait UpstreamDialer: Send + Sync {
     /// interface to bind the upstream's socket to, as `#en0` does.
     fn knows(&self, via: &str) -> bool;
 
-    async fn connect(&self, via: &str, target: &Address) -> io::Result<BoxStream>;
+    /// A connection to `target`, which may be a name: where it has to be an address, `lookup`
+    /// gives one.
+    async fn connect(
+        &self,
+        via: &str,
+        target: &Address,
+        lookup: &dyn UpstreamLookup,
+    ) -> io::Result<BoxStream>;
 
     async fn bind_udp(&self, via: &str, target: &Address) -> io::Result<Arc<dyn PacketSession>>;
 }
 
-tokio::task_local! {
-    /// Outbounds this query is dialled through; a node's own lookup gets a fresh dial context.
-    static THROUGH: Arc<[Arc<str>]>;
+/// How the name of an upstream is looked up: with default-nameserver, never the upstream.
+#[async_trait]
+pub trait UpstreamLookup: Send + Sync {
+    /// `target` with an address in place of its name.
+    async fn lookup(&self, target: &Address) -> io::Result<Address>;
 }
 
-pub(crate) fn through() -> Arc<[Arc<str>]> {
+pub(crate) fn through() -> Arc<[DnsHop]> {
     THROUGH
         .try_with(Arc::clone)
         .unwrap_or_else(|_| Arc::from(Vec::new()))
@@ -63,12 +75,16 @@ where
     tasks.spawn_returning(THROUGH.scope(through(), task))
 }
 
+async fn via_outbound<T>(name: &str, dial: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    passing(DnsHop::Outbound(Arc::from(name)), dial).await
+}
+
 pub(crate) async fn passing<T>(
-    name: &str,
+    hop: DnsHop,
     dial: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
     let mut path = through().to_vec();
-    path.push(Arc::from(name));
+    path.push(hop);
     THROUGH.scope(Arc::from(path), dial).await
 }
 
@@ -92,7 +108,16 @@ impl Via {
 
 type Dialer = Option<Arc<dyn UpstreamDialer>>;
 
+pub(crate) type BoundListener = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
+
+pub(crate) enum Opened<T> {
+    Link(T),
+    Reply(Message),
+}
+
 pub(crate) struct Shared {
+    // Clients belong to the resolver whose view must handle a loopback query.
+    pub listener: OnceLock<(BoundListener, Weak<Resolver>)>,
     pub sockets: Arc<dyn SocketFactory>,
     pub dialer: Weak<dyn UpstreamTunnel>,
     pub sock_opts: SockOpts,
@@ -105,6 +130,7 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn of(deps: &crate::ResolverDeps) -> Shared {
         Shared {
+            listener: OnceLock::new(),
             sockets: deps.sockets.clone(),
             dialer: deps.dialer.clone(),
             sock_opts: deps.sock_opts.clone(),
@@ -250,7 +276,10 @@ impl Connector {
         {
             return Ok(None);
         }
-        if through().iter().any(|via| **via == *name) {
+        if through()
+            .iter()
+            .any(|via| matches!(via, DnsHop::Outbound(n) if **n == *name))
+        {
             return Err(CoreError::DialerLoop(name).into());
         }
         let dialer = dialer.ok_or_else(|| io::Error::other("the tunnel is gone"))?;
@@ -273,17 +302,73 @@ impl Connector {
         opts
     }
 
+    fn bootstrap_lookup(&self, cx: Cx) -> Bootstrap<'_> {
+        Bootstrap {
+            connector: self,
+            cx,
+            through: through(),
+        }
+    }
+
+    async fn local(&self, peer: SocketAddr, req: &Message, cx: Cx) -> Option<io::Result<Message>> {
+        let (bound, resolver) = self.shared.listener.get()?;
+        if self.via != Via::Direct {
+            return None;
+        }
+        let addr = bound()?;
+        let ip = concord_common::addr::unmap(peer.ip());
+        let listen = concord_common::addr::unmap(addr.ip());
+        let wildcard =
+            listen.is_unspecified() && ip.is_loopback() && (listen.is_ipv6() || ip.is_ipv4());
+        if addr.port() != peer.port() || !(ip == listen || wildcard) {
+            return None;
+        }
+        if Instant::now() >= cx.deadline {
+            return Some(Err(crate::client::timed_out()));
+        }
+        let Some(resolver) = resolver.upgrade() else {
+            return Some(Err(io::ErrorKind::NotConnected.into()));
+        };
+        Some(Box::pin(resolver.serve(req, crate::enhance::Origin::Upstream(cx))).await)
+    }
+
     pub(crate) async fn tcp(&self, host: &str, port: u16, cx: Cx) -> io::Result<BoxStream> {
+        self.tcp_with(host, port, cx, std::convert::identity, |_| {
+            std::future::ready(None)
+        })
+        .await
+    }
+
+    pub(crate) async fn plain_tcp(
+        &self,
+        host: &str,
+        port: u16,
+        cx: Cx,
+        req: &Message,
+    ) -> io::Result<Opened<BoxStream>> {
+        self.tcp_with(host, port, cx, Opened::Link, |peer| async move {
+            self.local(peer, req, cx)
+                .await
+                .map(|r| r.map(Opened::Reply))
+        })
+        .await
+    }
+
+    async fn tcp_with<T, F: Future<Output = Option<io::Result<T>>>>(
+        &self,
+        host: &str,
+        port: u16,
+        cx: Cx,
+        link: fn(BoxStream) -> T,
+        local: impl Fn(SocketAddr) -> F,
+    ) -> io::Result<T> {
         let dialer = self.dialer();
+        let lookup = self.bootstrap_lookup(cx);
         if let Some((dialer, name)) = self.tunnel(&dialer, None)? {
-            let target = match &self.via {
-                Via::Rules => {
-                    let ip = self.resolve(host, cx).await?;
-                    Address::Socket(SocketAddr::new(first_ip(&ip)?, port))
-                }
-                _ => Address::new(host, port),
-            };
-            return passing(&name, dialer.connect(&name, &target)).await;
+            let target = Address::new(host, port);
+            return via_outbound(&name, dialer.connect(&name, &target, &lookup))
+                .await
+                .map(link);
         }
         let ips = self.resolve(host, cx).await?;
         let opts = self.opts();
@@ -292,11 +377,20 @@ impl Connector {
             let peer = SocketAddr::new(ip, port);
             let dialed = match self.tunnel(&dialer, Some(peer))? {
                 Some((dialer, name)) => {
-                    passing(&name, dialer.connect(&name, &Address::Socket(peer))).await
+                    let target = Address::Socket(peer);
+                    via_outbound(&name, dialer.connect(&name, &target, &lookup))
+                        .await
+                        .map(link)
                 }
                 None => {
-                    let dialed = self.shared.sockets.connect_tcp(peer, &opts).await;
-                    dialed.map(|stream| Box::new(stream) as BoxStream)
+                    if let Some(result) = local(peer).await {
+                        return result;
+                    }
+                    self.shared
+                        .sockets
+                        .connect_tcp(peer, &opts)
+                        .await
+                        .map(|stream| link(Box::new(stream)))
                 }
             };
             match dialed {
@@ -319,7 +413,8 @@ impl Connector {
         let ips = self.resolve(host, cx).await?;
         let peer = SocketAddr::new(first_ip(&ips)?, port);
         if let Some((dialer, name)) = self.tunnel(&dialer, Some(peer))? {
-            let session = passing(&name, dialer.bind_udp(&name, &Address::Socket(peer))).await?;
+            let session =
+                via_outbound(&name, dialer.bind_udp(&name, &Address::Socket(peer))).await?;
             let socket: Arc<dyn AsyncUdpSocket> =
                 SessionSocket::new(session, peer, &self.shared.tasks);
             return Ok((socket, peer));
@@ -328,20 +423,49 @@ impl Connector {
         Ok((TokioRuntime.wrap_udp_socket(sock.into_std()?)?, peer))
     }
 
-    pub(crate) async fn udp(&self, host: &str, port: u16, cx: Cx) -> io::Result<UdpLink> {
+    pub(crate) async fn udp(
+        &self,
+        host: &str,
+        port: u16,
+        cx: Cx,
+        req: &Message,
+    ) -> io::Result<Opened<UdpLink>> {
         let dialer = self.dialer();
         let ips = self.resolve(host, cx).await?;
         let peer = SocketAddr::new(first_ip(&ips)?, port);
         if let Some((dialer, name)) = self.tunnel(&dialer, Some(peer))? {
             let dest = Address::Socket(peer);
-            let session = passing(&name, dialer.bind_udp(&name, &dest)).await?;
-            return Ok(UdpLink::Session { session, peer });
+            let session = via_outbound(&name, dialer.bind_udp(&name, &dest)).await?;
+            return Ok(Opened::Link(UdpLink::Session { session, peer }));
+        }
+        if let Some(result) = self.local(peer, req, cx).await {
+            return result.map(Opened::Reply);
         }
         let sock = self.shared.sockets.bind_udp(peer.ip(), &self.opts())?;
         // Connected, so a server that is down answers with a refusal at once rather
         // than the whole query timeout, and the next upstream gets its turn.
         sock.connect(peer).await?;
-        Ok(UdpLink::Socket(sock))
+        Ok(Opened::Link(UdpLink::Socket(sock)))
+    }
+}
+
+struct Bootstrap<'a> {
+    connector: &'a Connector,
+    cx: Cx,
+    /// What the query had gone through before the outbound that asks: the lookup is not
+    /// made through that one.
+    through: Arc<[DnsHop]>,
+}
+
+#[async_trait]
+impl UpstreamLookup for Bootstrap<'_> {
+    async fn lookup(&self, target: &Address) -> io::Result<Address> {
+        let Address::Domain(host, port) = target else {
+            return Ok(target.clone());
+        };
+        let resolved = self.connector.resolve(host, self.cx);
+        let ips = THROUGH.scope(self.through.clone(), resolved).await?;
+        Ok(Address::Socket(SocketAddr::new(first_ip(&ips)?, *port)))
     }
 }
 

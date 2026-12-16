@@ -155,8 +155,21 @@ impl<'e> Cx<'e> {
                 line: loc.line.to_string(),
                 name: name.to_string(),
             })?;
-        if handle.behavior() == Behavior::Classical && !self.is_program() {
-            return Err(loc.invalid("classical rule sets cannot reference classical rule sets"));
+        if !self.is_program() {
+            match handle.declared() {
+                Some(Behavior::Domain | Behavior::IpCidr) => {}
+                Some(Behavior::Classical) => {
+                    return Err(
+                        loc.invalid("classical rule sets cannot reference classical rule sets")
+                    );
+                }
+                // Its content may turn out classical, which could then refer back.
+                None => {
+                    return Err(loc.invalid(
+                        "a classical rule set can only reference a rule set that declares behavior domain or ipcidr",
+                    ));
+                }
+            }
         }
         Ok(handle.clone())
     }
@@ -259,7 +272,7 @@ fn compile_from<D: Borrow<RuleDef>>(
     } = cx;
     let mut classical: Vec<Arc<RuleSetHandle>> = Vec::new();
     for (handle, _, _) in &rule_sets {
-        if handle.behavior() == Behavior::Classical
+        if matches!(handle.declared(), None | Some(Behavior::Classical))
             && !classical.iter().any(|known| Arc::ptr_eq(known, handle))
         {
             classical.push(handle.clone());
@@ -269,7 +282,9 @@ fn compile_from<D: Borrow<RuleDef>>(
         .iter()
         .position(|name| &**name == "PASS")
         .map(|i| i as u32);
-    Ok(RouteProgram {
+    let mut program = RouteProgram {
+        compiled_bytes: 0,
+        providers: Arc::downgrade(&env.rule_sets),
         progs: progs.into_boxed_slice(),
         sub_rule_names: sub_rules.keys().map(|name| name.as_str().into()).collect(),
         targets: targets.into_boxed_slice(),
@@ -288,7 +303,9 @@ fn compile_from<D: Borrow<RuleDef>>(
         stats_active: std::sync::atomic::AtomicBool::new(false),
         stats: arc_swap::ArcSwapOption::empty(),
         stats_toggle: std::sync::Mutex::new(()),
-    })
+    };
+    program.compiled_bytes = program.compiled_bytes();
+    Ok(program)
 }
 
 fn rule_target<'a>(

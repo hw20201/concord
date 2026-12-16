@@ -27,14 +27,15 @@ use concord_common::{
 };
 use concord_config::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
 use concord_config::{LoadOptions, Profile, load_str};
+use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, FetchError, FetchHead, FetchRequest, Fetcher, GroupDeps,
-    NodeFactory, Outbounds, Resolved, RouteMoved, SelectionStore, TestDefaults, Touch,
+    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, Resolved, RouteMoved,
+    SelectionStore, TestDefaults, Touch,
 };
 
 pub struct Behavior {
@@ -198,14 +199,21 @@ impl NodeFactory for FakeFactory {
         Ok(outbound)
     }
 
-    fn build_map(&self, map: &Map<String, Value>) -> Result<Built, String> {
+    fn build_map(
+        &self,
+        map: &Map<String, Value>,
+        parsed: &mut dyn FnMut(&ProxyDef),
+    ) -> Result<Built, String> {
         match parse_proxy(map, &Capabilities::full()).map_err(|err| err.to_string())? {
             ProxyParse::Quarantined { name, kind, reason } => {
                 Ok(Built::Quarantined { name, kind, reason })
             }
-            ProxyParse::Ok(def) => Ok(Built::Node(
-                self.build_def(&def).map_err(|err| err.message)?,
-            )),
+            ProxyParse::Ok(def) => {
+                parsed(&def);
+                Ok(Built::Node(
+                    self.build_def(&def).map_err(|err| err.message)?,
+                ))
+            }
         }
     }
 }
@@ -386,7 +394,7 @@ impl Fetcher for FakeFetcher {
             }
             Some(Err(err)) => Err(err),
             None => Err(FetchError::new(
-                crate::FetchErrorKind::Connection,
+                FetchErrorKind::Connection,
                 "connection refused",
             )),
         }

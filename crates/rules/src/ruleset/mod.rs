@@ -1,10 +1,12 @@
 //! Rule sets: `domain`, `ipcidr` and `classical` behaviors, their handles and the `.mrs` forms.
 
 mod convert;
+mod detect;
 mod lines;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -14,6 +16,7 @@ use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network, Route
 use concord_config::provider::{RuleBehavior, RuleFormat};
 
 pub use convert::{CompileSetError, CompiledRuleSet, SetInfo, compile_rule_set, dump_mrs};
+pub use detect::inspect_rule_set;
 
 use crate::domain_set::{DomainSet, DomainSetBuilder};
 use crate::error::FormatError;
@@ -97,12 +100,34 @@ pub enum RuleSetError {
 enum Body {
     Domain(Option<DomainSet>),
     Ip(IpCidrSet),
-    Classical { prog: Prog, demands: Demands },
+    Classical {
+        prog: Prog,
+        heap_bytes: usize,
+        demands: Demands,
+    },
+    /// Bare domains and bare IP ranges in one list; it counts as classical.
+    Mixed {
+        domains: Option<DomainSet>,
+        ips: IpCidrSet,
+    },
 }
 
 pub struct RuleSet {
     body: Body,
     count: usize,
+    /// The format it was read from; `None` before the first load.
+    format: Option<Format>,
+}
+
+/// The warning to report when the entry is skipped.
+fn insert_domain(builder: &mut DomainSetBuilder, entry: &str) -> Option<String> {
+    if entry.contains('/') {
+        return Some(format!(
+            "skip invalid domain from rule provider: invalid domain {entry:?}: slash is not allowed"
+        ));
+    }
+    let err = builder.insert(entry).err()?;
+    Some(format!("skip invalid domain from rule provider: {err}"))
 }
 
 /// A parsed set and the entries that were skipped.
@@ -129,23 +154,61 @@ impl GeoFault {
 }
 
 impl RuleSet {
+    fn heap_bytes(&self) -> usize {
+        let domains = |set: &Option<DomainSet>| set.as_ref().map_or(0, DomainSet::heap_bytes);
+        let ranges = |set: &IpCidrSet| {
+            std::mem::size_of_val(set.v4_ranges()) + std::mem::size_of_val(set.v6_ranges())
+        };
+        match &self.body {
+            Body::Domain(set) => domains(set),
+            Body::Ip(set) => ranges(set),
+            Body::Classical { heap_bytes, .. } => *heap_bytes,
+            Body::Mixed { domains: set, ips } => domains(set) + ranges(ips),
+        }
+    }
+
     pub fn empty(behavior: Behavior) -> RuleSet {
         let body = match behavior {
             Behavior::Domain => Body::Domain(None),
             Behavior::IpCidr => Body::Ip(IpCidrSet::new()),
             Behavior::Classical => Body::Classical {
                 prog: Prog::default(),
+                heap_bytes: 0,
                 demands: Demands::default(),
             },
         };
-        RuleSet { body, count: 0 }
+        RuleSet {
+            body,
+            count: 0,
+            format: None,
+        }
+    }
+
+    fn from_mrs(file: mrs::Mrs) -> ParsedRuleSet {
+        let body = match file.payload {
+            MrsPayload::Domain(set) => Body::Domain(Some(set)),
+            MrsPayload::IpCidr(set) => Body::Ip(set),
+        };
+        ParsedRuleSet {
+            set: RuleSet {
+                body,
+                count: file.count as usize,
+                format: None,
+            },
+            warnings: Vec::new(),
+            geo_faults: Vec::new(),
+        }
+    }
+
+    pub fn format(&self) -> Option<Format> {
+        self.format
     }
 
     pub fn behavior(&self) -> Behavior {
         match self.body {
             Body::Domain(_) => Behavior::Domain,
             Body::Ip(_) => Behavior::IpCidr,
-            Body::Classical { .. } => Behavior::Classical,
+            Body::Classical { .. } | Body::Mixed { .. } => Behavior::Classical,
         }
     }
 
@@ -166,6 +229,12 @@ impl RuleSet {
                 ..Demands::default()
             },
             Body::Classical { demands, .. } => *demands,
+            Body::Mixed { .. } => Demands {
+                domain: true,
+                ip: true,
+                resolve_ip: true,
+                ..Demands::default()
+            },
         }
     }
 
@@ -181,15 +250,9 @@ impl RuleSet {
             Behavior::Domain => {
                 let mut builder = DomainSetBuilder::new();
                 for entry in entries {
-                    let entry = entry.as_ref();
-                    if entry.contains('/') {
-                        warnings.push(format!(
-                            "skip invalid domain from rule provider: invalid domain {entry:?}: slash is not allowed"
-                        ));
-                    } else if let Err(err) = builder.insert(entry) {
-                        warnings.push(format!("skip invalid domain from rule provider: {err}"));
-                    } else {
-                        count += 1;
+                    match insert_domain(&mut builder, entry.as_ref()) {
+                        Some(warning) => warnings.push(warning),
+                        None => count += 1,
                     }
                 }
                 Body::Domain(builder.build())
@@ -213,13 +276,18 @@ impl RuleSet {
                 geo_faults = built.geo_faults;
                 count = built.count;
                 Body::Classical {
+                    heap_bytes: built.prog.heap_bytes(),
                     prog: built.prog,
                     demands: built.demands,
                 }
             }
         };
         ParsedRuleSet {
-            set: RuleSet { body, count },
+            set: RuleSet {
+                body,
+                count,
+                format: None,
+            },
             warnings,
             geo_faults,
         }
@@ -243,18 +311,7 @@ impl RuleSet {
                 };
                 let file = mrs::decode_bounded(bytes, mrs_behavior, mrs_inflate_limit)
                     .map_err(RuleSetError::Mrs)?;
-                let body = match file.payload {
-                    MrsPayload::Domain(set) => Body::Domain(Some(set)),
-                    MrsPayload::IpCidr(set) => Body::Ip(set),
-                };
-                Ok(ParsedRuleSet {
-                    set: RuleSet {
-                        body,
-                        count: file.count as usize,
-                    },
-                    warnings: Vec::new(),
-                    geo_faults: Vec::new(),
-                })
+                Ok(Self::from_mrs(file))
             }
             Format::Yaml => Ok(Self::from_entries(behavior, lines::yaml_items(bytes)?, env)),
             Format::Text => Ok(Self::from_entries(
@@ -278,20 +335,29 @@ impl RuleSet {
                 Ok(ip.is_some_and(|ip| set.contains(ip)))
             }
             Body::Classical { prog, .. } => prog.any_match(ev),
+            Body::Mixed { domains, ips } => {
+                if domains.as_ref().is_some_and(|set| set.has(ev.host)) {
+                    return Ok(true);
+                }
+                let ip = ev.dst_ip(true)?;
+                Ok(ip.is_some_and(|ip| ips.contains(ip)))
+            }
         }
     }
 
     /// A domain-only query, as `nameserver-policy` and `fake-ip-filter` ask.
     pub fn match_domain(&self, host: &str, geo: &GeoStore) -> bool {
         match &self.body {
-            Body::Domain(set) => set.as_ref().is_some_and(|set| set.has(host)),
+            Body::Domain(set) | Body::Mixed { domains: set, .. } => {
+                set.as_ref().is_some_and(|set| set.has(host))
+            }
             _ => self.query(host, None, geo),
         }
     }
 
     pub fn match_ip(&self, ip: IpAddr, geo: &GeoStore) -> bool {
         match &self.body {
-            Body::Ip(set) => set.contains(ip),
+            Body::Ip(set) | Body::Mixed { ips: set, .. } => set.contains(ip),
             _ => self.query("", Some(ip), geo),
         }
     }
@@ -331,16 +397,20 @@ impl RuleSet {
 /// update reaches them without recompiling.
 pub struct RuleSetHandle {
     name: Arc<str>,
-    behavior: Behavior,
+    /// `None` leaves it to each load's content.
+    declared: Option<Behavior>,
     set: ArcSwap<RuleSet>,
+    used_for_ip: AtomicBool,
 }
 
 impl RuleSetHandle {
-    fn new(name: &str, behavior: Behavior) -> Self {
+    fn new(name: &str, declared: Option<Behavior>) -> Self {
+        let empty = RuleSet::empty(declared.unwrap_or(Behavior::Classical));
         RuleSetHandle {
             name: name.into(),
-            behavior,
-            set: ArcSwap::from_pointee(RuleSet::empty(behavior)),
+            declared,
+            set: ArcSwap::from_pointee(empty),
+            used_for_ip: AtomicBool::new(false),
         }
     }
 
@@ -348,8 +418,16 @@ impl RuleSetHandle {
         &self.name
     }
 
-    pub fn behavior(&self) -> Behavior {
-        self.behavior
+    pub fn declared(&self) -> Option<Behavior> {
+        self.declared
+    }
+
+    pub fn use_for_ip(&self) {
+        self.used_for_ip.store(true, Ordering::Relaxed);
+    }
+
+    pub fn used_for_ip(&self) -> bool {
+        self.used_for_ip.load(Ordering::Relaxed)
     }
 
     pub fn load(&self) -> Guard<Arc<RuleSet>> {
@@ -358,16 +436,19 @@ impl RuleSetHandle {
 
     /// Takes the contents `other` holds now, unless it declared another behavior.
     pub fn take_from(&self, other: &RuleSetHandle) -> bool {
-        if other.behavior != self.behavior {
+        if other.declared != self.declared {
             return false;
         }
         self.set.store(other.set.load_full());
         true
     }
 
-    /// Replaces the contents. A set of another behavior is refused.
+    /// Replaces the contents. A set of another behavior than the declared one is refused.
     pub fn store(&self, set: RuleSet) -> bool {
-        if set.behavior() != self.behavior {
+        if self
+            .declared
+            .is_some_and(|declared| declared != set.behavior())
+        {
             return false;
         }
         self.set.store(Arc::new(set));
@@ -402,7 +483,8 @@ impl RuleSetStore {
     }
 
     /// The handle for `name`, created empty on first use. A name keeps the behavior it was declared with.
-    pub fn declare(&self, name: &str, behavior: Behavior) -> Arc<RuleSetHandle> {
+    pub fn declare(&self, name: &str, behavior: impl Into<Option<Behavior>>) -> Arc<RuleSetHandle> {
+        let behavior = behavior.into();
         self.lock()
             .entry(name.to_string())
             .or_insert_with(|| Arc::new(RuleSetHandle::new(name, behavior)))
@@ -411,6 +493,22 @@ impl RuleSetStore {
 
     pub fn get(&self, name: &str) -> Option<Arc<RuleSetHandle>> {
         self.lock().get(name).cloned()
+    }
+
+    pub(crate) fn memory_usage(&self) -> Option<(usize, u64)> {
+        let sets: Vec<_> = self
+            .handles
+            .try_lock()
+            .ok()?
+            .values()
+            .map(|handle| handle.set.load_full())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let bytes = sets
+            .iter()
+            .filter(|set| seen.insert(Arc::as_ptr(set)))
+            .try_fold(0u64, |sum, set| sum.checked_add(set.heap_bytes() as u64))?;
+        Some((seen.len(), bytes))
     }
 
     pub fn names(&self) -> Vec<String> {

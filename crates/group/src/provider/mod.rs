@@ -8,25 +8,26 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
-use concord_common::backoff::provider_backoff as backoff;
 use concord_common::budget::{ByteBudget, DEFAULT_RESOURCE_LIMIT};
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate};
+use concord_config::LoadReport;
 use concord_config::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
+use concord_download::{FetchRequest, download_spilled};
 use md5::{Digest, Md5};
 use serde_json::{Map, Value};
 
 pub use info::SubscriptionInfo;
+use nodes::Content;
 pub use nodes::ProviderNodes;
 pub(crate) use schedule::run;
 
+use crate::cache::{
+    CacheGate, CacheGuard, Payload, commit_cache, is_stale, warn_unusable_cache, with_cache_gate,
+};
 use crate::check::{Check, CheckParams, Source};
 use crate::deps::{Built, NodeFactory};
 use crate::error::{GroupError, ProviderError};
-use crate::fetch::{
-    CacheGate, CacheGuard, FetchRequest, Payload, commit_cache, download_spilled, is_stale,
-    warn_unusable_cache, with_cache_gate,
-};
 use crate::health::StatusRanges;
 use crate::node::{Ghost, Item, Leaf, Node};
 use crate::outbounds::Outbounds;
@@ -66,9 +67,7 @@ enum Vehicle {
         headers: Vec<(String, String)>,
         limit: u64,
     },
-    Inline {
-        payload: Vec<Map<String, Value>>,
-    },
+    Inline,
 }
 
 #[derive(Default)]
@@ -89,7 +88,7 @@ pub struct ProviderView {
 
 pub struct ProxyProvider {
     name: Arc<str>,
-    def: ProxyProviderDef,
+    def: Arc<ProxyProviderDef>,
     vehicle: Vehicle,
     nodes: ArcSwap<ProviderNodes>,
     state: Mutex<State>,
@@ -120,27 +119,33 @@ pub(crate) fn items_from_maps(
     factory: &dyn NodeFactory,
     provider: &Arc<str>,
     maps: Vec<Map<String, Value>>,
-) -> Result<Vec<Item>, String> {
+) -> Result<Content, String> {
     let selected = def.select_proxies(maps).map_err(|err| err.to_string())?;
     let mut items = Vec::with_capacity(selected.len());
+    let mut report = LoadReport::default();
     for (index, map) in selected.iter().enumerate() {
-        match factory
-            .build_map(map)
-            .map_err(|err| format!("proxy {index} error: {err}"))?
-        {
+        let built = factory
+            .build_map(map, &mut |def| {
+                report.provider_node_options(provider, index, def);
+            })
+            .map_err(|err| format!("proxy {index} error: {err}"))?;
+        match built {
             Built::Node(outbound) => items.push(Item::Live(Node::Leaf(Leaf::new(
                 outbound,
                 Some(provider.clone()),
             )))),
-            Built::Quarantined { name, kind, reason } => items.push(Item::Ghost(Arc::new(Ghost {
-                name: Arc::from(name),
-                kind: Arc::from(kind),
-                reason: Arc::from(reason),
-                provider: Some(provider.clone()),
-            }))),
+            Built::Quarantined { name, kind, reason } => {
+                report.quarantined_node(Some((provider, index)), &name, &reason);
+                items.push(Item::Ghost(Arc::new(Ghost {
+                    name: Arc::from(name),
+                    kind: Arc::from(kind),
+                    reason: Arc::from(reason),
+                    provider: Some(provider.clone()),
+                })));
+            }
         }
     }
-    Ok(items)
+    Ok(Content { items, report })
 }
 
 fn items_from_bytes(
@@ -149,7 +154,7 @@ fn items_from_bytes(
     provider: &Arc<str>,
     bytes: &[u8],
     decrypt_limit: u64,
-) -> Result<Vec<Item>, ProviderError> {
+) -> Result<Content, ProviderError> {
     let key = Some(def.age_secret_key.as_str()).filter(|key| !key.is_empty());
     let maps =
         parse_provider_content_bounded(bytes, key, decrypt_limit).map_err(ProviderError::Config)?;
@@ -162,12 +167,19 @@ fn parse_provider_source(
     factory: &dyn NodeFactory,
     name: &Arc<str>,
     limit: u64,
-) -> Result<Vec<Item>, ProviderError> {
+) -> Result<Content, ProviderError> {
     source
         .with_bytes(limit, |bytes| {
             items_from_bytes(def, factory, name, bytes, limit)
         })
         .map_err(ProviderError::from_io)?
+}
+
+fn initial_payload(def: &ProxyProviderDef) -> &[Map<String, Value>] {
+    match &def.source {
+        ProxySource::Inline { payload } => payload,
+        _ => &def.fallback,
+    }
 }
 
 impl ProxyProvider {
@@ -210,19 +222,14 @@ impl ProxyProvider {
                     limit: http.limit().unwrap_or(DEFAULT_RESOURCE_LIMIT),
                 }
             }
-            ProxySource::Inline { payload } => Vehicle::Inline {
-                payload: payload.clone(),
-            },
+            ProxySource::Inline { .. } => Vehicle::Inline,
         };
-        let payload = match &vehicle {
-            Vehicle::Inline { payload } => payload,
-            _ => &def.fallback,
-        };
+        let payload = initial_payload(def);
         let initial = if def.override_.expr || payload.is_empty() {
             // Loading emptied an inline one with a warning: its nodes must not run without the expressions.
-            Vec::new()
+            Content::default()
         } else {
-            items_from_maps(def, shared.factory.as_ref(), &name, payload.clone()).map_err(fail)?
+            items_from_maps(def, shared.factory.as_ref(), &name, payload.to_vec()).map_err(fail)?
         };
         let health = &def.health_check;
         let params = CheckParams {
@@ -235,7 +242,7 @@ impl ProxyProvider {
         Ok(Arc::new_cyclic(|weak: &Weak<ProxyProvider>| {
             ProxyProvider {
                 name,
-                def: def.clone(),
+                def: Arc::new(def.clone()),
                 vehicle,
                 nodes: ArcSwap::from_pointee(ProviderNodes::new(0, initial)),
                 state: Mutex::new(State {
@@ -259,7 +266,7 @@ impl ProxyProvider {
         match self.vehicle {
             Vehicle::File { .. } => VehicleType::File,
             Vehicle::Http { .. } => VehicleType::Http,
-            Vehicle::Inline { .. } => VehicleType::Inline,
+            Vehicle::Inline => VehicleType::Inline,
         }
     }
 
@@ -305,7 +312,7 @@ impl ProxyProvider {
             Vehicle::File { path } | Vehicle::Http { path, .. } => {
                 path.to_string_lossy().into_owned()
             }
-            Vehicle::Inline { .. } => String::new(),
+            Vehicle::Inline => String::new(),
         }
     }
 
@@ -335,14 +342,14 @@ impl ProxyProvider {
     fn file_path(&self) -> Option<&PathBuf> {
         match &self.vehicle {
             Vehicle::File { path } | Vehicle::Http { path, .. } => Some(path),
-            Vehicle::Inline { .. } => None,
+            Vehicle::Inline => None,
         }
     }
 
     fn limit(&self) -> u64 {
         match &self.vehicle {
             Vehicle::Http { limit, .. } => *limit,
-            Vehicle::File { .. } | Vehicle::Inline { .. } => DEFAULT_RESOURCE_LIMIT,
+            Vehicle::File { .. } | Vehicle::Inline => DEFAULT_RESOURCE_LIMIT,
         }
     }
 
@@ -396,7 +403,7 @@ impl ProxyProvider {
         }
     }
 
-    async fn parse_source(&self, source: Arc<Payload>) -> Result<Vec<Item>, ProviderError> {
+    async fn parse_source(&self, source: Arc<Payload>) -> Result<Content, ProviderError> {
         let (def, factory, name, limit) = (
             self.def.clone(),
             self.shared.factory.clone(),
@@ -407,10 +414,10 @@ impl ProxyProvider {
             .await?
     }
 
-    fn apply(&self, items: Vec<Item>) {
+    fn apply(&self, content: Content) {
         let version = self.nodes.load().version().wrapping_add(1);
         self.nodes
-            .store(Arc::new(ProviderNodes::new(version, items)));
+            .store(Arc::new(ProviderNodes::new(version, content)));
         if self.check.period().is_some() {
             self.check.kick();
         }
@@ -431,7 +438,7 @@ impl ProxyProvider {
     ) -> Result<Refresh, ProviderError> {
         let source = Arc::new(source);
         let digest = source.sha256();
-        let items = if *gate == Some(digest) {
+        let content = if *gate == Some(digest) {
             None
         } else {
             Some(self.parse_source(source.clone()).await?)
@@ -439,13 +446,13 @@ impl ProxyProvider {
         let mut gate = commit_cache(&self.name, gate, &self.shared.home, source)
             .await
             .map_err(ProviderError::from_io)?;
-        let refresh = match items {
+        let refresh = match content {
             None => {
                 self.state().updated_at = Some(SystemTime::now());
                 Refresh::Unchanged
             }
-            Some(items) => {
-                self.apply(items);
+            Some(content) => {
+                self.apply(content);
                 self.state().updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
                 Refresh::Updated
             }
@@ -555,7 +562,7 @@ impl ProxyProvider {
     /// Loads what is on disk, then the network if there is nothing usable.
     /// True means the file is older than the update interval.
     pub async fn initial(&self) -> Result<bool, ProviderError> {
-        if matches!(self.vehicle, Vehicle::Inline { .. }) {
+        if matches!(self.vehicle, Vehicle::Inline) {
             return Ok(false);
         }
         let outcome = self.initial_once().await;
@@ -571,7 +578,7 @@ impl ProxyProvider {
     pub async fn update(&self) -> Result<(), ProviderError> {
         let _claim = self.claim()?;
         self.reported(async {
-            if let Vehicle::Inline { .. } = self.vehicle {
+            if let Vehicle::Inline = self.vehicle {
                 self.state().updated_at = Some(SystemTime::now());
                 return Ok(Refresh::Unchanged);
             }
@@ -633,44 +640,59 @@ impl ProxyProvider {
         Claim::take(&self.updating).ok_or(ProviderError::Updating)
     }
 
-    /// The mapping a node of this provider was built from, with the provider's
-    /// `dialer-proxy` and `override` applied. Reads the content again, because
-    /// positions are not kept.
     pub async fn definition(
         &self,
         name: &str,
     ) -> Result<Option<Map<String, Value>>, ProviderError> {
-        let def = self.def.clone();
-        let wanted = name.to_string();
-        let limit = self.limit();
-        let source = match &self.vehicle {
-            Vehicle::Inline { payload } => Err(payload.clone()),
-            Vehicle::File { path } | Vehicle::Http { path, .. } => {
-                let (home, path) = (self.shared.home.clone(), path.clone());
-                match blocking(move || home.read_bounded(&path, limit)).await? {
-                    Ok(bytes) => Ok(bytes),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        Err(self.def.fallback.clone())
-                    }
-                    Err(err) => return Err(ProviderError::from_io(err)),
-                }
-            }
+        let snapshot = self.nodes();
+        let Some(index) = snapshot.winner(name) else {
+            return Ok(None);
         };
+        self.definition_at(snapshot, index).await.map(Some)
+    }
+
+    pub(crate) async fn definition_at(
+        &self,
+        snapshot: Arc<ProviderNodes>,
+        index: usize,
+    ) -> Result<Map<String, Value>, ProviderError> {
+        let digest = {
+            let gate = self.gate.lock().await;
+            if !Arc::ptr_eq(&snapshot, &self.current_nodes()) {
+                return Err(ProviderError::Updating);
+            }
+            *gate
+        };
+        let item = snapshot.items().get(index).ok_or(ProviderError::NotFound)?;
+        let wanted = item.name().clone();
+        let def = self.def.clone();
+        let limit = self.limit();
+        let home = self.shared.home.clone();
+        let path = self.file_path().cloned();
         blocking(move || {
-            let maps = match source {
-                Ok(bytes) => {
-                    let key = Some(def.age_secret_key.as_str()).filter(|key| !key.is_empty());
-                    parse_provider_content_bounded(&bytes, key, limit)
-                        .map_err(ProviderError::Config)?
+            let maps = if let Some(digest) = digest {
+                let path = path.ok_or(ProviderError::NotFound)?;
+                let source = Payload::Read(
+                    home.read_bounded(&path, limit)
+                        .map_err(ProviderError::from_io)?,
+                );
+                if source.sha256() != digest {
+                    return Err(ProviderError::Updating);
                 }
-                Err(payload) => payload,
+                let key = Some(def.age_secret_key.as_str()).filter(|key| !key.is_empty());
+                source
+                    .with_bytes(limit, |bytes| {
+                        parse_provider_content_bounded(bytes, key, limit)
+                    })
+                    .map_err(ProviderError::from_io)??
+            } else {
+                initial_payload(&def).to_vec()
             };
-            let Ok(selected) = def.select_proxies(maps) else {
-                return Ok(None);
-            };
-            Ok(selected
+            def.select_proxies(maps)?
                 .into_iter()
-                .find(|map| map.get("name").and_then(Value::as_str) == Some(wanted.as_str())))
+                .nth(index)
+                .filter(|map| map.get("name").and_then(Value::as_str) == Some(&wanted))
+                .ok_or(ProviderError::NotFound)
         })
         .await?
     }
@@ -701,25 +723,9 @@ impl ProxyProvider {
         }
     }
 
-    #[cfg(test)]
+    /// How many updates in a row have failed.
     pub(crate) fn failure_count(&self) -> u32 {
         self.state().failures
-    }
-
-    fn pull_delay(&self, interval: Duration) -> Duration {
-        let failures = self.state().failures;
-        if failures > 0 {
-            backoff(failures, interval).min(interval)
-        } else {
-            interval
-        }
-    }
-
-    fn since_update(&self) -> Duration {
-        self.state()
-            .updated_at
-            .and_then(|at| at.elapsed().ok())
-            .unwrap_or(Duration::MAX)
     }
 }
 

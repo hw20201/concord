@@ -128,6 +128,8 @@ fn read_entry<R: Read + Seek>(reader: R, code: &str, limit: u64) -> Result<GeoSi
         .seek(SeekFrom::Start(start))
         .map_err(DatError::Read)?;
     let wanted_code = code.to_lowercase();
+    // Counted here: `stream_position` is a seek system call for every category passed over.
+    let mut position = start;
     loop {
         let mut tag = [0u8; 1];
         match reader.read(&mut tag) {
@@ -138,11 +140,12 @@ fn read_entry<R: Read + Seek>(reader: R, code: &str, limit: u64) -> Result<GeoSi
         if tag[0] != 10 {
             return Err(DatError::Invalid);
         }
-        let (length, _) = read_varint(&mut reader)?;
-        let entry_pos = reader.stream_position().map_err(DatError::Read)?;
+        let (length, length_bytes) = read_varint(&mut reader)?;
+        let entry_pos = position + 1 + length_bytes as u64;
         if length > end.saturating_sub(entry_pos) {
             return Err(DatError::Invalid);
         }
+        position = entry_pos + length;
         let mut inner_tag = [0u8; 1];
         reader
             .read_exact(&mut inner_tag)
@@ -269,7 +272,10 @@ impl<'a> SiteAccumulator<'a> {
         let plain_index = (self.plain.len() > 8)
             .then(|| AhoCorasick::new(self.plain.iter().map(|p| p.as_bytes())).ok())
             .flatten();
+        let plain_bytes = self.plain.capacity() * size_of::<Box<str>>()
+            + self.plain.iter().map(|s| s.len()).sum::<usize>();
         SiteMatcher {
+            plain_bytes,
             set: self.builder.build(),
             plain: self.plain,
             plain_index,
@@ -283,6 +289,7 @@ impl<'a> SiteAccumulator<'a> {
 /// One category of `GeoSite.dat`, ready to match host names.
 #[derive(Debug)]
 pub struct SiteMatcher {
+    plain_bytes: usize,
     set: Option<DomainSet>,
     plain: Vec<Box<str>>,
     plain_index: Option<AhoCorasick>,
@@ -292,6 +299,15 @@ pub struct SiteMatcher {
 }
 
 impl SiteMatcher {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.set.as_ref().map_or(0, DomainSet::heap_bytes)
+            + self.plain_bytes
+            + self
+                .plain_index
+                .as_ref()
+                .map_or(0, AhoCorasick::memory_usage)
+    }
+
     pub fn matches(&self, host: &str) -> bool {
         if host.is_empty() {
             return false;

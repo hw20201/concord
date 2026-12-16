@@ -172,7 +172,7 @@ impl Session {
                 limit: REQUEST_REWRITE_LIMIT as i64,
                 rules: body_rules,
                 coding,
-                jq_slots: self.core.shared.jq_slots.clone(),
+                jq: self.core.shared.jq.clone(),
             };
             match rewrite_body(
                 &mut out.headers,
@@ -316,7 +316,7 @@ impl Session {
                 limit: max_body,
                 rules: body_rules,
                 coding,
-                jq_slots: self.core.shared.jq_slots.clone(),
+                jq: self.core.shared.jq.clone(),
             };
             let tasks = &self.core.tasks;
             if rewrite_body(
@@ -393,6 +393,10 @@ impl Session {
             let (mut conn, reused) = self
                 .connection_for(&key, target.http1, cap, routed.as_mut())
                 .await?;
+            let can_retry = reused && attempt == 0;
+            if !can_retry {
+                routed = None;
+            }
             adapt(
                 &mut request,
                 conn.is_h2(),
@@ -434,7 +438,7 @@ impl Session {
                     return Ok((response, upgrade, sent));
                 }
                 Err(mut err) => match err.take_message() {
-                    Some(returned) if reused && attempt == 0 => {
+                    Some(returned) if can_retry => {
                         request = returned;
                         attempt += 1;
                     }

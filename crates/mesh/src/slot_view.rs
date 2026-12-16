@@ -3,13 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use arc_swap::ArcSwap;
-use concord_common::mesh::{MeshState, NameClaim};
+use concord_common::mesh::{MeshLogin, MeshState, NameClaim};
 use concord_common::{DialEnv, SockOpts};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::claims::{Claims, under_any};
-use crate::digest::Digest;
 use crate::launch::{Attempt, Launch};
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::receipts::WaitDrainingHook;
@@ -151,13 +150,12 @@ impl SlotPhase {
         }
     }
 
-    /// The login page, possibly not yet known, when the tunnel asks for a login.
-    pub(crate) fn tunnel_login(&self) -> Option<&str> {
+    pub(crate) fn tunnel_login(&self) -> Option<&MeshLogin> {
         match self {
             Self::Active {
-                tunnel: TunnelState::NeedsLogin(url),
+                tunnel: TunnelState::NeedsLogin(login),
                 ..
-            } => Some(url),
+            } => Some(login),
             _ => None,
         }
     }
@@ -209,8 +207,11 @@ impl SlotPhase {
         }
     }
 
-    pub(crate) fn rejects_entry(&self) -> bool {
-        self.is_retired() || self.is_sealed_terminal() || self.is_closing()
+    pub(crate) fn allows_entry(&self) -> bool {
+        matches!(
+            self,
+            Self::Staged { .. } | Self::Stopped { .. } | Self::Failed { .. }
+        )
     }
 
     pub(crate) fn tunnel_mut(&mut self) -> Option<(&mut u64, &mut TunnelState)> {
@@ -219,18 +220,6 @@ impl SlotPhase {
                 tunnel_ver, tunnel, ..
             } => Some((tunnel_ver, tunnel)),
             _ => None,
-        }
-    }
-
-    pub(crate) fn follow_login(&mut self, digest: &Digest) {
-        if let Some((_, t)) = self.tunnel_mut()
-            && let TunnelState::NeedsLogin(url) = t
-        {
-            match digest.state.as_str() {
-                "NeedsLogin" if !digest.auth_url.is_empty() => url.clone_from(&digest.auth_url),
-                "NeedsMachineAuth" | "Running" | "Stopped" => *t = TunnelState::Starting,
-                _ => {}
-            }
         }
     }
 }
@@ -263,7 +252,7 @@ pub(crate) enum ClosePlan {
 
 pub(crate) enum TunnelState {
     Starting,
-    NeedsLogin(String),
+    NeedsLogin(MeshLogin),
     Ready(Arc<Tunnel>),
 }
 
@@ -366,7 +355,7 @@ pub(crate) enum AcquireKind {
 
 pub(crate) enum TunnelUpdate {
     Ready(Arc<Tunnel>),
-    NeedsLogin(String),
+    NeedsLogin(MeshLogin),
     Cleared,
 }
 
@@ -483,27 +472,16 @@ pub(crate) struct ViewPermit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NameVerdict {
-    Answer(ViewPermit),
+    Answer,
     Wait { rev: u64, guarded: bool },
     Refuse,
     NotMine,
 }
 
 pub(crate) enum HeldName {
-    Answer(ViewPermit),
+    Answer(Arc<PublishedView>),
     Wait(u64),
     Refuse,
-}
-
-impl NameVerdict {
-    pub(crate) fn held(self) -> Option<HeldName> {
-        match self {
-            Self::Answer(permit) => Some(HeldName::Answer(permit)),
-            Self::Wait { rev, .. } => Some(HeldName::Wait(rev)),
-            Self::Refuse => Some(HeldName::Refuse),
-            Self::NotMine => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,8 +497,8 @@ pub(crate) enum AddrVerdict {
 pub(crate) enum ViewStatus {
     Simple(MeshState, String),
     Digest,
-    /// The digest, overridden by the tunnel asking for a login at this URL, if it knows it yet.
-    Login(String),
+    /// The digest, overridden by the tunnel waiting for this login.
+    Login(MeshLogin),
 }
 
 /// Lock-free atomic snapshot read by `ScopedClaims`, `TailscaleOutbound`, and `Mesh::status`.
@@ -546,8 +524,16 @@ impl PublishedView {
         }
     }
 
+    pub(crate) fn held_name(self: Arc<Self>, host: &str) -> Result<HeldName, Arc<Self>> {
+        match self.judge_name(host) {
+            NameVerdict::Answer => Ok(HeldName::Answer(self)),
+            NameVerdict::Wait { rev, .. } => Ok(HeldName::Wait(rev)),
+            NameVerdict::Refuse => Ok(HeldName::Refuse),
+            NameVerdict::NotMine => Err(self),
+        }
+    }
+
     pub(crate) fn judge_name(&self, host: &str) -> NameVerdict {
-        let permit = self.permit();
         let direct = self.snapshot.claims.name(host);
         let remembered = under_any(host, &self.remembered_suffixes);
         match &self.authority {
@@ -560,7 +546,7 @@ impl PublishedView {
             }
             Authority::Guarded { frozen, .. } => {
                 if direct {
-                    NameVerdict::Answer(permit)
+                    NameVerdict::Answer
                 } else if frozen.holds_name(host) {
                     if self.waiting_guarded {
                         NameVerdict::Wait {
@@ -570,13 +556,7 @@ impl PublishedView {
                     } else {
                         NameVerdict::Refuse
                     }
-                } else if !self.needs_login
-                    && remembered
-                    && matches!(
-                        self.claims,
-                        ClaimsState::Unsettled | ClaimsState::PendingRestart
-                    )
-                {
+                } else if remembered && self.awaits_netmap() {
                     NameVerdict::Wait {
                         rev: self.rev,
                         guarded: false,
@@ -585,37 +565,30 @@ impl PublishedView {
                     NameVerdict::NotMine
                 }
             }
-            Authority::Own => match self.claims {
-                ClaimsState::PendingRestart => {
-                    if remembered {
-                        NameVerdict::Wait {
-                            rev: self.rev,
-                            guarded: false,
-                        }
-                    } else {
-                        NameVerdict::NotMine
+            Authority::Own => {
+                if direct && self.claims != ClaimsState::PendingRestart {
+                    NameVerdict::Answer
+                } else if remembered && self.awaits_netmap() {
+                    NameVerdict::Wait {
+                        rev: self.rev,
+                        guarded: false,
                     }
+                } else {
+                    NameVerdict::NotMine
                 }
-                ClaimsState::Unsettled => {
-                    if direct {
-                        NameVerdict::Answer(permit)
-                    } else if remembered {
-                        NameVerdict::Wait {
-                            rev: self.rev,
-                            guarded: false,
-                        }
-                    } else {
-                        NameVerdict::NotMine
-                    }
-                }
-                ClaimsState::Settled | ClaimsState::Frozen => {
-                    if direct {
-                        NameVerdict::Answer(permit)
-                    } else {
-                        NameVerdict::NotMine
-                    }
-                }
-            },
+            }
+        }
+    }
+
+    fn awaits_netmap(&self) -> bool {
+        let unsaid = matches!(
+            self.claims,
+            ClaimsState::Unsettled | ClaimsState::PendingRestart
+        );
+        match self.authority {
+            Authority::Own => unsaid,
+            Authority::Guarded { .. } => unsaid && !self.needs_login,
+            Authority::Frozen(_) => false,
         }
     }
 
@@ -640,7 +613,7 @@ impl PublishedView {
 
     pub(crate) fn name(&self, host: &str) -> NameClaim {
         match self.judge_name(host) {
-            NameVerdict::Answer(_) | NameVerdict::Refuse => NameClaim::Yes,
+            NameVerdict::Answer | NameVerdict::Refuse => NameClaim::Yes,
             NameVerdict::Wait { guarded: true, .. } => NameClaim::Guarded,
             NameVerdict::Wait { guarded: false, .. } => NameClaim::Unsettled,
             NameVerdict::NotMine => NameClaim::No,
@@ -665,22 +638,9 @@ impl PublishedView {
         }
     }
 
+    /// Whether `judge_name` or `judge_addr` can still answer `Wait`.
     pub(crate) fn is_waiting(&self) -> bool {
-        match &self.authority {
-            Authority::Frozen(_) => false,
-            Authority::Guarded { .. } => {
-                self.waiting_guarded
-                    || (!self.needs_login
-                        && matches!(
-                            self.claims,
-                            ClaimsState::Unsettled | ClaimsState::PendingRestart
-                        ))
-            }
-            Authority::Own => matches!(
-                self.claims,
-                ClaimsState::Unsettled | ClaimsState::PendingRestart
-            ),
-        }
+        self.waiting_guarded || self.awaits_netmap()
     }
 }
 
@@ -755,5 +715,66 @@ impl StagedGuard {
 impl Drop for StagedGuard {
     fn drop(&mut self) {
         self.disarm();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `settled` returns on `is_waiting`, so it has to hold exactly while some name is told to
+    /// wait.
+    #[test]
+    fn a_view_is_waiting_exactly_while_some_name_is_told_to_wait() {
+        let frozen = Arc::new(FrozenClaims {
+            layers: Vec::new(),
+            names: vec!["before.test".into()],
+        });
+        let authorities = [
+            Authority::Own,
+            Authority::Guarded {
+                frozen: frozen.clone(),
+                origin: GuardOrigin::Restart,
+            },
+            Authority::Frozen(frozen),
+        ];
+        let claims = [
+            ClaimsState::Unsettled,
+            ClaimsState::Settled,
+            ClaimsState::PendingRestart,
+            ClaimsState::Frozen,
+        ];
+        let mut waited = 0;
+        for authority in &authorities {
+            for claims in claims {
+                for (active, needs_login) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let guarded = matches!(authority, Authority::Guarded { .. });
+                    let view = PublishedView {
+                        generation: 1,
+                        rev: 1,
+                        ready_stack_id: None,
+                        claims,
+                        authority: authority.clone(),
+                        waiting_guarded: active && guarded && !needs_login,
+                        needs_login,
+                        status: ViewStatus::Digest,
+                        snapshot: Arc::default(),
+                        remembered_suffixes: Arc::new(vec!["remembered.test".into()]),
+                    };
+                    let told = ["a.remembered.test", "before.test", "other.test"]
+                        .iter()
+                        .any(|host| matches!(view.judge_name(host), NameVerdict::Wait { .. }));
+                    assert_eq!(
+                        view.is_waiting(),
+                        told,
+                        "{authority:?} {claims:?} active={active} needs_login={needs_login}"
+                    );
+                    waited += usize::from(told);
+                }
+            }
+        }
+        assert!(waited > 0);
     }
 }

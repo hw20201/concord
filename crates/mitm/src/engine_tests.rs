@@ -906,7 +906,7 @@ async fn declined(
             }
             head
         }
-        Offer::Taken => panic!("the connection was taken"),
+        Offer::Taken | Offer::Serve(_) => panic!("the connection was taken"),
     }
 }
 
@@ -2555,8 +2555,10 @@ fn offer_watched(
         waiting,
     };
     let interceptor = rig.mitm.interceptor();
-    let offer =
-        tokio::spawn(async move { interceptor.offer(&flow, Box::new(far), Vec::new()).await });
+    let offer = tokio::spawn(async move {
+        crate::testing::finish_offer(interceptor.offer(&flow, Box::new(far), Vec::new()).await)
+            .await
+    });
     (near, waits, offer)
 }
 
@@ -2869,7 +2871,6 @@ async fn a_commit_carries_the_hosts_withdrawal_with_the_section() {
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let target = crate::testing::target_from_def(
         concord_config::mitm::MitmDef::read(&raw),
-        false,
         rig.mitm.current_trust(),
     );
     let prepared = rig.mitm.prepare(target, &tasks).await.unwrap();
@@ -2988,7 +2989,6 @@ async fn a_commit_dropping_the_pin_and_the_trust_binds_what_the_pin_chose() {
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let target = crate::testing::target_from_def(
         concord_config::mitm::MitmDef::read(&raw),
-        false,
         rig.mitm.current_trust(),
     );
     let prepared = rig.mitm.prepare(target, &tasks).await.unwrap();

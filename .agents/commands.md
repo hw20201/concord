@@ -116,7 +116,7 @@ every platform whose code the change touches.
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-for crate in concord-common concord-engine concord-mitm; do  # every member with default features
+for crate in concord-common concord-mitm; do  # every member with default features
   cargo clippy -p "$crate" --no-default-features --all-targets -- -D warnings
   cargo test -p "$crate" --no-default-features
 done
@@ -124,7 +124,7 @@ cargo xtask check-layers
 cargo xtask schema --check
 cargo xtask check-go                                     # crates/tsnet/go; skipped where go is missing
 cargo xtask test-h2                                      # vendor/h2 unit/doc + vendor/h2-tests (stock & split)
-cargo xtask test-vendor                                  # lib tests of vendored tokio, quinn-proto, h3, gotatun, mio
+cargo xtask test-vendor                                  # lib tests of vendored tokio, quinn-proto, h3, gotatun, mio, cpufeatures
 cargo deny check
 cargo xtask check-vendor-advisories                      # advisories with the patched crates as crates.io releases
 cargo check --locked --manifest-path fuzz/Cargo.toml
@@ -140,8 +140,9 @@ floating stable; a failure means bump `rust-toolchain.toml`), `feature-powerset.
 --feature-powerset`), `fuzz-smoke.yaml` (each fuzz target for two minutes), `coverage.yaml` (an lcov artifact, no
 threshold), `bench-smoke.yaml` (one short quick-tier round to show the harness runs; its numbers are not read),
 `kernel-peer.yaml` (`kernel_peer` and `stack_kernel_peer` with `CONCORD_KERNEL_PEER_EXTENDED=1`: 64 MiB transfers, a heavier
-impairment and five rounds each) and `platforms.yaml` (the Windows tests and vendored mio's, clippy for Windows on Arm and Intel macOS, the tests on Linux arm64, and the
-release `libconcord.so` of the other two Android ABIs against their budgets).
+impairment and five rounds each) and `platforms.yaml` (the Windows tests and vendored mio's, clippy for Windows on Arm
+and Intel macOS, vendored cpufeatures' tests on Windows on Arm, the tests on Linux arm64, and the release
+`libconcord.so` of the other two Android ABIs against their budgets).
 
 - `cargo test --workspace` also runs xtask's source checks: `stream_policy` holds every `Stream` wrapper to its
   declared capability policy (`rules.md`, Layering And Ownership); `vendor_patches` holds `vendor/` to the files
@@ -222,10 +223,7 @@ release `libconcord.so` of the other two Android ABIs against their budgets).
   `CONCORD_BLESS=1` rewrites them. An input a run once failed on is kept in `fuzz/findings/<target>/`, named for
   what it found, and its target's tests replay it. With nightly and `cargo-fuzz` they
   build as usual; point `CARGO_TARGET_DIR` at the main `target`. It depends on `libfuzzer-sys`, which is partly `NCSA`-licensed, so `cargo deny` does not check it.
-  On the Linux VM, `tls_record_read` has run 31 minutes, `netstack_frag` 15 from its seeds, `netstack_tcp` 20 from its
-  seeds and the units shorter runs before it had added, and each network-facing target 10 from its seeds; every
-  target has also run its two minutes as the weekly job does. They
-  were built on the pinned stable toolchain, with coverage instrumentation and no sanitizer (the fuzz workspace's
+  On the pinned stable toolchain they build with coverage instrumentation and no sanitizer (the fuzz workspace's
   dependencies are fetched first, `cargo fetch --locked --manifest-path fuzz/Cargo.toml`, as its lockfile is separate):
 
   ```sh

@@ -189,7 +189,7 @@ impl Reader {
                 batch,
                 one,
             } => {
-                if UdpBatch::RECEIVES {
+                if UdpBatch::CARRIER_RECEIVES {
                     poll_fn(|cx| {
                         loop {
                             match socket.poll_recv_ready(cx) {
@@ -204,7 +204,7 @@ impl Reader {
                     })
                     .await?;
                     for (data, from) in batch.iter() {
-                        if from == *peer {
+                        if *from == Address::Socket(*peer) {
                             each(data);
                         }
                     }

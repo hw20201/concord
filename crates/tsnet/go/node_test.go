@@ -98,6 +98,7 @@ func TestStopWaitsForTheInFlightReadableCallback(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{})}
 	close(n.startDone)
+	n.logins = n.newLogins()
 	n.backend = serverBackend{n}
 	n.tun = newPacketTun(n.cb, n.gate, func(string) {})
 	if n.tun == nil {
@@ -1105,8 +1106,8 @@ func TestRxRingAllocationFailureRefusesStartAndReturnsError(t *testing.T) {
 }
 
 func TestCTSSendNullZeroAndGSO(t *testing.T) {
-	if got := testABIVersion(); got != 10 {
-		t.Fatalf("cts_abi_version() = %d, want 10", got)
+	if got := testABIVersion(); got != 12 {
+		t.Fatalf("cts_abi_version() = %d, want 12", got)
 	}
 	pt := testTun()
 	defer pt.free()
@@ -1210,6 +1211,7 @@ func TestLinkChangeBeforeStartCompletesIsDeliveredOnceStarted(t *testing.T) {
 			Logf:       func(string, ...any) {},
 		}
 		n.backend = serverBackend{n}
+		n.logins = n.newLogins()
 		id := nextID.Add(1)
 		nodesMu.Lock()
 		nodes[id] = n
@@ -1268,7 +1270,6 @@ func TestAddrsTrackerTransitions(t *testing.T) {
 		state          *ipn.State
 		v4             netip.Addr
 		wantCheckAddrs bool
-		wantStartLogin bool
 		wantEmit       bool
 		wantIPv4       string
 	}{
@@ -1277,7 +1278,7 @@ func TestAddrsTrackerTransitions(t *testing.T) {
 			state: statePtr(ipn.NoState),
 		},
 		{
-			name:  "startup NeedsLogin before Running does not call StartLoginInteractive",
+			name:  "startup NeedsLogin does not check addrs",
 			state: statePtr(ipn.NeedsLogin),
 		},
 		{
@@ -1295,7 +1296,6 @@ func TestAddrsTrackerTransitions(t *testing.T) {
 			name:           "nil state while Running with unchanged IP suppresses duplicate",
 			v4:             v4a,
 			wantCheckAddrs: true,
-			wantEmit:       false,
 		},
 		{
 			name:           "nil state while Running with new IP emits update",
@@ -1305,16 +1305,11 @@ func TestAddrsTrackerTransitions(t *testing.T) {
 			wantIPv4:       "100.64.0.3",
 		},
 		{
-			name:           "Running to NeedsLogin triggers StartLoginInteractive once",
-			state:          statePtr(ipn.NeedsLogin),
-			wantStartLogin: true,
-		},
-		{
-			name:  "repeated NeedsLogin without re-entering Running does not re-trigger",
+			name:  "Running to NeedsLogin",
 			state: statePtr(ipn.NeedsLogin),
 		},
 		{
-			name:           "same-IP recovery after NeedsLogin re-emits ADDRS and rearms tracker",
+			name:           "same-IP recovery after NeedsLogin re-emits ADDRS",
 			state:          statePtr(ipn.Running),
 			v4:             v4b,
 			wantCheckAddrs: true,
@@ -1322,22 +1317,12 @@ func TestAddrsTrackerTransitions(t *testing.T) {
 			wantIPv4:       "100.64.0.3",
 		},
 		{
-			name:     "LoginURL followed by NeedsLogin skips duplicate StartLoginInteractive",
-			loginURL: true,
-			state:    statePtr(ipn.NeedsLogin),
-		},
-		{
-			name:           "same-IP recovery after LoginURL re-emits ADDRS and rearms tracker",
-			state:          statePtr(ipn.Running),
+			name:           "a login URL while Running re-emits ADDRS",
+			loginURL:       true,
 			v4:             v4b,
 			wantCheckAddrs: true,
 			wantEmit:       true,
 			wantIPv4:       "100.64.0.3",
-		},
-		{
-			name:           "second Running to NeedsLogin triggers StartLoginInteractive again",
-			state:          statePtr(ipn.NeedsLogin),
-			wantStartLogin: true,
 		},
 	}
 
@@ -1346,12 +1331,11 @@ func TestAddrsTrackerTransitions(t *testing.T) {
 		if step.loginURL {
 			tr.onLoginURL()
 		}
-		act := tr.onNotify(step.state)
-		if act.checkAddrs != step.wantCheckAddrs || act.startLogin != step.wantStartLogin {
-			t.Fatalf("%s: onNotify = %+v, want checkAddrs=%v startLogin=%v",
-				step.name, act, step.wantCheckAddrs, step.wantStartLogin)
+		check := tr.onNotify(step.state)
+		if check != step.wantCheckAddrs {
+			t.Fatalf("%s: onNotify = %v, want %v", step.name, check, step.wantCheckAddrs)
 		}
-		if !act.checkAddrs {
+		if !check {
 			continue
 		}
 		addrs, emit := tr.onAddrs(step.v4, netip.Addr{})
@@ -1513,6 +1497,7 @@ func TestPrefsFailureStillClosesStartedServerOnStop(t *testing.T) {
 		startDone: make(chan struct{}),
 		digestDue: make(chan struct{}, 1),
 	}
+	n.logins = n.newLogins()
 	n.backend = serverBackend{n}
 	n.tun = newPacketTun(n.cb, n.gate, func(string) {})
 	if n.tun == nil {

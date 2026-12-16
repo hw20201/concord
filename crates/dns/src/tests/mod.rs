@@ -1,7 +1,7 @@
 mod alloc;
 mod hardening;
 mod mesh;
-mod scripts;
+pub(super) mod scripts;
 mod shared_dial;
 pub(super) mod support;
 
@@ -215,6 +215,34 @@ async fn doh3_and_doq_go_through_the_outbound_they_name_direct_included() {
 }
 
 #[tokio::test]
+async fn a_tcp_upstream_by_name_gives_an_outbound_that_needs_one_an_address() {
+    let bootstrap = serve_udp(answer_with(Ipv4Addr::new(10, 0, 2, 1)), Duration::ZERO).await;
+    for (url, port) in [
+        ("tcp://upstream.test", 53),
+        ("tls://upstream.test", 853),
+        ("https://upstream.test/dns-query", 443),
+    ] {
+        let address = Address::Socket(std::net::SocketAddr::from(([10, 0, 2, 1], port)));
+        for (via, target) in [
+            ("DIRECT", address),
+            ("node", Address::new("upstream.test", port)),
+        ] {
+            let dialer = UdpDialer::new(&["DIRECT", "node"]);
+            let mut cfg = config(&[format!("{url}#{via}")]);
+            cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+            let resolver = build_over(&cfg, &dialer);
+            lookup_v4(&resolver, "a.over.test").await.unwrap_err();
+            let connects = dialer.connects();
+            assert_eq!(
+                connects.first(),
+                Some(&(via.to_string(), target)),
+                "{url}#{via}: {connects:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn doq_through_an_outbound_without_udp_fails_with_its_error() {
     let quic = serve_quic(answer_with(Ipv4Addr::new(10, 0, 1, 3))).await;
     let dialer = Arc::new(NodeDialer {
@@ -317,6 +345,7 @@ impl crate::UpstreamDialer for Rejecting {
         &self,
         _via: &str,
         _target: &Address,
+        _lookup: &dyn crate::UpstreamLookup,
     ) -> std::io::Result<concord_common::BoxStream> {
         Err(concord_common::CoreError::Rejected("REJECT".into()).into())
     }
@@ -833,8 +862,8 @@ fn a_replacing_resolver_shares_a_pool_only_where_it_allocates_alike() {
     let replace = |cfg: &concord_config::dns::DnsConfig, stored: bool| {
         let mut deps = deps(&sink);
         deps.store_fake_ip = stored;
-        let new =
-            crate::Resolver::replacing(cfg, &HostsConfig::default(), deps, Some(&old)).unwrap();
+        let new = crate::Resolver::replacing(cfg, &HostsConfig::default(), deps, Some(&old), None)
+            .unwrap();
         let cold = new.patch_from(&old).len();
         (new, cold)
     };
@@ -1431,4 +1460,35 @@ async fn a_cache_hit_is_a_copy_the_caller_may_change() {
         2,
         "an AAAA question is not answered from the A entry"
     );
+}
+
+#[tokio::test]
+async fn dns_memory_counts_distinct_caches_and_pools_once() {
+    let server = serve_udp(answer_with(Ipv4Addr::LOCALHOST), Duration::ZERO).await;
+    let mut cfg = fake_ip_config(server.udp_url());
+    cfg.ipv6 = false;
+    let (mut resolver, _) = build(&cfg);
+    let empty = resolver.memory_usage();
+    assert_eq!(empty.cache_entries, Some(0));
+    assert_eq!(empty.fake_ip_v4.unwrap().0, 0);
+    assert_eq!(empty.fake_ip_v6, None);
+    assert_eq!(empty.fake_ip_storage_bytes, Some(0));
+    lookup_v4(&resolver, "cache.test").await.unwrap();
+    ask_a(&resolver, "a.fake.test").await;
+    let single = resolver.memory_usage();
+    assert_eq!(single.cache_entries, Some(1));
+    assert_eq!(single.fake_ip_v4.unwrap().0, 1);
+    assert!(single.cache_storage_bytes.unwrap() > 0);
+    assert!(single.fake_ip_storage_bytes.unwrap() > 0);
+    let (mut own, _) = build(&cfg);
+    let inner = Arc::get_mut(&mut own).unwrap();
+    inner.main = resolver.main.clone();
+    inner.enhancer.pool4 = resolver.enhancer.pool4.clone();
+    Arc::get_mut(&mut resolver).unwrap().own = Some(own);
+    assert_eq!(resolver.memory_usage(), single);
+    resolver.clear_cache();
+    resolver.flush_fake_ip();
+    let cleared = resolver.memory_usage();
+    assert_eq!(cleared.cache_entries, Some(0));
+    assert_eq!(cleared.fake_ip_v4.unwrap().0, 0);
 }

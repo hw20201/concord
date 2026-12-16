@@ -20,7 +20,6 @@ use rustls::crypto::aws_lc_rs;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::watch;
@@ -35,8 +34,8 @@ pub const KEY_FILE_NAME: &str = "ca.key";
 pub const AUTHORITY_DIR: &str = "mitm";
 
 const CA_VALIDITY: Duration = Duration::days(10 * 365);
-const LEAF_VALIDITY: Duration = Duration::days(365);
-const LEAF_RENEWAL: Duration = Duration::days(30);
+const LEAF_VALIDITY: Duration = Duration::days(45);
+const LEAF_RENEWAL: Duration = Duration::days(15);
 const BACKDATE: Duration = Duration::hours(1);
 const MAX_COMMON_NAME: usize = 64;
 
@@ -64,14 +63,12 @@ fn read_error(err: io::Error) -> CaError {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct CertificateInfo {
     pub pem: String,
     pub fingerprint: String,
     pub subject: String,
-    #[serde(rename = "not-before", with = "time::serde::rfc3339")]
     pub not_before: OffsetDateTime,
-    #[serde(rename = "not-after", with = "time::serde::rfc3339")]
     pub not_after: OffsetDateTime,
 }
 
@@ -87,6 +84,7 @@ struct Leaf {
 
 #[derive(Default)]
 struct LeafCache {
+    der_bytes: usize,
     leaves: HashMap<String, (Arc<Leaf>, u64)>,
     tick: u64,
 }
@@ -106,7 +104,11 @@ impl LeafCache {
 
     fn insert(&mut self, host: String, leaf: Arc<Leaf>, size: usize) {
         self.tick += 1;
-        self.leaves.insert(host, (leaf, self.tick));
+        let bytes = leaf.der.len();
+        if let Some((old, _)) = self.leaves.insert(host, (leaf, self.tick)) {
+            self.der_bytes -= old.der.len();
+        }
+        self.der_bytes += bytes;
         while self.leaves.len() > size.max(1) {
             let oldest = self
                 .leaves
@@ -114,7 +116,11 @@ impl LeafCache {
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(host, _)| host.clone());
             match oldest {
-                Some(host) => self.leaves.remove(&host),
+                Some(host) => {
+                    if let Some((old, _)) = self.leaves.remove(&host) {
+                        self.der_bytes -= old.der.len();
+                    }
+                }
                 None => break,
             };
         }
@@ -271,7 +277,7 @@ impl Ca {
 
     fn cache_leaf(&self, host: String, leaf: Arc<Leaf>) {
         let size = match self.cache_size.load(Ordering::Relaxed) {
-            0 => crate::limits::DESKTOP_CERTIFICATE_CACHE as usize,
+            0 => crate::limits::DEFAULT_CERTIFICATE_CACHE as usize,
             size => size,
         };
         lock(&self.leaves).insert(host, leaf, size);
@@ -462,7 +468,7 @@ fn parse_ca(cert_pem: &str, key_pem: &str) -> Result<Ca, CaError> {
         },
         leaves: Mutex::default(),
         inflight: Mutex::default(),
-        cache_size: AtomicUsize::new(crate::limits::DESKTOP_CERTIFICATE_CACHE as usize),
+        cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
         retired: CancellationToken::new(),
         sessions: Sessions::new(),
         next_leaf: AtomicUsize::new(0),
@@ -557,8 +563,14 @@ impl Authority {
                 pinned: leave.child_token(),
             }),
             state_lock: Mutex::new(0),
-            cache_size: AtomicUsize::new(crate::limits::DESKTOP_CERTIFICATE_CACHE as usize),
+            cache_size: AtomicUsize::new(crate::limits::DEFAULT_CERTIFICATE_CACHE as usize),
         }
+    }
+
+    pub(crate) fn leaf_memory(&self) -> Option<(usize, usize)> {
+        let state = self.state.load();
+        let cache = state.ca.ready()?.leaves.try_lock().ok()?;
+        Some((cache.leaves.len(), cache.der_bytes))
     }
 
     /// Sizes the leaf cache of the CA in use and of every one read or made after it.
@@ -928,6 +940,28 @@ mod tests {
     }
 
     #[test]
+    fn leaf_memory_does_not_load_a_ca_and_tracks_replacement_and_eviction() {
+        let (_dir, home) = home();
+        let authority = Authority::new(home);
+        assert_eq!(authority.leaf_memory(), None);
+        assert!(unread(&authority));
+        authority.set_cache_size(1);
+        let ca = authority.renew().unwrap();
+        assert_eq!(authority.leaf_memory(), Some((0, 0)));
+        ca.leaf("a.test").unwrap();
+        let replacement = Arc::new(ca.issue("a.test", OffsetDateTime::now_utc()).unwrap());
+        ca.cache_leaf("a.test".into(), replacement.clone());
+        assert_eq!(authority.leaf_memory(), Some((1, replacement.der.len())));
+        let b = ca.leaf("longer.test").unwrap();
+        assert_eq!(authority.leaf_memory(), Some((1, b.der.len())));
+        let guard = lock(&ca.leaves);
+        assert_eq!(authority.leaf_memory(), None);
+        drop(guard);
+        authority.renew().unwrap();
+        assert_eq!(authority.leaf_memory(), Some((0, 0)));
+    }
+
+    #[test]
     fn the_leaf_cache_evicts_the_least_recently_used() {
         let (_dir, home) = home();
         let ca = generate_ca(&home).unwrap();
@@ -1226,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_leaf_is_reissued_once_it_is_thirty_days_old() {
+    fn a_cached_leaf_is_reissued_once_it_is_fifteen_days_old() {
         let (_dir, home) = home();
         let ca = generate_ca(&home).unwrap();
         let base = OffsetDateTime::now_utc();
@@ -1234,32 +1268,38 @@ mod tests {
         let mut cache = LeafCache::default();
         cache.insert("renew-boundary.test".into(), issued.clone(), 4);
 
-        let almost = base + Duration::days(30) - Duration::seconds(1);
+        let almost = base + Duration::days(15) - Duration::seconds(1);
         assert!(cache.get("renew-boundary.test", almost).is_some());
         assert!(
             cache
-                .get("renew-boundary.test", base + Duration::days(30))
+                .get("renew-boundary.test", base + Duration::days(15))
                 .is_none()
         );
         let clock_set_back = base - Duration::seconds(1);
         assert!(cache.get("renew-boundary.test", clock_set_back).is_none());
     }
 
+    /// Chromium takes a CA in Android's system store for a public root and refuses a leaf of it
+    /// that spans too long: `HasTooLongValidity` in `net/cert/cert_verify_proc.cc`, whose lowest
+    /// limit is 47 days, for leaves issued from March 2029.
     #[test]
-    fn a_leaf_stays_valid_for_a_year_and_accepts_a_client_clock_an_hour_slow() {
+    fn a_leaf_spans_what_chromium_accepts_and_allows_for_a_wrong_client_clock() {
         let (_dir, home) = home();
         let ca = generate_ca(&home).unwrap();
-        let der = ca.leaf_der("year.example.test").unwrap();
+        let der = ca.leaf_der("span.example.test").unwrap();
         let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der).unwrap();
-        let validity = cert.validity();
-        let lifetime = validity.not_after.timestamp() - validity.not_before.timestamp();
-        assert_eq!(
-            lifetime,
-            (Duration::days(365) + Duration::hours(1)).whole_seconds()
-        );
+        let not_before = cert.validity().not_before.timestamp();
+        let not_after = cert.validity().not_after.timestamp();
+        let span = not_after - not_before;
+        assert!(span <= Duration::days(47).whole_seconds(), "{span} s");
+
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        assert!(validity.not_before.timestamp() <= now - 3599);
-        assert!(validity.not_after.timestamp() >= now + Duration::days(365).whole_seconds() - 60);
+        assert!(not_before <= now - 3599, "a clock an hour slow");
+        let left_at_renewal = not_after - now - LEAF_RENEWAL.whole_seconds();
+        assert!(
+            left_at_renewal >= Duration::days(30).whole_seconds() - 60,
+            "a clock a month fast: {left_at_renewal} s"
+        );
     }
 
     #[test]

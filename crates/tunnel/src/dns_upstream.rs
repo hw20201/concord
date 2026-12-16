@@ -11,10 +11,12 @@ use async_trait::async_trait;
 use concord_common::packet::PacketSession;
 use concord_common::sync::lock;
 use concord_common::{Address, BoxStream, InboundKind, io_error};
-use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamTunnel};
+use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 
-use crate::flow::MeshUse;
+use crate::flow::{FlowState, MeshUse};
+use crate::route::Decision;
 use crate::runtime::{Inner, LiveOptions, Runtime};
+use crate::target::stream_target;
 use crate::tcp;
 
 /// The runtime a config's dialers dial in. While the config is being built it has none,
@@ -123,6 +125,7 @@ impl Dialing {
         &'a self,
         via: &'a str,
         target: &'a Address,
+        lookup: Option<&'a dyn UpstreamLookup>,
     ) -> io::Result<(&'a Held, tcp::Own<'a>)> {
         let held = self
             .held
@@ -133,6 +136,7 @@ impl Dialing {
             proxy: (via != RESPECT_RULES).then_some(via),
             mesh_use: self.mesh_use,
             live: held.live,
+            lookup,
         };
         Ok((held, own))
     }
@@ -146,14 +150,52 @@ impl UpstreamDialer for Dialing {
             .is_some_and(|held| held.runtime.outbounds.node(via).is_some())
     }
 
-    async fn connect(&self, via: &str, target: &Address) -> io::Result<BoxStream> {
-        let (held, own) = self.own(via, target)?;
+    async fn connect(
+        &self,
+        via: &str,
+        target: &Address,
+        lookup: &dyn UpstreamLookup,
+    ) -> io::Result<BoxStream> {
+        // The rules would look a name up with this resolver, so they are given its address.
+        let ruled;
+        let target = if via == RESPECT_RULES {
+            ruled = lookup.lookup(target).await?;
+            &ruled
+        } else {
+            target
+        };
+        let (held, own) = self.own(via, target, Some(lookup))?;
         let dialed = tcp::dial_inner(&held.inner, &held.runtime, own).await;
         dialed.map(|(stream, _)| stream)
     }
 
     async fn bind_udp(&self, via: &str, target: &Address) -> io::Result<Arc<dyn PacketSession>> {
-        let (held, own) = self.own(via, target)?;
+        let (held, own) = self.own(via, target, None)?;
         tcp::associate_inner(&held.inner, &held.runtime, own).await
     }
 }
+
+pub(crate) struct Upstream<'a> {
+    pub lookup: &'a dyn UpstreamLookup,
+    pub selected: Option<Address>,
+}
+
+impl Upstream<'_> {
+    /// None asks for bootstrap. Only the hosts pick is shared across different exits.
+    pub fn aim(&mut self, rt: &Runtime, flow: &mut FlowState, via: &Decision) -> Option<Address> {
+        if let Some(claimed) = via.claimed_target(flow) {
+            return Some(claimed);
+        }
+        let l3 = via.leaf.info().kind.is_l3();
+        if l3 && matches!(flow.meta.dst, Address::Socket(_)) {
+            return Some(flow.meta.dst.clone());
+        }
+        let dst = self
+            .selected
+            .get_or_insert_with(|| stream_target(rt, flow, via));
+        (!l3 || dst.ip().is_some()).then(|| dst.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests;

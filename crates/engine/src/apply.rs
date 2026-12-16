@@ -39,7 +39,7 @@ use crate::ops::on_parse_stack;
 use crate::resources::{GeoUpdater, GeoUrls, Identity, RuleProviders, TunnelFetcher};
 use crate::route::RouteCounters;
 use crate::trust::TrustCache;
-use crate::views::{WarningView, log_warnings, warning_views};
+use crate::views::{ConfigWarnings, log_warnings};
 
 pub(crate) struct Options {
     pub current: Arc<ArcSwap<CoreOptions>>,
@@ -153,13 +153,14 @@ impl RuleEnv for DnsRules {
             .rule_sets
             .get(name)
             .ok_or_else(|| format!("not found rule-set: {name}"))?;
-        if handle.behavior() == concord_rules::Behavior::Domain {
+        if handle.declared() == Some(concord_rules::Behavior::Domain) {
             return Err(format!(
                 "rule provider type error, expect ipcidr,actual {}",
-                handle.behavior().name()
+                concord_rules::Behavior::Domain.name()
             )
             .into());
         }
+        handle.use_for_ip();
         Ok(Arc::new(RuleSetIp(handle, self.geo.clone())))
     }
 }
@@ -260,7 +261,6 @@ pub(crate) struct Applied {
     pub mesh: Option<concord_mesh::TailscaleSpec>,
     pub stop: CancellationToken,
     /// What the listeners' servers keep across reloads; the next config builds from it.
-    #[cfg(feature = "server")]
     pub carried: crate::inbounds::Carried,
 }
 
@@ -271,7 +271,7 @@ pub(crate) struct Built {
     pub outbounds: Arc<Outbounds>,
     pub rule_providers: Arc<RuleProviders>,
     pub deferred_geo: Vec<GeoFile>,
-    pub warnings: Vec<WarningView>,
+    pub warnings: ConfigWarnings,
     pub mitm: concord_config::MitmDef,
     pub modules: Vec<concord_config::mitm::modules::AppliedModule>,
     pub trust: Arc<TrustStore>,
@@ -336,6 +336,7 @@ pub(crate) struct Shared {
     pub fetcher: Arc<TunnelFetcher>,
     /// Those of the config in force; the next config starts its rule sets from them.
     pub rule_providers: ArcSwapOption<RuleProviders>,
+    pub dns_endpoint: Arc<ArcSwapOption<std::net::SocketAddr>>,
     pub fake_ip_store: Arc<FakeIpStore>,
     pub android: bool,
     pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
@@ -429,7 +430,7 @@ async fn fetch_geo(
 /// What this build can run: nodes outside it are quarantined, and a rule outside it
 /// refuses the config. mihomo reads a UID only on Linux and Android.
 pub(crate) fn capabilities() -> Capabilities {
-    let mut capabilities = concord_proxy::capabilities();
+    let mut capabilities = Capabilities::full();
     if !concord_platform::owner::READS_UID {
         capabilities.rule_types.retain(|name| *name != "UID");
     }
@@ -441,10 +442,6 @@ pub(crate) fn capabilities() -> Capabilities {
 /// `previous`, the config in force, only read.
 pub(crate) async fn build(
     shared: &Shared,
-    #[cfg_attr(
-        not(feature = "server"),
-        expect(unused_variables, reason = "only servers carry state across reloads")
-    )]
     previous: Option<&Applied>,
     home: &Arc<HomeDir>,
     mut profile: Profile,
@@ -459,7 +456,7 @@ pub(crate) async fn build(
 
     let store = Arc::new(RuleSetStore::new());
     let rule_providers = Arc::new(RuleProviders::new(
-        &profile.rule_providers,
+        std::mem::take(&mut profile.rule_providers),
         &store,
         &shared.geo,
         home.clone(),
@@ -468,7 +465,7 @@ pub(crate) async fn build(
         shared.route.clone(),
     )?);
     if let Some(previous) = shared.rule_providers.load().as_deref() {
-        carry_rule_sets(&rule_providers, previous);
+        rule_providers.carry_from(previous);
     }
     let env = Arc::new(CompileEnv::new(shared.geo.store.clone(), store.clone()));
     let program = compile_program(shared, &globals, &mut profile, &env).await?;
@@ -498,8 +495,8 @@ pub(crate) async fn build(
     let nodes = outbounds.env().nodes.clone();
     let mesh_spec = tailscale_spec(shared, home, &profile, staged_mesh, &dns, nodes)?;
 
-    let warnings = warning_views(&profile, shared.android);
-    log_warnings(&warnings);
+    let warnings = ConfigWarnings::new(&profile, &outbounds);
+    log_warnings(&warnings.read());
     let deferred_geo = program.deferred_geo().to_vec();
 
     let runtime = Runtime::new(concord_tunnel::RuntimeParts {
@@ -517,11 +514,8 @@ pub(crate) async fn build(
             ..LiveOptions::default()
         },
     });
-    #[cfg(feature = "server")]
     let (inbounds, carried) =
         build_inbounds(shared, previous, home, &trust, dns, &profile.inbounds);
-    #[cfg(not(feature = "server"))]
-    let inbounds = crate::inbounds::build(&profile.inbounds);
     let applied = Applied {
         inbounds,
         inbound_tls: None,
@@ -540,7 +534,6 @@ pub(crate) async fn build(
         general: profile.general,
         mesh: mesh_spec,
         stop: CancellationToken::new(),
-        #[cfg(feature = "server")]
         carried,
     };
     Ok(Built {
@@ -558,7 +551,6 @@ pub(crate) async fn build(
     })
 }
 
-#[cfg(feature = "server")]
 fn build_inbounds(
     shared: &Shared,
     previous: Option<&Applied>,
@@ -630,7 +622,9 @@ async fn build_dns(
             own_dialer: own.clone(),
         };
         let old = shareable.map(|dns| &**dns);
-        match Resolver::replacing(&profile.dns, &profile.hosts, deps, old) {
+        let endpoint = shared.dns_endpoint.clone();
+        let bound = Arc::new(move || endpoint.load().as_deref().copied());
+        match Resolver::replacing(&profile.dns, &profile.hosts, deps, old, Some(bound)) {
             Ok(resolver) => break resolver,
             Err(err) => match GeoProblem::in_dns(&err) {
                 Some(problem) if fetched.insert(problem) => {
@@ -648,20 +642,6 @@ async fn build_dns(
         shared.fake_ip_store.restore(home, cold);
     }
     Ok((dns, upstreams))
-}
-
-/// Starts each rule set with what the previous config's provider of the same name, source,
-/// behavior and format holds, so its rules keep matching until this config's first load.
-fn carry_rule_sets(providers: &RuleProviders, previous: &RuleProviders) {
-    for provider in &providers.list {
-        let def = &provider.def;
-        if let Some(old) = previous.get(&def.name).filter(|old| {
-            (&old.def.source, old.def.behavior, old.def.format)
-                == (&def.source, def.behavior, def.format)
-        }) {
-            provider.handle.take_from(&old.handle);
-        }
-    }
 }
 
 #[expect(

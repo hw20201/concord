@@ -9,28 +9,51 @@ deliberate differences, what is left out, and what is supported only in part.
 |---|---|
 | The profile is rejected, and the built-in empty config runs instead, routing everything direct | The profile is wrong: an unknown or malformed rule, an illegal field, a reference to something that does not exist |
 | The node is set aside with a warning | The node uses something Concord does not support, or its options cannot be built into a working node (a certificate that cannot be read, a malformed fingerprint pin, REALITY over `ws`). A group left empty by this, or whose selected node was set aside, refuses connections instead of falling back to another member; `empty-fallback` applies when given |
-| The key is ignored, with a warning | Ignoring it changes behaviour: where traffic goes, which nodes or groups work, how names resolve, what the TUN captures, whether an inbound starts, or whether a MITM rule applies |
-| The key is ignored, noted at `info` | Ignoring it changes none of that: it only means Concord reads the profile differently from mihomo or not at all |
+| The key is ignored, with a warning | The result differs from mihomo on this platform, mihomo reports an error too, or a declaration for a Concord extension has no effect |
+| The key is ignored, noted at `info` | The result matches mihomo on this platform and mihomo reports no error |
 | The key is accepted with no effect and no report | It only picks how mihomo does something that Concord does its own way, such as `geodata-mode`, `geox-url.geoip`, `geodata-loader`, `geosite-matcher`, `etag-support`, `tun.stack` and the TUN's `gso-max-size`, `recvmsgx`, `sendmsgx` and `processors-per-channel` |
 
-A report entry has the level `warning` when the behaviour differs from what the profile says, and `info` otherwise.
-The warnings are a node or group that does not work or dials differently (including a group's dropped members or ignored
-`default-selected`, a node's ignored `ws-path` and `ws-headers`, a group's ignored `dialer-proxy`, `interface-name` and
-`routing-mark`, and a provider left empty), a DNS upstream or `dns.fallback` that is left out, a `dhcp://` upstream
-that runs as `system://`, a `hosts` entry naming no declared `dns` script, a rule naming no declared script, a port or
-an inbound that stays closed or serves plaintext where the profile asks for TLS, a MITM section or line that does not apply, and a TUN key that changes what is
-captured (the scope keys, `inet6-address`, `auto-redirect` and `loopback-address`). Every other entry is `info`: an unknown or unsupported key, a number that takes its default, a node option
-Concord reads differently, a `hosts` entry that is skipped for another reason, another option of an inbound listener, a TUN
-setting that differs (`congestion-controller`, `gso`), the TUN's package keys (`include-package`, `exclude-package`
-and `include-android-user`, whose apps the host picks), and a key an embedding app owns. `config.warnings` and `concord -t`
-return both levels, each with its `level` and a stable `code`; an `info` entry reaches only the log, at the `info`
-level, and an app that lists warnings shows none for a profile that has only those.
+A report entry reaches `warning` in three cases.
+
+- The result differs from mihomo on the platform running the profile. For example, Concord treats a
+  `dhcp://<interface>` DNS server as a system resolver, and on Linux it ignores the route sets that mihomo
+  applies with both `tun.auto-route` and `tun.auto-redirect` enabled.
+- mihomo rejects the profile or reports an error for the same item. For example, an out-of-range
+  `mixed-port` leaves the listener closed.
+- A declaration for a feature that mihomo lacks has no effect. Examples include a rule that names a missing
+  script and a malformed MITM rule that Concord skips.
+
+When the outcome matches and mihomo only logs a warning or stays silent, the entry is `info`. For example,
+both cores leave TLS off on an HTTP listener given only a certificate or only a private key and no client
+authentication settings. An incomplete pair with client authentication settings still triggers a warning.
+With the top-level boolean `ipv6: false`, both leave a valid `tun.inet6-address` list unused. A numeric `ipv6: 0` still triggers a
+desktop warning because mihomo rejects it. A malformed prefix still triggers a desktop warning.
+
+A boolean `tun.auto-redirect` is always `info`. On Linux it changes how TCP is forwarded. The two
+route set lists warn only on desktop Linux with both `auto-route` and `auto-redirect` enabled.
+Desktop Linux also warns for any nonempty MAC, UID range or port range list. mihomo parses these
+before deciding which filters to apply. Other platforms report string lists at `info`. Concord does
+not check the format of individual MAC addresses or ranges. A non-boolean `auto-redirect` or a
+nonempty filter or route set value other than a list of strings warns on every platform.
+
+`config.warnings` and `concord -t` return both levels, each with its `level` and a stable `code`; an `info` entry reaches
+only the log, at the `info` level, and an app that lists warnings shows none for a profile that has only those.
+
+Setting a top-level `port`, `mixed-port`, `socks-port`, `redir-port` or `tproxy-port` to 0 turns off that listener.
+In a listener address or port range that supports automatic port selection, 0 asks the system to choose a port.
+
+On Android, Concord skips privileged ports 1 through 1023 in the profile.
+This applies to `dns.listen`, `port`, `socks-port`, `mixed-port`, `redir-port`, `tproxy-port`, `listeners`, `ss-config`,
+`vmess-config`, `tuic-server` and tunnels. A skipped port gets a `privileged_port` entry and does not count as a service
+that failed to start. Inside the VPN the TUN still answers DNS. At run time Concord tries a privileged port set by
+`config.patch` and reports any failure.
 
 A key that a node's type does not have in mihomo, such as `reality-opts` on `hysteria2` or `alpn` on `socks5`, is
 ignored and noted at `info`, as is a `smux` that is not a map. A number mihomo keeps without checking its range, such as
-`mixed-port: 70000`, `dns.fake-ip-ttl: -1` or a negative `heartbeat-interval` on a node, is ignored and reported as
-`out_of_range`: a port leaves its listener closed, which is a `warning`, and any other number takes its default, which
-is `info`. A number that picks a protocol version, such as `version` on `snell`, is still refused. Settings whose loss
+`mixed-port: 70000`, `dns.fake-ip-ttl: -1` or a negative `heartbeat-interval` on a node, is ignored. A port leaves its
+listener closed, which is a `warning` with the code `out_of_range`. Any other number takes its default, which is `info`:
+the code is `proxy_option` on a node, `listener_option` on a listener and `out_of_range` elsewhere. A number that picks
+a protocol version, such as `version` on `snell`, is still refused. Settings whose loss
 would change routing or widen exposure are never ignored silently, and keys that name a server's identity
 (`fingerprint`, `certificate`, `reality-opts`) are never dropped while the node keeps working.
 
@@ -75,6 +98,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | `profile.store-fake-ip` | Persists each new mapping to `cache.db` (bbolt) immediately on allocation with no entry cap, and writes the cursor on shutdown | Keeps at most 65,536 entries per pool in memory and rewrites `fake-ip.cache` / `fake-ip6.cache` whole 5 min after the first unsaved change, and at once on graceful shutdown or reload. If the process is killed or power is lost (including an Android low-memory kill), the mappings not yet written can be lost (the last 5 min when writes succeed; more while a write is slow or failing), and recency changed by lookups alone reverts to the last write; after restart those domains receive new fake IPs, and applications holding the old ones recover once their DNS cache expires. A file in the framed format of earlier standalone previews (`CFI2`) is not read, so those mappings start empty once. A file with a cut record or an address outside the range is refused whole; one cut exactly between two records reads as a smaller pool |
 | `dns.fallback-filter` left out | `geoip: true`, `geoip-code: CN` | `geoip: false` and no code, so no region is singled out; `geoip: true` without a `geoip-code` skips the GeoIP filter |
 | The process name of connections the core opens itself (provider updates, health checks, DNS through the tunnel) | `mihomo`, in the connections API, the routing log and `PROCESS-NAME` | `concord` |
+| A UDP flow on Windows from a port that one process binds on the source address and another on the wildcard | The process of whichever socket the system table lists first | The process bound to the source address |
 | The hop a node's `dialer-proxy` dials | Listed as a connection of its own, so the bytes count once for it and once for the outer connection | Not listed; the outer connection is listed and its bytes count once |
 | File providers | Reloaded on file-system events | Reloaded by polling the file every 2 s |
 | A provider `path` outside the home directory, or one that passes through a symlink | Read when `SAFE_PATHS` lists the directory; a symlink is followed | Refused: the apply fails, naming the provider and the path |
@@ -92,7 +116,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | An OpenVPN node without `ping` or `ping-restart` whose server pushes them | The pushed values are ignored, so a tunnel left idle past the server's timeout is not noticed and the next dial waits for its timeout | The pushed values apply where the node sets none, as in OpenVPN 2.6 |
 | A number too wide for its field in a rule or group, such as `DST-PORT,70000`, `DSCP,300` or `tolerance: -1` | Cut to the field's width without a warning | Refused when loading |
 | The replacement text of `override.proxy-name` | .NET rules: `$1x` is group 1 followed by `x` | Rust `regex` rules: `$1x` names a group called `1x`, so write `${1}x` |
-| The TUN keys that choose what is captured: `route-address-set`, `route-exclude-address-set`, `include-uid-range`, `exclude-uid-range`, `exclude-src-port-range`, `exclude-dst-port-range`, `inet6-address`, `auto-redirect`, `loopback-address`, `include-android-user`, `include-package`, `exclude-package`, `include-mac-address` and `exclude-mac-address` | Applied | Ignored with a warning that the TUN captures other traffic than the profile says, except `include-package`, `exclude-package` and `include-android-user`, which are noted at `info`: an app that embeds Concord picks the apps itself |
+| TUN capture and redirection keys including `route-address-set`, `route-exclude-address-set`, `include-uid-range`, `exclude-uid-range`, `exclude-src-port-range`, `exclude-dst-port-range`, `inet6-address`, `auto-redirect`, `loopback-address`, `include-android-user`, `include-package`, `exclude-package`, `include-mac-address` and `exclude-mac-address` | Desktop platforms use `loopback-address` and, with IPv6 enabled, `inet6-address`. Desktop Linux parses MAC and range lists before applying filters and uses route sets with routing and redirection enabled | Ignored. Address and capture filters warn as described above. A boolean `auto-redirect` and the package and Android user keys are always `info`. The embedding app picks the apps itself |
 | `iptables` | Installs redirect rules on Linux | Ignored, noted at `info`; Concord does not run as a Linux router |
 | A DoH upstream's name in DNS records, logs and errors | The whole URL | `scheme://host:port`: the path, which may carry an access token, goes to the server alone, so upstreams that differ only in their path are named alike |
 | A DNS entry's values in config errors and warnings | A bad port, address or RCode name is quoted, as is an invalid `ecs` value | Only the key, the index and the reason, or for `ecs` the upstream and the option; an unsupported scheme is still named. A password written without escapes can land in any of those places |
@@ -109,6 +133,8 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | Inbound TLS `ech-key` session resumption | Issues TLS session tickets by default (Go `crypto/tls`) | Disables session tickets and session cache on BoringSSL ECH listeners so both ordinary and Vision handshakes hand off cleanly to Concord's native record engine; non-ECH rustls listeners keep session tickets |
 | HTTP proxy authentication on keep-alive connections | Marks the TCP connection trusted after the first authenticated request, sends `Proxy-Authenticate: Basic` on `407`, returns `403` on wrong credentials, resets `IN-USER` to empty when a later request omits `Proxy-Authorization`, and forwards even wrong credentials on a trusted connection | Follows mihomo's accept-time credential snapshot, connection-level `trusted` model, bare `Proxy-Authenticate: Basic` on `407`, and `403 Forbidden` on wrong credentials, with three security/correctness refinements: (1) once a connection is authenticated (via user or loopback `Host` credentials on either auth-required or open/`skip-auth` listeners), omitting `Proxy-Authorization` preserves the authenticated user (or host identity) and idle upstream pool; (2) sending an explicit wrong, malformed, or non-`Basic` `Proxy-Authorization` header on an authenticated connection still returns `403 Forbidden` without downgrading identity, clearing the pool, or routing; (3) `407`/`403` rejections keep the connection open for retry only on HTTP/1.1 `Proxy-Connection: keep-alive` requests with no unread body (`Content-Length: 0` or absent) and no `Connection: close` / `Proxy-Connection: close` header, closing immediately on bodies, HTTP/1.0, framing errors, or close headers |
 | SOCKS5 `UDP ASSOCIATE` relay socket, endpoint policy, and lifetime | Serves all SOCKS5 UDP datagrams on the listener's shared UDP port without checking control connections or credentials, and replies success to `UDP ASSOCIATE` even when `udp: false` | Binds a dedicated ephemeral UDP relay socket per `UDP ASSOCIATE` (fixed-port firewalls and single-port container mappings such as `-p 7890:7890/udp` must allow the ephemeral UDP port range) and replies with its `BND.ADDR:BND.PORT`, which clients must send UDP datagrams to rather than assuming the listener port; enforces a 300 s inbound association timeout refreshed on both accepted uplink datagrams and successful downlink replies (independent of the tunnel's 60 s default UDP idle sweep) and a concurrent association cap (`0x01`, though OS FD or ephemeral-port limits may bind earlier), rejects wire `ATYP_DOMAIN` (including numeric IP text), unknown `ATYP`, and incompatible cross-family declarations other than unspecified-address fallback to the TCP peer IP and cross-family loopback port-0 fallback to loopback upfront (`0x08`), rejects multicast and IPv4 limited broadcast (`0x02`), and on global-auth listeners enforces LAN allow/deny plus handshake-auth cross-IP rules (`Host` handshakes may declare another IP only if loopback; unverified open/`skip-auth` handshakes may declare another IP only if that IP does not require auth; verified-user handshakes may declare any admitted same-family unicast IP; violations receive `0x02`) while latching the first valid datagram on port 0 without additional UDP authentication, isolates each association's user identity and NAT flow (its flows count against the same 16,384 UDP flow cap as every other inbound's, where the least recently active flow is evicted), immediately revokes reply admission, ends the association's bound tunnel UDP flows/sessions (on tunnel handlers implementing `open_udp_assoc`; no further send starts, but one already running may still leave, and the connection may stay listed for a moment), and closes the relay socket when the TCP control connection closes or the idle timeout expires (already-established associations continue across named-listener reloads/removals until closed or timed out), and replies `0x07` when `udp: false` |
+| UDP replies to a `socks5`, `ss` or `ssr` node without a `dialer-proxy` | Taken from any sender | Taken only from the address and port the node's datagrams go to: the server, or for `socks5` the relay it answered `UDP ASSOCIATE` with (an unspecified address stands for the server's), as sing-box does for `socks` and `shadowsocks`. Replies a server sends from anywhere else are dropped |
+| Tailscale control and relay lookups in `fake-ip` mode | A nameserver pointing at the core's own DNS listener can return a fake address | With or without `dialer-proxy`, the node's local lookups use `proxy-server-nameserver` when configured and the main group otherwise. Only the node's own resolver handles direct plain UDP or TCP queries to the active `dns.listen` internally, including queries to resolve nameserver hosts. This covers the bound IP and port and compatible loopback addresses on a wildcard listener. Concord applies `hosts` and the main DNS policy without running `dns` scripts, generating fake addresses or recording reverse mappings. A repeated question fails only that upstream. If the listener fails to bind, queries still go to the configured server. Apps still receive fake addresses |
 | Tailscale (`mesh.tailscale` vs `proxies: type: tailscale`) | Configured as a `proxies` entry (`type: tailscale`), routed by rules, with `ts://` DNS upstreams | Configured as a device-level joined network under `mesh.tailscale` (`enable: true` required; default `false`, matching `tun`, `dns`, `sniffer`, and `ntp`); `proxies` entries of `type: tailscale` are set aside with a warning pointing to `mesh.tailscale`, and `ts://`/`tailscale://` DNS upstreams are skipped with a warning. When `mesh.tailscale.enable` is `true`, Concord reserves the built-in `TAILSCALE` outbound (excluded from `include-all`, included in `GLOBAL`, rejected as a duplicate proxy or group name) and claims tailnet names, split-DNS suffixes, tailnet IPs and accepted subnet routes ahead of mode (`rule`, `global`, `direct`) and rules; a domain-only connection meets the subnet routes only through the lookup an IP rule or a final `DIRECT` makes |
 | The TUN's TCP stack | `tun.stack` picks one, by default `mips` (metacubex/mipstack) | Always sing-box's Go stack (sing-tun), so the TUN rows below differ from mihomo's default |
 | A TUN client that completes the handshake with a wrong ACK number | Resets that segment and keeps the half-open connection | An ACK past the SYN-ACK is answered with an ACK; one short of it resets and drops the connection, as in sing-tun |
@@ -117,6 +143,8 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
 | Duplicate SACK and timestamps on an established TUN connection | Reports a duplicate only from a segment it accepts, and takes no timestamp from a segment with SYN or without ACK | Reports a duplicate even from a segment the timestamp or window check refuses, and takes the timestamp of any acceptable segment, those with SYN or without ACK included, as in sing-tun |
 | A TUN client reusing the addresses and ports of a connection that still has received data to deliver | The unread data of the old connection is dropped | The data is delivered first. Until then the old connection holds one of the stack's connection slots, so with all of them taken the new SYN can be refused |
 | The TUN interface's `rp_filter` on Linux | Left as it is | Where the effective value is 1 (strict), 2 is written, as in sing-tun; where it cannot be written, Concord warns and starts, and strict filtering may then drop replies |
+| Weak host send and forwarding on other Windows interfaces, with `auto-route` | Left as they are. Windows ignores interface binding on such an interface, so the core's own connections can loop back into the TUN | Weak host send is turned off on every interface but the TUN's, in the address families the TUN routes, while the TUN runs, noted at `info`, and turned back on when it closes. A killed process does not turn it back on, and the next start does not take it for its own change. Forwarding on the default interface, as Mobile Hotspot or Internet Connection Sharing sets it, is left on with a warning to share the TUN interface instead. Both as in sing-tun |
+| Default route options of the TUN on Windows, with `auto-route` | Left as another program sets them. A RAS connection that uses the default gateway on the remote network disables the TUN's default route and makes its metric automatic, so traffic can go past the TUN | The default route is enabled again and the metric set back to 0, in the address families the TUN routes, at start and on every interface or route change, noted at `info`. As in newer sing-tun |
 | A failure while taking the TUN down | Dropped | Logged, a route that cannot be removed as an error. In the Rust API, `TunRunner::stop` returns nothing |
 
 Nowhere (NW3) uses Nowhere 3.6.1. Morph defaults to `grade: core` and `cipher: aes`
@@ -160,6 +188,11 @@ Hysteria2's initial and maximum receive windows both apply, but quinn keeps one 
 where quic-go starts at the initial window and grows it up to the maximum: Concord holds the larger of the two from
 the start.
 
+**Ordinary proxies in fake-IP mode.** As in mihomo, if `proxy-server-nameserver` or its policy points back to
+the local fake-IP listener, the listener can return a synthetic address for a proxy server, even when Tailscale is
+enabled. A connection to that address may fail. Use a DNS server that can resolve the proxy host directly or exclude
+the host from fake-IP synthesis with `fake-ip-filter`.
+
 ## Local storage
 
 With `concord run`, `profile.store-selected` defaults to true. When storage is available, a change or clear is synced
@@ -186,6 +219,11 @@ only the core's user, the user it serves, administrators and the system may open
 permissions, such as FAT32, exFAT or some network shares, ignores that: the files are written all the same and every
 account that can read the volume can read them. The core warns of such a volume when it accepts the home directory.
 
+The core keeps domain rule sets that it read from text or YAML compiled in `rule-set-cache/` under the home
+directory, so the next start does not parse them again. A cached file is tied to the content of the source and to the
+build; a file an update replaces is removed, and so are those no loaded rule set uses once each of a configuration's
+rule sets has tried to load. The directory can be deleted at any time.
+
 ## Routing
 
 `rematch` outbounds support `target-rematch-name` and `target-sub-rule`, including empty strings that clear a
@@ -202,11 +240,11 @@ to the rules after them.
 `[Script]` as `<name> = type=rule,script-path=…`, whether it matches; the script reads Surge's `$request` and
 answers `$done({matched})`, and runs at most once per connection, or per request the MITM engine routes, however
 many rules name it. `requires-resolve` looks up the host first and passes every address found as `dnsResult`.
-Rule and `dns` scripts run two at a time, as Surge's JSC engine does, and wait for a turn within their `timeout`,
-five seconds unless the line sets one; a script that is missing, throws, runs out of time or answers no boolean does
-not match and is logged. A rule naming no declared script loads with a warning and never matches, a module's is
-left out with the reason, and a rule set leaves out its `SCRIPT` lines. Scripts run only while `mitm` is
-enabled, and the core's own connections, a script's requests among them, are not asked about.
+Rule and `dns` scripts share the `script-concurrency` slots, 4 by default, with other scripts and wait for one within
+their `timeout`, 5 s unless the line sets one; a script that is missing, throws, times out or answers
+no boolean does not match and is logged. A rule naming no declared script loads with a warning and
+never matches, a module's is left out with the reason, and a rule set leaves out its `SCRIPT` lines. Scripts run only
+while `mitm` is enabled, and the core's own connections, a script's requests among them, are not asked about.
 
 A `hosts` entry `script:<name>`, or a module's `[Host]` line `<domain> = script:<name>`, hands the name to the
 `dns` script declared as `<name> = type=dns,script-path=…`, as Surge's `[Host]` does. The script reads `$domain`
@@ -296,8 +334,9 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   addresses the first is used, and one that does not answer holds the connection until the system's connect timeout
   instead of handing over to the next address.
 - SSH RSA host keys. Modern servers offer ed25519; RSA client keys are supported.
-- `global-client-fingerprint`, which mihomo also removed (noted at `info`), and a node's `ws-path` and `ws-headers`, which
-  it removed in favour of `ws-opts`; a node that writes them dials with the default path and headers, so it gets a warning.
+- `global-client-fingerprint`, which mihomo also removed, and a node's `ws-path` and `ws-headers`, which it removed in
+  favour of `ws-opts`, so both read only `ws-opts`. The report notes them at `info` and points to
+  `ws-opts.path` or `ws-opts.headers` without quoting the values.
 
 ## Partial Support
 
@@ -308,6 +347,10 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   (on `vless`) `xhttp-config` (`auto`, `stream-one`, `stream-up` and `packet-up` over HTTP/1.1 and HTTP/2 on TCP,
   including `x-padding-*`, `session-*`/`seq-*`/`uplink-data-*` placements, `no-sse-header`, `sc-stream-up-server-secs`,
   `sc-max-buffered-posts` and `sc-max-each-post-bytes`; HTTP/3 is not served, matching mihomo).
+  Listeners that support TLS client authentication require and verify client certificates when
+  `client-auth-cert` is nonempty and `client-auth-type` is omitted, set to `none` or unrecognized.
+  An AnyTLS listener with those settings and an incomplete server certificate and key pair stays closed
+  even with `allow-insecure: true`.
   `IN-NAME`, `IN-TYPE`, `IN-USER` and `IN-PORT` match their flows as in mihomo. A listener of another type, or one
   that asks for something not served (`res-tls`, `tlsmirror-config`,
   `mkcp-config`, `mekya-config`, `kcp-tun`,
@@ -425,12 +468,20 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `fd7a:115c:a1e0::53` are not served: the `TAILSCALE` outbound refuses them, with or without an exit node, so a DNS
   server written as `100.100.100.100#TAILSCALE` does not answer. A node answers at most 256 of its peers' DNS
   queries (exit-node and PeerAPI `/dns-query`) at once, across all peers, and fails the rest at once. A node without `hostname` uses the device's system
-  hostname (matching the official Tailscale client) rather than the executable name. A node with no `auth-key` and no saved
-  login fails its dials at once with the login URL and logs it at warning level; hosts observe node state, login URLs,
+  hostname (matching the official Tailscale client) rather than the executable name. A node that needs a login (no
+  `auth-key` and no saved login, a logout, or an expired key) asks the control server for a login URL; dials wait for
+  it and then fail with it, or with the reason none came within 30 seconds, both logged at warning level. A failed
+  request is not repeated until the host calls `mesh.login`, which asks for a new URL without the configured
+  `auth-key`, also after the control server refused that key. After `mesh.logout`, or once a login URL has brought the
+  node in, that `auth-key` is not sent again, across reloads and restarts, until the profile names another (only the
+  last key set aside this way is remembered, so going back to an earlier one sends it); mihomo and sing-box send
+  theirs again at their next start. An `ephemeral` node forgets this with the rest of its state. Hosts observe node
+  state, the login (`login.state`: `idle`, `fetching`, `ready` with `url`, or `failed` with `error`; it replaces
+  `loginUrl`),
   peers and traffic counters through `mesh.status` and `mesh.watch` (reporting `stopped` when disabled; this replaces
   the removed `nodeLogin` event on `events.watch`, so hosts migrate from `events.watch`/`nodeLogin` to `mesh.watch`
   and `mesh.status`; traffic counters are sampled when status is read, a later read returns the sample, and a new
-  sample alone does not publish a `mesh.watch` event), and steer the running node with `mesh.setExitNode`, `mesh.logout` and `mesh.ping`. Reloading a profile with unchanged
+  sample alone does not publish a `mesh.watch` event), and steer the running node with `mesh.setExitNode`, `mesh.login`, `mesh.logout` and `mesh.ping`. Reloading a profile with unchanged
   `mesh.tailscale` settings keeps the running node without re-logging in; `ephemeral: true` keeps state in memory;
   `state-dir` is confined to a subdirectory of the home directory outside protected host state. When the device's
   network changes or the TUN comes up, the node keeps its login and address and opens its UDP sockets again on the
@@ -479,9 +530,11 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   the interface's forwarding, router-discovery, DAD and DNS-registration options are not set. `tun.dns-mode` is not
   read: with `auto-route` the TUN becomes the system resolver on every desktop platform, macOS included, where mihomo
   leaves it off unless `dns-mode` asks; the macOS entry lives in the dynamic store and goes away with the process.
+  So `dns-mode: disabled` with `auto-route` gets a warning on desktop platforms.
   The keys that narrow what the TUN captures by package, Android user, uid range, port range, MAC address or route
-  set, and `inet6-address`, `auto-redirect` and `loopback-address`, are ignored, so the TUN captures other traffic than they say; the warning says so, except for the package and Android user keys, which
-  are noted at `info`. An app that embeds Concord picks the apps that go through its TUN itself.
+  set, and `inet6-address` and `loopback-address`, are ignored. The report warns for address changes and capture filters
+  as described above. A boolean `auto-redirect` is ignored at `info`. An app that embeds Concord picks the apps
+  that go through its TUN itself.
 - **DNS:** a `dhcp://<interface>` upstream runs as `system://` with a warning. An `et://`, `easytier://`, `ts://` or
   `tailscale://` server is skipped with a warning: `ts://` and `tailscale://` are unnecessary because `mesh.tailscale`
   resolves MagicDNS names and split-DNS suffixes automatically from the node's effective DNS snapshot, and Concord has
@@ -503,6 +556,14 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 A `domain` rule provider takes `format: domain-set`, Concord's own name for Surge's DOMAIN-SET files. It reads as
 `text` does, but for one difference: a leading dot, as in `.example.com`, covers `example.com` itself too, where
 mihomo's `text` reads it as the names under `example.com` only (Clash writes the Surge meaning `+.example.com`).
+
+A rule provider may leave out `behavior` and `format`. mihomo requires `behavior` and reads a missing `format` as
+`yaml`; Concord reads both from the content: the `.mrs` header, a `payload:` or `rules:` key, or else a text list.
+Lines that are rules make a `classical` set, unless they are all `DOMAIN` and `DOMAIN-SUFFIX` (a `domain` set) or all
+`IP-CIDR` (an `ipcidr` set). Bare lines make a `domain` or `ipcidr` set; a list that mixes the two matches both and is
+reported as `classical`. When `format` is left out, content that starts with `<`, or a YAML mapping with neither key, is
+refused. Declared values are used as mihomo uses them. Inside a `classical` rule set, `RULE-SET` can only name a set
+that declares `behavior: domain` or `ipcidr`. `format: domain-set` is never inferred.
 
 MITM header and body rewrites take two conditions of Concord's own after the URL, beyond Surge's form:
 `request-head <re>`, and on an `http-response` rule `response-head <re>`. Each is matched against a head as Quantumult
@@ -546,7 +607,9 @@ per value, grouped by name in the order each name's values came, `$response.trai
 `headers` and `trailers` in either form.
 A script reads a body up to `limits.max-body-size` unless its line sets `max-size`, which may reach up to
 `limits.body-buffer`, the memory all bodies share; `max-size=-1` takes all of it, where Surge sets no limit. A body
-over its script's limit passes on as it came, the script unrun. `$notification.post` goes out on `events.watch` as a
+over its script's limit passes on as it came, the script unrun. A script reads a gzip or deflate body decoded. If it
+leaves the body as it is, returning none or the same bytes, the message goes on compressed as it came; a body it
+changes goes on uncompressed. `$notification.post` goes out on `events.watch` as a
 `scriptNotification` as soon as it is posted, with the URL its fourth argument names as `url`, `open-url`, `openUrl`
 or a bare string; none is kept for an app that is not watching.
 A `hostname` entry may be one of Surge's tokens instead of a glob, `-` before it to exclude: `<ip-address>`,
@@ -592,6 +655,14 @@ and `echo-response` sends a file the host fetches, with the type and headers wri
 no time limit in Quantumult X and gets Concord's longest, 60 s; one with `require-devices` is left out as
 `requirement`. `skip_src_ip` leaves those clients out of decryption; `skip_dst_ip`, which needs the address a host
 resolves to, is left out as `setting`. `[rewrite_remote]` and `[filter_remote]` name files the host fetches itself.
+A Quantumult X body script (`script-request-body`, `script-response-body`, `script-analyze-echo-response`) takes the
+body as `bodyBytes`, an `ArrayBuffer`, beside `body`, and may give back either in `$done`; given both, with `body` as
+it came, `bodyBytes` counts. `body` is a string when the body is UTF-8 and a `Uint8Array` when it is not, so binary
+and gRPC bodies reach these scripts, as they reach a Surge script only with `binary-body-mode`. A script that also
+uses Surge's APIs runs as a Surge script and reads `body`, so one that expects bytes there is handed a string for a
+binary message that happens to be valid UTF-8, as a short protobuf message can be. `$task.fetch` answers with `body`
+and `bodyBytes`. A body script takes the whole body, so a streaming gRPC call that its pattern matches waits until
+the stream ends or passes the size limit; a pattern is best kept to calls that answer once.
 A Stash override (`.stoverride`) reads its `http` lists, `cron` scripts, `rules`, `rule-providers`,
 `script-providers`, `dns` and `hosts`, with `${args.name}` filled in as Stash's override arguments are, a lone
 reference keeping the argument's type. An `http.mitm` host without a port covers 443 only, as Stash's does, and

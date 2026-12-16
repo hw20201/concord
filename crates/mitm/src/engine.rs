@@ -11,6 +11,7 @@ use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamD
 use concord_common::mesh::Refused;
 use concord_common::sync::lock;
 use concord_common::{BoxStream, CoreEvent, EventSink, ScriptNotification};
+use concord_config::mitm::ScriptKind;
 use concord_tls::{ClientConfig, TlsError, TrustStore};
 use rustls::AlertDescription;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -24,7 +25,7 @@ use crate::clienthello::{Alpn, ClientHello, Peeker, RECORD_TYPE_HANDSHAKE, peek_
 use crate::config::Config;
 use crate::cron::LocalClock;
 use crate::leave::{Authorization, Section};
-use crate::limits::{PRESSURE_RELAY, Pressure, ScriptPool};
+use crate::limits::{JqGate, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY, Pressure, ScriptPool};
 use crate::script::{Script, ScriptError, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session};
 use crate::target::{HTTP_PORT, HTTPS_PORT};
@@ -63,7 +64,7 @@ pub(crate) struct Shared {
     pub script_pool: ScriptPool,
     /// Cross-reload gate for dedicated `"mitm-jq"` OS threads: a timed-out thread keeps its permit
     /// until it exits, even after a reload tightens the limit.
-    pub jq_slots: ScriptPool,
+    pub jq: JqGate,
     /// Cross-reload dynamic byte budget shared across winding-down and active engines.
     pub bodies: Arc<BodyPool>,
 }
@@ -289,6 +290,22 @@ impl Core {
         Some(SessionSlot { core: self.clone() })
     }
 
+    pub(crate) fn check_script_pressure(&self, kind: ScriptKind) -> Result<(), &'static str> {
+        match kind {
+            // Skipping a routing script could bypass what it rejects.
+            ScriptKind::Rule | ScriptKind::Dns => return Ok(()),
+            ScriptKind::HttpRequest
+            | ScriptKind::HttpResponse
+            | ScriptKind::Cron
+            | ScriptKind::Event
+            | ScriptKind::Generic => {}
+        }
+        if self.shared.pressure.level() >= PRESSURE_NO_SCRIPTS {
+            return Err("scripts are paused, memory is short");
+        }
+        Ok(())
+    }
+
     pub async fn invoke(
         &self,
         script: &Script,
@@ -298,11 +315,13 @@ impl Core {
         let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
             return Err(ScriptError("every script slot stayed taken".to_string()));
         };
+        self.check_script_pressure(script.kind)
+            .map_err(|reason| ScriptError(reason.into()))?;
         invocation.name.clone_from(&script.name);
         invocation.path.clone_from(&script.path);
         invocation.kind = script.kind.name().to_string();
         invocation.argument.clone_from(&script.argument);
-        invocation.binary_body = script.binary_body;
+        invocation.body_mode = script.body_mode;
         invocation.full_header = script.full_header;
         invocation.max_body_size = self.config.limits.max_body_size;
         invocation.memory_limit = slot.memory_limit();
@@ -352,7 +371,7 @@ impl MitmEngine {
         shared
             .script_pool
             .configure(limits.script_memory as usize, limits.script_concurrency);
-        shared.jq_slots.set_slots(limits.script_concurrency);
+        shared.jq.slots.set_limit(limits.script_concurrency);
         shared
             .bodies
             .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));
@@ -430,7 +449,7 @@ impl MitmEngine {
             tracing::debug!("[MITM] {server_name} offers no protocol served here, relayed as is");
             return declined(peeker);
         }
-        let Some(_slot) = core.enter_session() else {
+        let Some(slot) = core.enter_session() else {
             return declined(peeker);
         };
         let session = Session::new(
@@ -482,7 +501,11 @@ impl MitmEngine {
             Ok(Ok(tls)) => {
                 session.decrypted();
                 let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
-                session.serve_until_retired(tls, h2, ca.retired()).await;
+                let retired = ca.retired().clone();
+                return Offer::Serve(Box::pin(async move {
+                    let _slot = slot;
+                    session.serve_until_retired(tls, h2, &retired).await;
+                }));
             }
             Ok(Err(err)) if refused_certificate(&err) => {
                 session.refused();
@@ -597,12 +620,15 @@ impl ConnInterceptor for MitmEngine {
             Sniffed::Other => return declined(peeker),
             Sniffed::Http => {}
         }
-        let Some(_slot) = core.enter_session() else {
+        let Some(slot) = core.enter_session() else {
             return declined(peeker);
         };
         let session = Session::new(core.clone(), Scheme::Http, host_of(flow), flow.clone());
-        session.serve(peeker.into_replay(), false).await;
-        Offer::Taken
+        let io = peeker.into_replay();
+        Offer::Serve(Box::pin(async move {
+            let _slot = slot;
+            session.serve(io, false).await;
+        }))
     }
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool {

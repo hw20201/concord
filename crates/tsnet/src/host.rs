@@ -1,7 +1,7 @@
 use std::io;
 use std::time::Duration;
 
-use concord_common::RawSocket;
+use concord_common::{IpVersion, RawSocket};
 
 use crate::{ABI_VERSION, IO_AGAIN, IO_CLOSED, IO_FAILED, IO_READ, IO_WRITE, ReadyFn};
 
@@ -9,7 +9,8 @@ use crate::{ABI_VERSION, IO_AGAIN, IO_CLOSED, IO_FAILED, IO_READ, IO_WRITE, Read
 #[derive(Debug)]
 pub enum Event<'a> {
     State(&'a str),
-    LoginUrl(&'a str),
+    /// Where a login stands, as JSON with `go/login.go`'s `loginEvent` fields.
+    Login(&'a str),
     /// `{"ipv4": "...", "ipv6": "..."}` once the node is running, and again if they change.
     Addrs(&'a str),
     Log(&'a str),
@@ -45,7 +46,7 @@ pub trait Host: Send + Sync + 'static {
     fn dns_answer(&self, id: u64, answer: Result<&[u8], &str>);
     fn control_reply(&self, id: u64, reply: io::Result<&str>);
     /// The addresses of a control or DERP host; may block.
-    fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>>;
+    fn lookup(&self, host: &str, version: IpVersion) -> Option<Vec<std::net::IpAddr>>;
     /// Whether tsnet's own log is wanted now.
     fn verbose(&self) -> bool;
     fn conns(&self) -> &dyn Conns;

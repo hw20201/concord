@@ -1,11 +1,12 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::quota::Quota;
 use concord_common::{Initiator, Tasks};
+use concord_config::net::listen_address;
 use concord_dns::{Admission, admit};
 use concord_tunnel::Runtime;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -35,6 +36,7 @@ fn admission_quota() -> Arc<Quota> {
 /// over meanwhile.
 pub(crate) struct DnsServer {
     address: String,
+    endpoint: Arc<ArcSwapOption<SocketAddr>>,
     mark: u32,
     config: Arc<ArcSwap<Runtime>>,
     stop: CancellationToken,
@@ -43,25 +45,8 @@ pub(crate) struct DnsServer {
 
 impl Drop for DnsServer {
     fn drop(&mut self) {
+        self.endpoint.store(None);
         self.stop.cancel();
-    }
-}
-
-fn listen_address(address: &str) -> io::Result<SocketAddr> {
-    let full = match address.strip_prefix(':') {
-        Some(port) => format!("[::]:{port}"),
-        None => address.to_string(),
-    };
-    if let Ok(addr) = full.parse() {
-        return Ok(addr);
-    }
-    // A lookup here would go through getaddrinfo, ahead of the resolver being served.
-    match full.rsplit_once(':') {
-        Some(("localhost", port)) => port
-            .parse()
-            .map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput)),
-        _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
     }
 }
 
@@ -83,8 +68,9 @@ impl DnsServer {
         mark: u32,
         config: Arc<Runtime>,
         tasks: &Tasks,
+        endpoint: Arc<ArcSwapOption<SocketAddr>>,
     ) -> io::Result<Self> {
-        let addr = listen_address(address)?;
+        let addr = listen_address(address).ok_or(io::ErrorKind::InvalidInput)?;
         let _runtime = tasks.enter();
         let udp =
             UdpSocket::from_std(bound_socket(addr, Type::DGRAM, Protocol::UDP, mark)?.into())?;
@@ -92,6 +78,8 @@ impl DnsServer {
         stream.listen(concord_inbound::LISTEN_BACKLOG)?;
         let tcp = TcpListener::from_std(stream.into())?;
 
+        // A new runtime can already be looking names up while the old listener is serving.
+        endpoint.store((addr.port() != 0).then(|| Arc::new(addr)));
         let config = Arc::new(ArcSwap::new(config));
         let stop = CancellationToken::new();
         let (tasks, serving) = tasks.child_scope(stop.clone());
@@ -99,6 +87,7 @@ impl DnsServer {
         tasks.spawn(serve_tcp(tcp, stop.clone(), config.clone(), tasks.clone()));
         Ok(DnsServer {
             address: address.to_string(),
+            endpoint,
             mark,
             config,
             stop,
@@ -267,20 +256,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use tokio::net::TcpStream;
-
-    #[test]
-    fn a_bare_port_listens_on_every_address() {
-        assert_eq!(
-            listen_address(":1053").unwrap(),
-            "[::]:1053".parse().unwrap()
-        );
-        assert_eq!(
-            listen_address("127.0.0.1:53").unwrap(),
-            "127.0.0.1:53".parse().unwrap()
-        );
-        assert!(listen_address("nonsense").is_err());
-    }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
@@ -707,8 +684,19 @@ mod tests {
             tokio::runtime::Handle::current(),
         );
         let port = concord_test_support::port_to_bind_later();
-        let server =
-            DnsServer::start(&format!("127.0.0.1:{port}"), 0, config.load_full(), &tasks).unwrap();
+        let endpoint = Arc::new(ArcSwapOption::empty());
+        let server = DnsServer::start(
+            &format!("127.0.0.1:{port}"),
+            0,
+            config.load_full(),
+            &tasks,
+            endpoint.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            endpoint.load().as_deref(),
+            Some(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        );
         let clients: Vec<_> = (0..64)
             .map(|_| std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
             .collect();
@@ -720,6 +708,7 @@ mod tests {
         .await
         .unwrap();
         server.stop().await;
+        assert!(endpoint.load().is_none());
         assert_eq!(tracker.len(), 0);
         std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
         engine.shutdown().await;

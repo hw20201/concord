@@ -1,5 +1,5 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::Map;
 use crate::error::{ConfigError, Result};
-use crate::report::Level;
+use crate::report::{Cause, Kind, Platform};
 
 pub fn parse_int_base0(text: &str) -> Option<i128> {
     let (negative, digits) = match text.strip_prefix('-') {
@@ -95,8 +95,7 @@ pub fn to_bool(value: &Value) -> Option<bool> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ignored {
-    pub level: Level,
-    pub code: &'static str,
+    pub kind: Kind,
     pub key: String,
     pub why: String,
 }
@@ -107,43 +106,73 @@ impl fmt::Display for Ignored {
     }
 }
 
+struct Field<'a> {
+    original: &'a str,
+    value: &'a Value,
+    read: Cell<bool>,
+}
+
 pub struct Fields<'a> {
     map: &'a Map,
-    folded: Option<HashMap<String, &'a Value>>,
+    folded: Option<IndexMap<Cow<'a, str>, Field<'a>>>,
     path: String,
     missing: Vec<String>,
     replace_underscore: bool,
+    platform: Platform,
     /// Shared with the fields of every sub-map, so a note from one reaches the caller.
     ignored: Rc<RefCell<Vec<Ignored>>>,
 }
 
 impl<'a> Fields<'a> {
     pub fn new(map: &'a Map, path: &str, replace_underscore: bool) -> Self {
-        let clean = map.keys().all(|key| {
-            !key.bytes()
+        Self::build(map, path, replace_underscore, false)
+    }
+
+    pub(crate) fn tracked(map: &'a Map, replace_underscore: bool) -> Self {
+        Self::build(map, "", replace_underscore, true)
+    }
+
+    fn build(map: &'a Map, path: &str, replace_underscore: bool, track: bool) -> Self {
+        let needs_fold = |key: &str| {
+            key.bytes()
                 .any(|b| b.is_ascii_uppercase() || (replace_underscore && b == b'_'))
-        });
-        let folded = if clean {
-            None
-        } else {
-            let mut folded = HashMap::with_capacity(map.len());
-            for (key, value) in map {
-                let mut key = key.to_ascii_lowercase();
-                if replace_underscore {
-                    key = key.replace('_', "-");
-                }
-                folded.entry(key).or_insert(value);
-            }
-            Some(folded)
         };
+        let folded = (track || map.keys().any(|key| needs_fold(key))).then(|| {
+            let mut folded = IndexMap::with_capacity(map.len());
+            for (original, value) in map {
+                let mut key = Cow::Borrowed(original.as_str());
+                if needs_fold(original) {
+                    key.to_mut().make_ascii_lowercase();
+                    if replace_underscore && key.contains('_') {
+                        key = Cow::Owned(key.replace('_', "-"));
+                    }
+                }
+                folded.entry(key).or_insert(Field {
+                    original,
+                    value,
+                    read: Cell::new(false),
+                });
+            }
+            folded
+        });
         Fields {
             map,
             folded,
             path: path.to_string(),
             missing: Vec::new(),
             replace_underscore,
+            platform: Platform::TARGET,
             ignored: Rc::default(),
         }
+    }
+
+    pub fn on(mut self, platform: Platform) -> Self {
+        self.platform = platform;
+        self
+    }
+
+    pub fn platform(&self) -> Platform {
+        self.platform
     }
 
     pub fn path(&self) -> &str {
@@ -172,7 +201,10 @@ impl<'a> Fields<'a> {
         };
         match &self.folded {
             None => self.map.get(key),
-            Some(folded) => folded.get(key).copied(),
+            Some(folded) => folded.get(key).map(|field| {
+                field.read.set(true);
+                field.value
+            }),
         }
     }
 
@@ -273,25 +305,20 @@ impl<'a> Fields<'a> {
     /// A number mihomo keeps as a Go `int` and does not check: one this type cannot hold is
     /// noted and read as `fallback`, as is an absent one.
     pub fn loose<T: TryFrom<i128>>(&mut self, key: &str, fallback: T) -> Result<T> {
-        self.loose_at(Level::Info, key, fallback)
+        self.loose_at(Kind::Info("out_of_range"), key, fallback)
     }
 
     /// [`Fields::loose`] for a port, whose `fallback` leaves the listener closed.
     pub fn loose_port<T: TryFrom<i128>>(&mut self, key: &str, fallback: T) -> Result<T> {
-        self.loose_at(Level::Warning, key, fallback)
+        self.loose_at(Kind::Warn(Cause::PortOutOfRange), key, fallback)
     }
 
-    fn loose_at<T: TryFrom<i128>>(&mut self, level: Level, key: &str, fallback: T) -> Result<T> {
+    fn loose_at<T: TryFrom<i128>>(&mut self, kind: Kind, key: &str, fallback: T) -> Result<T> {
         let Some(number) = self.integer(key, "int", i128::MIN, i128::MAX)? else {
             return Ok(fallback);
         };
         Ok(T::try_from(number).unwrap_or_else(|_| {
-            self.note(
-                level,
-                "out_of_range",
-                key,
-                format!("{number} is out of range"),
-            );
+            self.note(kind, key, format!("{number} is out of range"));
             fallback
         }))
     }
@@ -395,6 +422,7 @@ impl<'a> Fields<'a> {
             None => Ok(None),
             Some(Value::Object(map)) => {
                 let mut sub = Fields::new(map, &self.name(key), self.replace_underscore);
+                sub.platform = self.platform;
                 sub.ignored = self.ignored.clone();
                 Ok(Some(sub))
             }
@@ -450,14 +478,7 @@ impl<'a> Fields<'a> {
     /// Notes, at `info`, a key this core reads past when it asks for something, for the load report.
     pub fn ignore(&mut self, key: &str, why: &str) {
         if self.lookup(key).is_some_and(crate::raw::asks_for_something) {
-            self.note(Level::Info, "not_applied", key, why.to_string());
-        }
-    }
-
-    /// Like [`Fields::ignore`] for a key whose being ignored changes what the profile asks for, at `warning`.
-    pub fn ignore_with_warning(&mut self, key: &str, why: &str) {
-        if self.lookup(key).is_some_and(crate::raw::asks_for_something) {
-            self.note(Level::Warning, "not_applied", key, why.to_string());
+            self.note(Kind::Info("not_applied"), key, why.to_string());
         }
     }
 
@@ -470,21 +491,32 @@ impl<'a> Fields<'a> {
 
     /// Notes, at `info`, a value this core skipped, for the load report.
     pub fn note_skipped(&mut self, key: &str, why: &str) {
-        self.note(Level::Info, "not_applied", key, why.to_string());
+        self.note(Kind::Info("not_applied"), key, why.to_string());
     }
 
-    /// Like [`Fields::note_skipped`] for a value whose skipping changes what the profile asks for, at `warning`.
-    pub fn warn_skipped(&mut self, key: &str, why: &str) {
-        self.note(Level::Warning, "not_applied", key, why.to_string());
+    /// Like [`Fields::note_skipped`] for a value whose skipping changes what the profile asks for.
+    pub fn warn_skipped(&mut self, cause: Cause, key: &str, why: &str) {
+        self.note(Kind::Warn(cause), key, why.to_string());
     }
 
-    fn note(&self, level: Level, code: &'static str, key: &str, why: String) {
+    fn note(&self, kind: Kind, key: &str, why: String) {
         self.ignored.borrow_mut().push(Ignored {
-            level,
-            code,
+            kind,
             key: self.name(key),
             why,
         });
+    }
+
+    pub(crate) fn note_unknown(&self, known: impl Fn(&str) -> bool) {
+        for (key, field) in self.folded.iter().flatten() {
+            if !field.read.get() && !known(key) {
+                self.note(
+                    Kind::Info("unknown_key"),
+                    field.original,
+                    "unknown key".into(),
+                );
+            }
+        }
     }
 
     pub fn take_ignored(&mut self) -> Vec<Ignored> {

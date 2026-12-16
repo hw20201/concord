@@ -6,7 +6,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::packet::{PacketBuf, PacketSession};
+use concord_common::packet::{PacketBuf, PacketSession, UdpTarget};
 use concord_common::query_trail::traced;
 use concord_common::stream::PeekedStream;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
@@ -14,6 +14,7 @@ use concord_common::{
     Address, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnFailure, ConnMeta, ConnRecord, ConnStep,
     EndReason, FlowMeta, InboundInfo, InboundKind, Network, Stream,
 };
+use concord_dns::UpstreamLookup;
 use concord_group::Touch;
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome, relay};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -21,6 +22,7 @@ use tokio::time::{Instant, timeout_at};
 use tokio_util::future::FutureExt as _;
 use tokio_util::sync::WaitForCancellationFutureOwned;
 
+use crate::dns_upstream::Upstream;
 use crate::flow::{FlowState, MeshUse, pre_handle};
 use crate::intercept::Offer;
 use crate::route::{Decision, route};
@@ -54,12 +56,13 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
         return;
     };
     let Some(Some(SetUp {
+        runtime,
         flow,
         stream,
         head,
         remote,
         decision,
-    })) = set_up(&inner, &runtime, meta, stream, accepted)
+    })) = set_up(&inner, runtime, meta, stream, accepted)
         .with_cancellation_token(&closing)
         .await
     else {
@@ -76,6 +79,7 @@ pub(crate) async fn handle(inner: Arc<Inner>, meta: FlowMeta, stream: BoxStream)
     };
     let tracked = registration.tracked();
     let tap = smart::tap(&runtime, &flow, &decision, &head);
+    drop(runtime);
     let local: BoxStream = if head.is_empty() {
         stream
     } else {
@@ -110,6 +114,7 @@ fn end_of(outcome: &RelayOutcome) -> ConnEnd {
 }
 
 struct SetUp {
+    runtime: Arc<Runtime>,
     flow: FlowState,
     stream: BoxStream,
     head: Bytes,
@@ -119,7 +124,7 @@ struct SetUp {
 
 async fn set_up(
     inner: &Arc<Inner>,
-    runtime: &Arc<Runtime>,
+    runtime: Arc<Runtime>,
     meta: FlowMeta,
     mut stream: BoxStream,
     accepted: Instant,
@@ -160,23 +165,26 @@ async fn set_up(
         return None;
     }
 
-    let mut head = match inner.interceptor.load_full() {
-        Some(slot) => match slot.0.offer(&flow.intercept(), stream, head).await {
+    let (mut stream, mut head) = if let Some(slot) = inner.interceptor.load_full() {
+        let offer = slot.0.offer(&flow.intercept(), stream, head).await;
+        drop(slot);
+        match offer {
             Offer::Taken => return None,
-            Offer::Declined {
-                stream: declined,
-                head,
-            } => {
-                stream = declined;
-                head
+            Offer::Serve(session) => {
+                drop(runtime);
+                drop(flow);
+                session.await;
+                return None;
             }
-        },
-        None => Bytes::from(head),
+            Offer::Declined { stream, head } => (stream, head),
+        }
+    } else {
+        (stream, Bytes::from(head))
     };
 
     let dialed = dial_reading_first_bytes(
         inner,
-        runtime,
+        &runtime,
         &mut flow,
         &mut stream,
         &mut head,
@@ -197,6 +205,7 @@ async fn set_up(
         Err(_) => return None,
     };
     Some(SetUp {
+        runtime,
         flow,
         stream,
         head,
@@ -308,10 +317,21 @@ pub(crate) async fn dial_decided(
     decision: Decision,
 ) -> Result<(BoxStream, Decision), FailedDial> {
     let dst = stream_target(runtime, flow, &decision);
+    dial_to(inner, runtime, flow, decision, dst, None).await
+}
+
+async fn dial_to(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    flow: &mut FlowState,
+    decision: Decision,
+    dst: Address,
+    upstream: Option<Upstream<'_>>,
+) -> Result<(BoxStream, Decision), FailedDial> {
     flow.timing.mark(ConnStep::DialStart);
     let (dialed, queries) = traced(async {
         if decision.smart {
-            smart::dial(inner, runtime, flow, decision, &dst).await
+            smart::dial(inner, runtime, flow, decision, dst, upstream).await
         } else {
             dial_plain(runtime, flow, decision, &dst).await
         }
@@ -349,8 +369,7 @@ async fn dial_plain(
     }
 }
 
-/// One attempt through `decision`'s leaf, which becomes the network's when it takes the
-/// attempt's target.
+/// The joined network replaces the chosen leaf if it claims this attempt's target.
 pub(crate) async fn dial_once(
     runtime: &Runtime,
     flow: &mut FlowState,
@@ -448,16 +467,17 @@ pub(crate) fn inner_flow(dst: &Address, network: Network, proxy: Option<&str>) -
     flow
 }
 
-/// A connection the core makes for itself, and what it is routed with.
 pub(crate) struct Own<'a> {
     pub target: &'a Address,
     pub proxy: Option<&'a str>,
     pub mesh_use: MeshUse,
     pub live: LiveOptions,
+    /// A DNS upstream keeps its bootstrap resolver across Smart retries.
+    pub lookup: Option<&'a dyn UpstreamLookup>,
 }
 
 impl Own<'_> {
-    fn flow(&self, network: Network, runtime: &Runtime) -> io::Result<FlowState> {
+    pub(crate) fn flow(&self, network: Network, runtime: &Runtime) -> io::Result<FlowState> {
         let mut flow = inner_flow(self.target, network, self.proxy);
         flow.mesh_use = self.mesh_use;
         pre_handle(&mut flow, &runtime.dns).map_err(concord_common::io_error)?;
@@ -465,15 +485,37 @@ impl Own<'_> {
     }
 }
 
-/// The core's own connection through a proxy (provider fetches, delay probes,
-/// DNS over a proxy). It shows in the connection table for as long as it lives.
+/// The connection table tracks provider fetches, delay probes and proxy DNS dials until close.
 pub(crate) async fn dial_inner(
     inner: &Arc<Inner>,
     runtime: &Arc<Runtime>,
     own: Own<'_>,
 ) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
     let mut flow = own.flow(Network::Tcp, runtime)?;
-    let (remote, decision) = dial_traced(inner, runtime, &mut flow, &own.live)
+    let mut decision = route_traced(runtime, &mut flow, &own.live).await?;
+    let mut upstream = own.lookup.map(|lookup| Upstream {
+        lookup,
+        selected: None,
+    });
+    let dst = if let Some(dns) = &mut upstream {
+        if let Some(dst) = dns.aim(runtime, &mut flow, &decision) {
+            dst
+        } else {
+            // Only the initial route picks afresh by address, as in mihomo's DNSDialer.
+            let address = dns.lookup.lookup(own.target).await?;
+            flow = Own {
+                target: &address,
+                ..own
+            }
+            .flow(Network::Tcp, runtime)?;
+            decision = route_traced(runtime, &mut flow, &own.live).await?;
+            dns.selected = None;
+            dns.aim(runtime, &mut flow, &decision).unwrap_or(address)
+        }
+    } else {
+        stream_target(runtime, &mut flow, &decision)
+    };
+    let (remote, decision) = dial_to(inner, runtime, &mut flow, decision, dst, upstream)
         .await
         .map_err(|failed| failed.error)?;
     tracing::info!("{}", decision.match_text(&flow, &own.live));
@@ -501,8 +543,10 @@ pub(crate) async fn associate_inner(
         let prepared = prepare(runtime, &flow, &mut decision, routed).await?;
         let cx = prepared.dial_cx(&flow, &decision, deadline)?;
         let leaf = decision.leaf.as_ref();
-        let session = prepared.via.associate(leaf, &cx, prepared.dst()).await?;
-        Ok::<_, io::Error>((session, prepared.dst().clone()))
+        let hint = prepared.udp_target(&decision);
+        let (session, UdpTarget { addr, exit }) = prepared.via.associate(leaf, &cx, hint).await?;
+        let addr = addr.clone();
+        Ok::<_, io::Error>((session, UdpTarget { addr, exit }))
     };
     let (session, sent) = match timeout_at(deadline, attempt).await {
         Ok(result) => result?,
@@ -510,7 +554,7 @@ pub(crate) async fn associate_inner(
     };
     flow.timing.mark(ConnStep::DialEnd);
     let destination = server_host(&decision.leaf.info().addr);
-    let record = new_record(&flow, &decision, destination, sent.ip());
+    let record = new_record(&flow, &decision, destination, sent.addr.ip());
     let registration = inner.table.register(record, 0);
     Ok(Arc::new(MeteredSession {
         inner: session,
@@ -522,9 +566,8 @@ pub(crate) async fn associate_inner(
 struct MeteredSession {
     inner: Arc<dyn PacketSession>,
     registration: Registration,
-    /// The target the caller made the session for and the address prepared for it: datagrams to
-    /// the first go to the second, as no other lookup may pick another address for it.
-    aimed: (Address, Address),
+    /// Sends to the original target must keep the address and exit permission chosen together.
+    aimed: (Address, UdpTarget<Address>),
 }
 
 impl PacketSession for MeteredSession {
@@ -535,12 +578,15 @@ impl PacketSession for MeteredSession {
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         let bytes = pkt.len() as u64;
-        let dst = if *dst == self.aimed.0 {
-            &self.aimed.1
+        let (original, target) = &self.aimed;
+        let sent = ready!(if dst != original {
+            self.inner.poll_send(cx, pkt, dst)
+        } else if let Address::Socket(addr) = target.addr {
+            let exit = target.exit;
+            self.inner.poll_target(cx, pkt, UdpTarget { addr, exit })
         } else {
-            dst
-        };
-        let sent = ready!(self.inner.poll_send(cx, pkt, dst));
+            self.inner.poll_send(cx, pkt, &target.addr)
+        });
         if sent.is_ok() {
             self.registration.tracked().uploaded(bytes);
         }
@@ -752,8 +798,6 @@ impl AsyncWrite for MeteredWrite {
     }
 }
 
-use std::future::Future;
-
 #[cfg(test)]
 mod tests {
     use concord_common::NullSink;
@@ -791,7 +835,7 @@ mod tests {
 
         let setting_up = size_of_val(&set_up(
             &inner,
-            &runtime,
+            runtime.clone(),
             for_set_up,
             stream(),
             Instant::now(),

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use concord_group::{FetchErrorKind, Outbounds, ProviderError, ProxyProvider};
+use concord_download::FetchErrorKind;
+use concord_group::{Outbounds, ProviderError, ProxyProvider};
+use concord_rules::{Behavior, Format};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -184,18 +186,22 @@ fn proxy_provider_view(provider: &ProxyProvider) -> ProviderView {
 }
 
 fn rule_provider_view(provider: &RuleProvider) -> ProviderView {
+    let set = provider.handle.load();
+    let loaded = set.format().map(|_| set.behavior());
+    let behavior = provider.def.behavior.map(behavior_of).or(loaded);
+    let format = provider.def.format.map(Format::from).or(set.format());
     ProviderView {
         name: provider.def.name.clone(),
         kind: "Rule",
         vehicle_type: provider.vehicle(),
-        count: provider.handle.count(),
+        count: set.count(),
         path: provider.path_text(),
         update_at: time_text(provider.updated_at()),
         subscription_info: None,
         test_url: String::new(),
         expected_status: String::new(),
-        behavior: behavior_of(provider.def.behavior).name(),
-        format: concord_rules::Format::from(provider.def.format).name(),
+        behavior: behavior.map_or("", Behavior::name),
+        format: format.map_or("", Format::name),
     }
 }
 
@@ -264,7 +270,7 @@ mod tests {
     use concord_config::provider::{
         HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource,
     };
-    use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
+    use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
     use concord_platform::HomeDir;
     use concord_rules::RuleSetStore;
     use tokio::io::AsyncWriteExt as _;
@@ -315,8 +321,8 @@ mod tests {
         });
         let defs = vec![RuleProviderDef {
             name: "rp".to_string(),
-            behavior: RuleBehavior::Classical,
-            format: RuleFormat::Text,
+            behavior: Some(RuleBehavior::Classical),
+            format: Some(RuleFormat::Text),
             interval: 0,
             source: RuleSource::Http(HttpSource {
                 url: "http://rules.test/rp.txt".to_string(),
@@ -332,7 +338,7 @@ mod tests {
         let store = Arc::new(RuleSetStore::new());
         let providers = Arc::new(
             RuleProviders::new(
-                &defs,
+                defs,
                 &store,
                 &engine.shared.geo,
                 home,

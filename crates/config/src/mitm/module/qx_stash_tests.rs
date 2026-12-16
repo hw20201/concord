@@ -7,7 +7,9 @@ use crate::mitm::module::{
     read_module,
 };
 use crate::mitm::modules::stored_name;
-use crate::mitm::{BodyActionDef, HeaderEditDef, MapLocalBody, ScriptKind, UrlAction};
+use crate::mitm::{
+    BodyActionDef, HeaderEditDef, MapLocalBody, ScriptBodyMode, ScriptKind, UrlAction,
+};
 
 fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
     let values: BTreeMap<String, String> = values
@@ -34,6 +36,25 @@ fn ignored(def: &ModuleDef) -> Vec<(u32, IgnoreReason)> {
         .iter()
         .map(|line| (line.line, line.reason))
         .collect()
+}
+
+#[test]
+fn rejected_qx_and_stash_header_values_escape_controls() {
+    for text in [
+        r#"http:
+  header-rewrite:
+    - "^a request-add Location https://user:secret@cdn.test/token\x01"
+"#,
+        "^a url echo-response text/html\\r\\nLocation: https://user:secret@cdn.test/token\x01 echo-response local.js",
+    ] {
+        let def = read(text, &[]);
+        assert_eq!(def.ignored.len(), 1);
+        assert_eq!(def.ignored[0].reason, IgnoreReason::Unreadable);
+        assert_eq!(
+            def.ignored[0].detail.as_deref(),
+            Some(r#"invalid header value "https://user:secret@cdn.test/token\x01""#)
+        );
+    }
 }
 
 #[test]
@@ -112,6 +133,7 @@ event-interaction https://cdn.test/i.js, enabled=false
         Some(r"\r\nUser-Agent: app")
     );
     assert!(scripts[0].requires_body && scripts[0].kind == ScriptKind::HttpResponse);
+    assert_eq!(scripts[0].body_mode, ScriptBodyMode::Quantumult);
     assert_eq!(
         (
             scripts[1].kind,

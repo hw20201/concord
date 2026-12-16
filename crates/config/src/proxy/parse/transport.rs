@@ -150,16 +150,25 @@ fn xhttp_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<XhttpOpts> {
 }
 
 pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> R<Transport> {
-    f.ignore_with_warning("ws-path", "it was removed; write ws-opts.path");
-    f.ignore_with_warning("ws-headers", "it was removed; write ws-opts.headers");
+    // A shared template can carry options for inactive transports.
+    for key in ["ws-opts", "h2-opts", "http-opts", "grpc-opts", "xhttp-opts"] {
+        f.has(key);
+    }
+    let transport = network_transport(f, network, caps)?;
+    f.ignore("ws-path", "it was removed. WebSocket uses ws-opts.path");
+    f.ignore(
+        "ws-headers",
+        "it was removed. WebSocket uses ws-opts.headers",
+    );
+    Ok(transport)
+}
+
+fn network_transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> R<Transport> {
     let network = network.to_ascii_lowercase();
     if T2_NETWORKS.contains(&network.as_str()) {
         return quarantine(format!("network '{network}' is not supported by this core"));
     }
-    let known = matches!(
-        network.as_str(),
-        "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"
-    );
+    let known = T0_NETWORKS.contains(&network.as_str()) || T1_NETWORKS.contains(&network.as_str());
     if known && !caps.transports.contains(&network.as_str()) {
         return quarantine(format!("network '{network}' is not implemented yet"));
     }

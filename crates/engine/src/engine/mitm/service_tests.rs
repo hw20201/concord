@@ -8,7 +8,7 @@ use concord_common::sync::lock;
 use concord_common::{CoreEvent, EventSink, ResourceKind, ResourcePhase};
 use concord_config::mitm::module::{ResourceDef, ResourceKind as ModResKind};
 use concord_config::mitm::modules::{AppliedModule, ModuleSpec};
-use concord_group::{FetchError, FetchHead, FetchRequest};
+use concord_download::{FetchError, FetchHead, FetchRequest};
 use concord_net::LoopbackGuard;
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
@@ -72,7 +72,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
     let ordered = OrderedEvents::new(events.clone(), tasks.clone());
     let table = ConnTable::new(events.clone(), tasks.clone());
     let tunnel = Tunnel::new(table.clone(), LoopbackGuard::new(false), tasks.clone());
-    let service = Arc::new(MitmService::new(table, fetcher.clone(), ordered, false));
+    let service = Arc::new(MitmService::new(table, fetcher.clone(), ordered));
     let pressure =
         crate::oom::PressureArbiter::new(service.clone(), tasks.clone(), Default::default());
     service.set_running(true);
@@ -107,7 +107,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
             term,
             &section,
             vec![module],
-            service.default_limits(),
+            Limits::defaults(),
             trust,
             tasks.clone(),
         )

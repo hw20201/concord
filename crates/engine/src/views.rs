@@ -1,16 +1,35 @@
-use concord_common::{FindProcessMode, LogLevel, TunnelMode};
-use concord_config::Profile;
+use std::sync::{Arc, Weak};
+
+pub use concord_common::{GeneralView, TunView};
+pub use concord_config::Warning as WarningView;
 use concord_config::tun::TunConfig;
+use concord_config::{Level, Platform, Profile};
+use concord_group::Outbounds;
 use concord_tun::{Congestion, TunDevice};
-use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryStats {
     pub rss: u64,
-    pub heap_inuse: u64,
-    pub heap_idle: u64,
-    pub stack_inuse: u64,
-    pub runtime_other: u64,
+    pub shared_idle_bytes: Option<u64>,
+    pub tailscale_bytes: Option<u64>,
+    pub main_table_bytes: Option<usize>,
+    pub program_estimated_bytes: Option<usize>,
+    pub mitm: Option<concord_mitm::MemoryUsage>,
+    pub detail: Option<MemoryDetail>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryDetail {
+    pub main_rules: Option<usize>,
+    pub process: Option<concord_platform::ProcessMemory>,
+    pub providers: Option<(usize, u64)>,
+    pub geo: Option<concord_rules::geo::GeoMemory>,
+    pub dns: Option<concord_dns::DnsMemory>,
+    pub connections: concord_tunnel::ConnectionMemory,
+    pub tun: Option<concord_tun::StatsSnapshot>,
+    pub workers: usize,
+    pub alive_tasks: usize,
+    pub global_queue_depth: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -32,65 +51,11 @@ pub struct Features {
     pub system_stack: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct WarningView {
-    pub level: &'static str,
-    pub code: &'static str,
-    pub path: String,
-    pub message: String,
-}
-
 /// `seq` is the change this select made, or the last change when it made none.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Selected {
     pub changed: bool,
     pub seq: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct TunView {
-    pub enable: bool,
-    pub device: String,
-    pub auto_route: bool,
-    pub auto_detect_interface: bool,
-    pub dns_hijack: Vec<String>,
-    pub mtu: u32,
-}
-
-/// The general settings in force; `seq` is the last change they reflect.
-#[derive(Clone, Debug)]
-pub struct GeneralView {
-    pub seq: u64,
-    pub port: u16,
-    pub socks_port: u16,
-    pub redir_port: u16,
-    pub tproxy_port: u16,
-    pub mixed_port: u16,
-    pub allow_lan: bool,
-    pub bind_address: String,
-    pub lan_allowed_ips: Vec<String>,
-    pub lan_disallowed_ips: Vec<String>,
-    pub users: Vec<String>,
-    pub skip_auth_prefixes: Vec<String>,
-    pub mode: TunnelMode,
-    pub log_level: LogLevel,
-    pub ipv6: bool,
-    pub tcp_concurrent: bool,
-    pub unified_delay: bool,
-    pub find_process_mode: FindProcessMode,
-    pub interface_name: String,
-    pub routing_mark: u32,
-    pub sniffing: bool,
-    pub global_ua: String,
-    pub keep_alive_idle: u32,
-    pub keep_alive_interval: u32,
-    pub disable_keep_alive: bool,
-    pub geo_auto_update: bool,
-    pub geo_update_interval: u32,
-    pub geox_url: Vec<(&'static str, String)>,
-    pub tun: TunView,
-    pub selections: Vec<(String, String)>,
-    pub fell_back: bool,
 }
 
 /// One rule of the route program in force, in match order.
@@ -106,30 +71,26 @@ pub struct RuleView {
     pub miss_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ValidationIssue {
     pub index: usize,
     pub message: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct RuleSetInfo {
     pub behavior: &'static str,
     pub format: &'static str,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ProviderView {
     pub name: String,
-    #[serde(rename = "type")]
     pub kind: &'static str,
-    #[serde(rename = "vehicle-type")]
     pub vehicle_type: &'static str,
     pub count: usize,
     pub path: String,
-    #[serde(rename = "update-at")]
     pub update_at: String,
-    #[serde(rename = "subscription-info")]
     pub subscription_info: Option<SubscriptionInfo>,
     /// Proxy providers: the health check's URL and expected statuses.
     pub test_url: String,
@@ -139,35 +100,50 @@ pub struct ProviderView {
     pub format: &'static str,
 }
 
-/// The PascalCase keys come from a mihomo struct with no tags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubscriptionInfo {
-    #[serde(rename = "Upload")]
     pub upload: i64,
-    #[serde(rename = "Download")]
     pub download: i64,
-    #[serde(rename = "Total")]
     pub total: i64,
-    #[serde(rename = "Expire")]
     pub expire: i64,
 }
 
-/// Everything an apply of `profile` warns about; `concord -t` reports the same list.
-pub(crate) fn warning_views(profile: &Profile, android: bool) -> Vec<WarningView> {
-    let mut warnings = profile
-        .report
-        .warnings
-        .iter()
-        .map(|warning| WarningView {
-            level: match warning.level {
-                concord_config::Level::Info => "info",
-                concord_config::Level::Warning => "warning",
-            },
-            code: warning.code,
-            path: warning.path.clone(),
-            message: warning.message.clone(),
-        })
-        .collect::<Vec<_>>();
+/// A config's warnings: those its load settled, then those of the nodes its proxy providers hold
+/// at the time of reading.
+#[derive(Default)]
+pub(crate) struct ConfigWarnings {
+    pub settled: Vec<WarningView>,
+    outbounds: Weak<Outbounds>,
+}
+
+impl ConfigWarnings {
+    pub fn new(profile: &Profile, outbounds: &Arc<Outbounds>) -> Self {
+        ConfigWarnings {
+            settled: settled_warnings(profile),
+            outbounds: Arc::downgrade(outbounds),
+        }
+    }
+
+    pub fn read(&self) -> Vec<WarningView> {
+        let mut warnings = self.settled.clone();
+        if let Some(outbounds) = self.outbounds.upgrade() {
+            warnings.extend(outbounds.provider_warnings());
+        }
+        warnings
+    }
+}
+
+/// Everything `concord -t` reports about `profile`: what an apply of it warns about before any
+/// provider has read its source.
+pub(crate) fn warning_views(profile: &Profile) -> Vec<WarningView> {
+    let mut warnings = settled_warnings(profile);
+    warnings.extend(profile.report.read_provider_nodes(profile.platform));
+    warnings
+}
+
+fn settled_warnings(profile: &Profile) -> Vec<WarningView> {
+    let mut warnings = profile.report.read_without_provider_nodes(profile.platform);
+    let android = profile.platform == Platform::Android;
     warnings.extend(tun_congestion_note(&profile.tun, android));
     warnings.extend(tun_offload_note(&profile.tun, TunDevice::OFFLOADS));
     warnings
@@ -175,10 +151,10 @@ pub(crate) fn warning_views(profile: &Profile, android: bool) -> Vec<WarningView
 
 pub(crate) fn log_warnings(warnings: &[WarningView]) {
     for warning in warnings {
-        if warning.level == "info" {
-            tracing::info!("[Config] {}: {}", warning.path, warning.message);
-        } else {
-            tracing::warn!("[Config] {}: {}", warning.path, warning.message);
+        let (path, message) = (warning.path(), warning.message());
+        match warning.level() {
+            Level::Info => tracing::info!("[Config] {path}: {message}"),
+            Level::Warning => tracing::warn!("[Config] {path}: {message}"),
         }
     }
 }
@@ -189,22 +165,22 @@ fn tun_congestion_note(tun: &TunConfig, android: bool) -> Option<WarningView> {
     if !tun.enable || android || Congestion::parse(name).1 {
         return None;
     }
-    Some(WarningView {
-        level: "info",
-        code: "not_applied",
-        path: "tun.congestion-controller".to_string(),
-        message: format!("{name} is not available, so cubic runs instead"),
-    })
+    Some(WarningView::info(
+        "not_applied",
+        "tun.congestion-controller",
+        format!("{name} is not available, so cubic runs instead"),
+    ))
 }
 
 /// The Linux device asks for offload whatever `gso` says, where sing-tun enables it only when
 /// asked (`tun_linux.go`); no other platform has it, in either core.
 fn tun_offload_note(tun: &TunConfig, offloads: bool) -> Option<WarningView> {
-    (tun.enable && offloads && tun.gso == Some(false)).then(|| WarningView {
-        level: "info",
-        code: "not_applied",
-        path: "tun.gso".to_string(),
-        message: "offload is used whenever the device supports it".to_string(),
+    (tun.enable && offloads && tun.gso == Some(false)).then(|| {
+        WarningView::info(
+            "not_applied",
+            "tun.gso",
+            "offload is used whenever the device supports it",
+        )
     })
 }
 
@@ -227,12 +203,7 @@ pub(crate) fn host_owns_controller(
     ];
     for (key, _) in written.into_iter().filter(|(_, written)| *written) {
         tracing::info!("[Config] {key}: {MESSAGE}");
-        warnings.push(WarningView {
-            level: "info",
-            code: "host_owned_key",
-            path: key.to_string(),
-            message: MESSAGE.to_string(),
-        });
+        warnings.push(WarningView::info("host_owned_key", key, MESSAGE));
     }
 }
 
@@ -249,8 +220,8 @@ mod tests {
         };
         let warning = tun_congestion_note(&tun, false).unwrap();
         assert_eq!(
-            (warning.level, warning.code, warning.path.as_str()),
-            ("info", "not_applied", "tun.congestion-controller")
+            (warning.level(), warning.code(), warning.path()),
+            (Level::Info, "not_applied", "tun.congestion-controller")
         );
         assert!(tun_congestion_note(&tun, true).is_none());
         for name in ["", "cubic", "Reno", "bbr"] {
@@ -272,9 +243,9 @@ mod tests {
         host_owns_controller(&mut general, &mut warnings);
         let noted: Vec<_> = warnings
             .iter()
-            .map(|w| (w.level, w.code, w.path.as_str()))
+            .map(|w| (w.level(), w.code(), w.path()))
             .collect();
-        assert_eq!(noted, [("info", "host_owned_key", "secret")]);
+        assert_eq!(noted, [(Level::Info, "host_owned_key", "secret")]);
         assert!(general.secret.is_empty());
     }
 
@@ -287,8 +258,8 @@ mod tests {
         };
         let warning = tun_offload_note(&tun, true).unwrap();
         assert_eq!(
-            (warning.level, warning.code, warning.path.as_str()),
-            ("info", "not_applied", "tun.gso")
+            (warning.level(), warning.code(), warning.path()),
+            (Level::Info, "not_applied", "tun.gso")
         );
         assert!(tun_offload_note(&tun, false).is_none());
         for gso in [None, Some(true)] {

@@ -8,7 +8,7 @@
   depends on a binary.
 - Cycles are broken by traits in `concord-common` (or the lower crate) that the engine injects: `FlowHandler` hands
   inbound flows to the tunnel, `SocketFactory`, `HostResolver` and `NodeDialer` reach sockets, DNS and named nodes
-  from `proxy`, `dns::UpstreamDialer` lets DNS dial through the tunnel, `group::Fetcher` lets providers download through
+  from `proxy`, `dns::UpstreamDialer` lets DNS dial through the tunnel, `download::Fetcher` lets providers download through
   it, and `common::intercept` connects MITM. Add a trait at the lower layer rather than an upward dependency.
 - Each concern has one owner, and a change lands there: socket creation and `protect` in `concord-net::Sockets` and
   `concord-platform`; starting a child process in `concord_platform::run_quiet`; platform `cfg` in `concord-platform`
@@ -164,9 +164,11 @@ replays the list on the new release.
 - Nothing tracked and no commit message names the project's own coordination: its working directories and notes, run
   or branch names, work-line codes. A test vector says which upstream, version and call produced it. The `public_tree`
   test and `check-commits` hold both to the same list.
-- MITM and module sources, tests and fixtures name only reserved hosts (`a.test`, `example.com`) and carry no published
-  third-party module; xtask's `mitm_fixtures` test enforces it, and a real host the product needs goes in
-  `xtask/mitm-hosts.txt` with its reason.
+- No tracked file carries a published third-party module, not even with its author header removed, no tracked file or
+  commit message names such a module's author or channel or links a module or script file beyond the official references
+  in `xtask/mitm-links.txt`, and MITM and module sources, tests and fixtures name only reserved hosts (`a.test`,
+  `example.com`) unless `xtask/mitm-hosts.txt` gives the reason; xtask's `mitm_fixtures` test and `check-commits` check
+  the names, links and hosts.
 
 ## Commits
 

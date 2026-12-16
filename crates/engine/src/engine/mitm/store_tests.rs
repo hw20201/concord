@@ -11,7 +11,7 @@ use concord_config::mitm::module::{InlineFile, ResourceDef, ResourceKind as ModR
 use concord_config::mitm::modules::{
     AppliedModule, MANAGED_DIR, ModuleProblem, RESOURCES_DIR, stored_name,
 };
-use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
+use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_mitm::{Mitm, MitmEnv};
 use concord_net::LoopbackGuard;
 use concord_tls::TrustStore;
@@ -154,7 +154,6 @@ impl Rig {
             runtime: None,
             events: events_sink,
             tasks: tasks.clone(),
-            android: false,
         };
         let mitm = Arc::new(Mitm::new(env));
         Self {
@@ -176,7 +175,7 @@ impl Rig {
         let applied = Arc::new(Applied {
             section,
             modules,
-            limits: concord_mitm::default_limits(false),
+            limits: concord_mitm::Limits::defaults(),
             trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
             tasks: self.tasks.clone(),
         });

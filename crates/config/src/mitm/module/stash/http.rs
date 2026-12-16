@@ -13,9 +13,11 @@ use crate::mitm::module::rule::Refusal;
 use crate::mitm::module::surge::Reader;
 use crate::mitm::module::{HostLine, IgnoreReason, ModuleLine};
 use crate::mitm::modules::stored_name;
+use crate::mitm::text::quote;
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
-    MapLocalBody, MapLocalDef, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef, host_items,
+    MapLocalBody, MapLocalDef, ScriptBodyMode, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef,
+    host_items,
 };
 use crate::yaml::SourceLines;
 
@@ -171,10 +173,10 @@ fn header_rewrite(line: &str) -> Result<Option<Out>, Refusal> {
     let rest = fields.next().unwrap_or_default().trim();
     let (response, edit) = phase(action)?;
     let name = HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| unreadable(format!("invalid header name {name:?}")))?;
+        .map_err(|_| unreadable(format!("invalid header name {}", quote(name))))?;
     let value = || {
         HeaderValue::from_str(rest)
-            .map_err(|_| unreadable(format!("invalid header value {rest:?}")))
+            .map_err(|_| unreadable(format!("invalid header value {}", quote(rest))))
     };
     let edit = match edit {
         "add" => HeaderEditDef::Add(name, value()?),
@@ -318,7 +320,7 @@ fn mock(item: &Value) -> Result<Option<Out>, Refusal> {
     if let Some(Value::Object(headers)) = item.get("headers") {
         for (name, value) in headers {
             let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| unreadable(format!("invalid header name {name:?}")))?;
+                .map_err(|_| unreadable(format!("invalid header name {}", quote(name))))?;
             header.remove(&name);
             let values = match value {
                 Value::Array(values) => values.iter().map(text_of).collect(),
@@ -326,7 +328,7 @@ fn mock(item: &Value) -> Result<Option<Out>, Refusal> {
             };
             for value in values {
                 let value = HeaderValue::from_str(&value)
-                    .map_err(|_| unreadable(format!("invalid header value {value:?}")))?;
+                    .map_err(|_| unreadable(format!("invalid header value {}", quote(&value))))?;
                 header.append(name.clone(), value);
             }
         }
@@ -384,7 +386,7 @@ fn script(
             pattern: if cron { None } else { field("match") },
             conditions: HeadConditionsDef::default(),
             requires_body: on("require-body"),
-            binary_body: on("binary-mode"),
+            body_mode: ScriptBodyMode::binary_if(on("binary-mode")),
             full_header: false,
             max_size: field("max-size")
                 .and_then(|text| text.trim().parse::<i64>().ok())

@@ -9,18 +9,19 @@ use crate::dns::DnsConfig;
 use crate::error::{ConfigError, Result};
 use crate::general::General;
 use crate::geox::GeoConfig;
-use crate::group::{GroupDef, GroupKind, find_group_cycle, parse_group};
+use crate::group::{GroupDef, GroupKind, find_group_cycle, parse_with_filter};
 use crate::hosts::{HostsConfig, parse_hosts};
 use crate::mesh::MeshConfig;
 use crate::mitm::ScriptKind;
 use crate::mitm::modules::{AppliedModule, hosts_with_scripts, script_names};
 use crate::ntp::NtpConfig;
+use crate::privileged_port;
 use crate::provider::{
-    ProxyProviderDef, ProxySource, RuleProviderDef, parse_proxy_provider, parse_rule_providers,
+    ProxyProviderDef, ProxySource, RuleProviderDef, read_proxy_provider, take_rule_providers,
 };
 use crate::proxy::{Capabilities, ProxyDef, ProxyParse, Quarantined, parse_proxy, proxy_notes};
 use crate::raw::{RawConfig, parse_raw_with_key};
-use crate::report::LoadReport;
+use crate::report::{Cause, Kind, LoadReport, Notice, Platform, SubjectKind, Warning};
 use crate::rule::{RuleDef, RuleLines};
 use crate::sniffer::SnifferConfig;
 use crate::tls::TlsConfig;
@@ -36,7 +37,7 @@ const DEFAULT_GROUP_INTERVAL: u32 = 300;
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     pub capabilities: Capabilities,
-    pub android: bool,
+    pub platform: Platform,
     pub age_secret_key: Option<String>,
     /// By name, each module the `mitm` section names by `path`, or why it could not be read.
     pub modules: crate::mitm::modules::ModuleTexts,
@@ -73,6 +74,7 @@ pub struct Profile {
     pub modules: Vec<AppliedModule>,
     pub tls: TlsConfig,
     pub inbounds: crate::listener::InboundDefs,
+    pub platform: Platform,
     pub report: LoadReport,
 }
 
@@ -123,8 +125,13 @@ impl Profile {
             modules: Vec::new(),
             tls: TlsConfig::default(),
             inbounds: crate::listener::InboundDefs::default(),
+            platform: Platform::TARGET,
             report: LoadReport::default(),
         }
+    }
+
+    pub fn warnings(&self) -> Vec<Warning> {
+        self.report.read(self.platform)
     }
 
     pub fn is_quarantined(&self, name: &str) -> bool {
@@ -213,22 +220,12 @@ fn parse_provider_proxies(
                 "parse proxy provider {} error: proxy {index}: ",
                 provider.name
             );
-            match parse_proxy(mapping, &options.capabilities)
-                .map_err(|err| err.prefixed(&prefix))?
-            {
-                ProxyParse::Ok(def) => {
-                    report_proxy_notes(
-                        report,
-                        &def,
-                        &format!("proxy-providers.{}[{index}]", provider.name),
-                    );
-                }
+            let parsed =
+                parse_proxy(mapping, &options.capabilities).map_err(|err| err.prefixed(&prefix))?;
+            match parsed {
+                ProxyParse::Ok(def) => report.provider_node_options(&provider.name, index, &def),
                 ProxyParse::Quarantined { name, kind, reason } => {
-                    report.warn(
-                        "proxy_quarantined",
-                        format!("proxy-providers.{}[{index}]", provider.name),
-                        format!("{name}: {reason}"),
-                    );
+                    report.quarantined_node(Some((&provider.name, index)), &name, &reason);
                     quarantined.push(Quarantined {
                         index: Some(index),
                         provider: Some(provider.name.clone()),
@@ -243,14 +240,46 @@ fn parse_provider_proxies(
     Ok(())
 }
 
+fn node_notices(def: &ProxyDef, path: &str) -> impl Iterator<Item = Notice> {
+    let (subject, name) = (SubjectKind::Node, def.name.as_str());
+    let ignored = def
+        .ignored
+        .iter()
+        .map(move |note| Notice::ignored(note, path, Some((subject, name))));
+    let said = proxy_notes(def).into_iter().map(move |text| {
+        Notice::new(Kind::Info(subject.option_code()), path, text).subject(subject, name)
+    });
+    ignored.chain(said)
+}
+
 fn report_proxy_notes(report: &mut LoadReport, def: &ProxyDef, path: &str) {
-    for (level, message) in proxy_notes(def) {
-        report.push(
-            level,
-            "proxy_option",
-            path,
-            format!("{}: {message}", def.name),
-        );
+    node_notices(def, path).for_each(|notice| report.add(notice));
+}
+
+fn provider_node_path(provider: &str, index: usize) -> String {
+    format!("proxy-providers.{provider}[{index}]")
+}
+
+impl LoadReport {
+    /// What the options of the node a proxy provider holds at `index` say.
+    pub fn provider_node_options(&mut self, provider: &str, index: usize, def: &ProxyDef) {
+        let path = provider_node_path(provider, index);
+        node_notices(def, &path).for_each(|notice| self.add_provider_node(notice));
+    }
+
+    /// A node this core does not run: one of `proxies`, or the one a proxy provider holds at an
+    /// index.
+    pub fn quarantined_node(&mut self, provided: Option<(&str, usize)>, name: &str, reason: &str) {
+        let path = match provided {
+            Some((provider, index)) => provider_node_path(provider, index),
+            None => format!("proxies.{name}"),
+        };
+        let notice = Notice::new(Kind::Warn(Cause::ProxyQuarantined), path, reason)
+            .subject(SubjectKind::Node, name);
+        match provided {
+            Some(_) => self.add_provider_node(notice),
+            None => self.add(notice),
+        }
     }
 }
 
@@ -268,11 +297,7 @@ fn quarantine_dependents(
             "dialer-proxy '{}' is not supported by this core",
             def.common.dialer_proxy
         );
-        report.warn(
-            "proxy_quarantined",
-            format!("proxies.{}", def.name),
-            reason.clone(),
-        );
+        report.quarantined_node(None, &def.name, &reason);
         names.known.remove(&def.name);
         names.quarantined.insert(def.name.clone());
         quarantined.push(Quarantined {
@@ -346,6 +371,7 @@ fn resolve_groups(
     quarantined_refs: &mut HashSet<String>,
 ) -> Result<(Vec<GroupDef>, Vec<String>)> {
     let mut groups = Vec::with_capacity(raw.proxy_groups.len());
+    let mut filters = Vec::with_capacity(raw.proxy_groups.len());
     for (index, map) in raw.proxy_groups.iter().enumerate() {
         let line = raw.lines.proxy_groups.get(index).copied();
         if !matches!(map.get("name"), Some(Value::String(_))) {
@@ -353,7 +379,7 @@ fn resolve_groups(
                 ConfigError::new(format!("proxy group {index}: missing name")).with_line(line),
             );
         }
-        let group = parse_group(map).map_err(|err| {
+        let (group, filter) = parse_with_filter(map).map_err(|err| {
             err.prefixed(&format!("proxy group[{index}]: "))
                 .with_line(line)
         })?;
@@ -367,6 +393,7 @@ fn resolve_groups(
         let prefix = format!("proxy-groups.{}.", group.name);
         report.report_ignored(&prefix, &group.ignored);
         names.groups.insert(group.name.clone());
+        filters.push(filter.filter(|_| group.include_all_proxies));
         groups.push(group);
     }
     if let Some(cycle) = find_group_cycle(&groups) {
@@ -383,7 +410,7 @@ fn resolve_groups(
     sorted_providers.sort_unstable();
 
     let mut refused = Vec::new();
-    for (index, group) in groups.iter_mut().enumerate() {
+    for (index, (group, filter)) in groups.iter_mut().zip(filters).enumerate() {
         let line = raw.lines.proxy_groups.get(index).copied();
         let fail = |message: String| {
             ConfigError::new(format!("proxy group[{index}]: {message}")).with_line(line)
@@ -405,9 +432,7 @@ fn resolve_groups(
         }
         let mut dropped = Vec::new();
         if group.include_all_proxies {
-            dropped = group
-                .take_all_proxies(&sorted_proxies, &names.quarantined)
-                .map_err(|err| fail(err.to_string()))?;
+            dropped = group.expand_proxies(&sorted_proxies, &names.quarantined, filter);
             if group.proxies.is_empty() && group.use_providers.is_empty() {
                 group.proxies = vec![fallback.clone()];
             }
@@ -437,14 +462,14 @@ fn resolve_groups(
         }
         if !dropped.is_empty() {
             report.warn(
-                "group_members_dropped",
+                Cause::GroupMembersDropped,
                 format!("proxy-groups.{}", group.name),
                 format!("dropped quarantined members: {}", dropped.join(", ")),
             );
         }
         if had_proxies && group.proxies.is_empty() && group.use_providers.is_empty() {
             report.warn(
-                "group_refused",
+                Cause::GroupRefused,
                 format!("proxy-groups.{}", group.name),
                 "every member is unsupported, connections through this group are refused",
             );
@@ -452,7 +477,7 @@ fn resolve_groups(
         }
         if names.quarantined.contains(&group.default_selected) {
             report.warn(
-                "group_default_ignored",
+                Cause::GroupDefaultIgnored,
                 format!("proxy-groups.{}", group.name),
                 format!(
                     "default-selected '{}' is unsupported and ignored",
@@ -496,7 +521,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let (general, general_notes) = General::read(&raw.general)?;
     let (dns, dns_notes) =
         DnsConfig::read(&raw.dns, general.ipv6).map_err(|err| err.within("dns"))?;
-    let tun = TunConfig::from_map(&raw.tun).map_err(|err| err.within("tun"))?;
+    let tun = crate::tun::load(&raw, &mut report).map_err(|err| err.within("tun"))?;
     let sniffer = SnifferConfig::from_map(&raw.sniffer).map_err(|err| err.within("sniffer"))?;
     let (ntp, ntp_notes) = NtpConfig::read(&raw.ntp)?;
     let notes = [general_notes, dns_notes, ntp_notes].concat();
@@ -508,7 +533,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     if dns.enable {
         for key in dns.dhcp_keys() {
             report.warn(
-                "dhcp_as_system",
+                Cause::DhcpAsSystem,
                 key,
                 "a dhcp:// upstream is treated as system://: no DHCP client runs and its \
                  servers are not bound to the interface",
@@ -540,11 +565,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
                 proxies.push(*def);
             }
             ProxyParse::Quarantined { name, kind, reason } => {
-                report.warn(
-                    "proxy_quarantined",
-                    format!("proxies[{index}]"),
-                    format!("{name}: {reason}"),
-                );
+                report.quarantined_node(None, &name, &reason);
                 names.quarantined.insert(name.clone());
                 quarantined.push(Quarantined {
                     index: Some(index),
@@ -559,19 +580,19 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     quarantine_dependents(&mut proxies, &mut quarantined, &mut names, &mut report);
 
     let mut proxy_providers = Vec::with_capacity(raw.proxy_providers.len());
-    for (name, map) in &raw.proxy_providers {
+    for (name, map) in std::mem::take(&mut raw.proxy_providers) {
         if name == RESERVED_PROVIDER {
             return Err(ConfigError::new(format!(
                 "can not defined a provider called `{RESERVED_PROVIDER}`"
             )));
         }
-        let mut provider = parse_proxy_provider(name, map)
+        let mut provider = read_proxy_provider(&name, map, &mut report)
             .map_err(|err| err.prefixed(&format!("parse proxy provider {name} error: ")))?;
         // The expressions can set `dialer-proxy` or `skip-cert-verify`, so its nodes must not run
         // without them.
         if provider.override_.expr {
             report.warn(
-                "provider_emptied",
+                Cause::ProviderEmptied,
                 format!("proxy-providers.{name}"),
                 "override.override-expr is not supported by this core; the provider has no proxies",
             );
@@ -582,7 +603,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         proxy_providers.push(provider);
     }
     parse_provider_proxies(&proxy_providers, options, &mut quarantined, &mut report)?;
-    let rule_providers = parse_rule_providers(&raw.rule_providers, &mut report)?;
+    let rule_providers = take_rule_providers(&mut raw.rule_providers, &mut report)?;
 
     let proxy_names: Vec<String> = proxies.iter().map(|p| p.name.clone()).collect();
     let mut referenced_quarantined = HashSet::new();
@@ -620,10 +641,10 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let (rules, sub_rules) =
         checked_rules(rules, &raw.lines.rules, &mut modules, &ctx, &mut report)?;
     check_fake_ip_filter(&dns, &provider_names)?;
-    let inbounds = crate::listener::from_general(&raw.general, &mut report)?;
+    let inbounds = crate::listener::from_general(&raw.general, options.platform, &mut report)?;
     crate::listener::check_refs(&inbounds, &names.known, &names.quarantined, &sub_rules)?;
 
-    Ok(Profile {
+    Ok(privileged_port::close_in(Profile {
         general,
         dns,
         tun,
@@ -649,8 +670,9 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         modules: modules.list,
         tls: TlsConfig::from_map(&raw.tls),
         inbounds,
+        platform: options.platform,
         report,
-    })
+    }))
 }
 
 fn flag(map: &Map, key: &str) -> bool {
@@ -708,7 +730,7 @@ rules:
             ["DIRECT", "REJECT", "a", "b", "g"]
         );
         assert_eq!(profile.groups[0].url, None);
-        assert!(!profile.report.has_warnings());
+        assert!(!warns(&profile));
     }
 
     #[test]
@@ -739,7 +761,7 @@ rules:
         assert_eq!(profile.groups[0].proxies, ["a"]);
         assert_eq!(profile.refused_groups, ["only"]);
         assert_eq!(profile.rules.get(0), Some("MATCH,ts"));
-        assert!(profile.report.has_warnings());
+        assert!(warns(&profile));
     }
 
     #[test]
@@ -844,8 +866,8 @@ rules:
                 .map(|ns| ns.text.as_str())
                 .collect();
             assert_eq!(texts, ["udp://192.0.2.53"], "{scheme}");
-            let warned = |w: &crate::Warning| w.path == "dns.default-nameserver[0]";
-            assert!(mixed.report.warnings.iter().any(warned));
+            let warned = |w: &crate::Warning| w.path() == "dns.default-nameserver[0]";
+            assert!(mixed.warnings().iter().any(warned));
 
             let only = dns(&format!("'{scheme}://192.0.2.1'")).unwrap();
             let refused = crate::dns::UpstreamScheme::Rcode(crate::dns::Rcode::Refused);
@@ -876,12 +898,8 @@ rules:
             policy[0].scheme,
             crate::dns::UpstreamScheme::Rcode(crate::dns::Rcode::Refused)
         );
-        let warned: Vec<(&str, &str)> = profile
-            .report
-            .warnings
-            .iter()
-            .map(|w| (w.code, w.path.as_str()))
-            .collect();
+        let reported = profile.warnings();
+        let warned: Vec<(&str, &str)> = reported.iter().map(|w| (w.code(), w.path())).collect();
         assert_eq!(
             warned,
             [
@@ -895,15 +913,11 @@ rules:
     fn a_sub_rule_aimed_at_a_proxy_loads_and_never_matches() {
         let profile =
             load_text("rules:\n  - SUB-RULE,(DOMAIN,a.com),DIRECT\n  - MATCH,DIRECT\n").unwrap();
-        let noted = profile
-            .report
-            .warnings
-            .iter()
-            .find(|w| w.path == "rules[0]")
-            .unwrap();
-        assert_eq!(noted.code, "rule_never_matches");
+        let reported = profile.warnings();
+        let noted = reported.iter().find(|w| w.path() == "rules[0]").unwrap();
+        assert_eq!(noted.code(), "rule_never_matches");
         assert_eq!(
-            noted.message,
+            noted.message(),
             "SUB-RULE target DIRECT is not a sub-rule, so the rule never matches"
         );
     }
@@ -972,24 +986,81 @@ proxies:
   - {name: us-1, type: direct}
 proxy-groups:
   - {name: all, type: url-test, include-all-proxies: true, filter: hk}
+  - {name: filtered, type: select, include-all: true, filter: hk, exclude-filter: hk-1}
 ";
         let profile = load_text(text).unwrap();
         assert_eq!(profile.groups[0].proxies, ["hk-1", "hk-2"]);
         assert_eq!(profile.groups[0].interval, 300);
+        assert_eq!(profile.groups[1].proxies, ["hk-1", "hk-2"]);
+        assert_eq!(profile.groups[1].exclude_filter, "hk-1");
     }
 
-    fn warned_paths(text: &str, android: bool) -> Vec<String> {
-        let options = LoadOptions {
-            android,
-            ..LoadOptions::default()
-        };
-        let profile = load_str(text, &options).unwrap();
-        profile
-            .report
-            .warnings
+    #[test]
+    fn expanded_groups_match_individually_compiled_filters() {
+        let raw = crate::parse_raw_str(
+            "proxies:
+  - {name: hk, type: direct}
+  - {name: jp, type: direct}
+  - {name: hk-x, type: unknown}
+proxy-groups:
+  - {name: plain, type: select, proxies: [jp], filter: jp}
+  - {name: both, type: select, include-all: true, filter: 'hk`(?=jp)jp'}
+  - {name: one, type: select, proxies: [DIRECT], include-all-proxies: true, filter: jp}
+  - {name: all, type: select, include-all: true}",
+        )
+        .unwrap();
+        let maps = raw.proxy_groups.clone();
+        let loaded = load_raw(raw, &LoadOptions::default()).unwrap();
+        for (map, got) in maps.iter().zip(&loaded.groups) {
+            let (mut expected, _) = parse_with_filter(map).unwrap();
+            if expected.include_all_proxies {
+                let filter = expected.compile_filter().unwrap();
+                let dropped =
+                    expected.expand_proxies(&["hk", "jp"], &loaded.quarantined_names, filter);
+                assert_eq!(
+                    !dropped.is_empty(),
+                    matches!(got.name.as_str(), "both" | "all")
+                );
+            }
+            assert_eq!(got.proxies, expected.proxies);
+        }
+    }
+
+    fn warns(profile: &Profile) -> bool {
+        let reported = profile.warnings();
+        reported
             .iter()
-            .map(|warning| warning.path.clone())
+            .any(|w| w.level() == crate::report::Level::Warning)
+    }
+
+    fn warned_paths(text: &str) -> Vec<String> {
+        let reported = load_text(text).unwrap().warnings();
+        reported
+            .iter()
+            .map(|warning| warning.path().to_string())
             .collect()
+    }
+
+    #[test]
+    fn loading_keeps_the_original_rule_provider_mappings_and_notices() {
+        let raw = crate::parse_raw_str(
+            "rule-providers:
+  i: {type: inline, payload: [a.test, null, '']}
+  f: {type: file, path: f, path-in-bundle: b, payload: [null, b.test]}
+  h: {type: http, url: https://a.test/r, payload: [c.test, '']}",
+        )
+        .unwrap();
+        let mut report = LoadReport::default();
+        let expected = take_rule_providers(&mut raw.rule_providers.clone(), &mut report).unwrap();
+        let original = |map: &Map| map["payload"].as_array().unwrap().as_ptr();
+        let arrays: Vec<_> = raw.rule_providers.values().map(original).collect();
+        let profile = load_raw(raw, &LoadOptions::default()).unwrap();
+        assert_eq!(profile.rule_providers, expected);
+        assert_eq!(profile.warnings(), report.read(profile.platform));
+        for ((got, old), ptr) in profile.rule_providers.iter().zip(expected).zip(arrays) {
+            assert!(got.raw.keys().eq(old.raw.keys()));
+            assert_eq!(original(&got.raw), ptr);
+        }
     }
 
     #[test]
@@ -999,12 +1070,8 @@ proxy-groups:
                     rules:\n  - RULE-SET,cn,DIRECT\n  - RULE-SET,own,DIRECT\n  - MATCH,DIRECT\n";
         let profile = load_text(text).unwrap();
         assert_eq!(profile.rule_providers.len(), 2);
-        let warned: Vec<_> = profile
-            .report
-            .warnings
-            .iter()
-            .map(|w| (w.code, w.path.as_str()))
-            .collect();
+        let reported = profile.warnings();
+        let warned: Vec<_> = reported.iter().map(|w| (w.code(), w.path())).collect();
         assert_eq!(
             warned,
             [("not_applied", "rule-providers.cn.path-in-bundle")]
@@ -1049,11 +1116,10 @@ proxy-groups:
             (1, 100, 0)
         );
         assert_eq!(dns.listen_routing_mark, u32::MAX);
-        let warned: Vec<(&str, &str)> = profile
-            .report
-            .warnings
+        let reported = profile.warnings();
+        let warned: Vec<(&str, &str)> = reported
             .iter()
-            .map(|warning| (warning.code, warning.path.as_str()))
+            .map(|warning| (warning.code(), warning.path()))
             .collect();
         for path in [
             "port",
@@ -1071,13 +1137,12 @@ proxy-groups:
                 "{path}: {warned:?}"
             );
         }
-        let message = &profile
-            .report
-            .warnings
+        let reported = profile.warnings();
+        let message = reported
             .iter()
-            .find(|w| w.path == "mixed-port")
+            .find(|w| w.path() == "mixed-port")
             .unwrap()
-            .message;
+            .message();
         assert_eq!(message, "mixed-port is ignored: 70000 is out of range");
     }
 
@@ -1089,12 +1154,11 @@ proxy-groups:
              - {name: TS, type: select, include-all-proxies: true, filter: hk-b, empty-fallback: DIRECT}\n",
         )
         .unwrap();
-        let dropped: Vec<(&str, &str)> = profile
-            .report
-            .warnings
+        let reported = profile.warnings();
+        let dropped: Vec<(&str, &str)> = reported
             .iter()
-            .filter(|w| w.code == "group_members_dropped")
-            .map(|w| (w.path.as_str(), w.message.as_str()))
+            .filter(|w| w.code() == "group_members_dropped")
+            .map(|w| (w.path(), w.message()))
             .collect();
         assert_eq!(
             dropped,
@@ -1108,29 +1172,28 @@ proxy-groups:
     }
 
     #[test]
-    fn a_dialing_key_on_a_group_is_ignored_with_a_warning() {
+    fn a_dialing_key_on_a_group_is_reported_as_ignored() {
         let profile = load_text(
             "proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT], routing-mark: 7, dialer-proxy: x, interface-name: ''}\n",
         )
         .unwrap();
-        let warned: Vec<(&str, &str, &str)> = profile
-            .report
-            .warnings
+        let reported = profile.warnings();
+        let noted: Vec<(&str, &str, &str)> = reported
             .iter()
-            .map(|w| (w.code, w.path.as_str(), w.message.as_str()))
+            .map(|w| (w.code(), w.path(), w.message()))
             .collect();
         assert_eq!(
-            warned,
+            noted,
             [
                 (
                     "not_applied",
                     "proxy-groups.g.routing-mark",
-                    "routing-mark is ignored: a group does not dial, so set it on the nodes"
+                    "routing-mark is ignored: a group does not dial"
                 ),
                 (
                     "not_applied",
                     "proxy-groups.g.dialer-proxy",
-                    "dialer-proxy is ignored: a group does not dial, so set it on the nodes"
+                    "dialer-proxy is ignored: a group does not dial"
                 ),
             ]
         );
@@ -1138,14 +1201,8 @@ proxy-groups:
 
     #[test]
     fn inbound_tfo_asks_for_something_the_core_does_not_do() {
-        assert!(
-            warned_paths(
-                "skip-auth-prefixes: [127.0.0.1/8]\ninbound-tfo: null\n",
-                false
-            )
-            .is_empty()
-        );
-        assert_eq!(warned_paths("inbound-tfo: true\n", false), ["inbound-tfo"]);
+        assert!(warned_paths("skip-auth-prefixes: [127.0.0.1/8]\ninbound-tfo: null\n").is_empty());
+        assert_eq!(warned_paths("inbound-tfo: true\n"), ["inbound-tfo"]);
     }
 
     #[test]
@@ -1156,14 +1213,10 @@ proxy-groups:
                     \x20   - rcode://user:hunter2@refused\n\
                     \x20   - https://resolver.example/dns-query/a@b\n";
         let profile = load_text(text).unwrap();
-        let paths: Vec<&str> = profile
-            .report
-            .warnings
-            .iter()
-            .map(|w| w.path.as_str())
-            .collect();
+        let reported = profile.warnings();
+        let paths: Vec<&str> = reported.iter().map(|w| w.path()).collect();
         assert_eq!(paths, ["dns.nameserver[0]", "dns.nameserver"]);
-        let warned = format!("{:?}", profile.report.warnings);
+        let warned = format!("{reported:?}");
         assert!(!warned.contains("hunter2"), "{warned}");
         let https = profile.dns.nameserver.last().unwrap();
         assert_eq!(
@@ -1196,12 +1249,8 @@ proxy-groups:
     fn a_dhcp_interface_upstream_is_warned_once_per_key() {
         let text = "dns:\n  enable: true\n  nameserver: [\"dhcp://en0\", \"dhcp://en1\", 8.8.8.8]\n  fallback: [\"dhcp://en1\"]\n";
         let profile = load_str(text, &LoadOptions::default()).unwrap();
-        let warned: Vec<_> = profile
-            .report
-            .warnings
-            .iter()
-            .map(|w| (w.path.as_str(), w.message.as_str()))
-            .collect();
+        let reported = profile.warnings();
+        let warned: Vec<_> = reported.iter().map(|w| (w.path(), w.message())).collect();
         assert_eq!(
             warned,
             [
@@ -1215,13 +1264,7 @@ proxy-groups:
                 ),
             ]
         );
-        assert!(
-            warned_paths(
-                "dns:\n  enable: false\n  nameserver: [\"dhcp://en0\"]\n",
-                false
-            )
-            .is_empty()
-        );
+        assert!(warned_paths("dns:\n  enable: false\n  nameserver: [\"dhcp://en0\"]\n").is_empty());
     }
 
     #[test]
@@ -1229,12 +1272,11 @@ proxy-groups:
         let text = "sub-rules:\n  s:\n    - DOMAIN,a.test,DIRECT\n\
                     rules:\n  - DOMAIN,*.a.test,DIRECT\n  - DOMAIN-SUFFIX,+.b.test,DIRECT\n  - DOMAIN-WILDCARD,*.c.test,DIRECT\n  - DOMAIN,d.test,DIRECT\n  - MATCH,DIRECT\n  - DOMAIN,e.test,DIRECT\n  - DOMAIN,*.f.test,DIRECT\n";
         let profile = load_text(text).unwrap();
-        let notes: Vec<(&str, &str)> = profile
-            .report
-            .warnings
+        let reported = profile.warnings();
+        let notes: Vec<(&str, &str)> = reported
             .iter()
-            .filter(|warning| warning.level == crate::report::Level::Info)
-            .map(|warning| (warning.path.as_str(), warning.message.as_str()))
+            .filter(|warning| warning.level() == crate::report::Level::Info)
+            .map(|warning| (warning.path(), warning.message()))
             .collect();
         assert_eq!(
             notes,
@@ -1254,13 +1296,13 @@ proxy-groups:
         let text = "proxies:\n  - {name: a, type: trojan, server: h.test, port: 443, password: p, client-fingerprint: chrome_pq}\n";
         let profile = load_text(text).unwrap();
         assert_eq!(profile.proxies.len(), 1);
-        let warning = &profile.report.warnings[0];
+        let warning = &profile.warnings()[0];
         assert_eq!(
-            (warning.code, warning.path.as_str()),
+            (warning.code(), warning.path()),
             ("proxy_option", "proxies[0]")
         );
         assert_eq!(
-            warning.message,
+            warning.message(),
             "a: client-fingerprint `chrome_pq` is deprecated and is treated as `chrome`"
         );
     }
@@ -1270,7 +1312,7 @@ proxy-groups:
         let loaded = |text: &str| {
             let mut profile = load_text(text).unwrap();
             let report = std::mem::take(&mut profile.report);
-            (format!("{profile:?}"), report.warnings)
+            (format!("{profile:?}"), report.read(profile.platform))
         };
         let empty = loaded("");
         for key in crate::keys::EXPERIMENTAL_UNREAD {
@@ -1283,17 +1325,36 @@ proxy-groups:
 
     #[test]
     fn settings_that_are_not_applied_are_warned_unless_they_are_the_defaults() {
-        assert!(
-            warned_paths(
-                "tls:\n  certificate: \"\"\n  custom-certifactes: []\n",
-                false
-            )
-            .is_empty()
-        );
+        assert!(warned_paths("tls:\n  certificate: \"\"\n  custom-certifactes: []\n").is_empty());
         assert_eq!(
-            warned_paths("tls:\n  certificate: server.crt\n  ech-key: k\n", false),
+            warned_paths("tls:\n  certificate: server.crt\n  ech-key: k\n"),
             ["tls.certificate", "tls.ech-key"]
         );
+    }
+
+    #[test]
+    fn loading_keeps_the_original_proxy_provider_mapping() {
+        for kind in ["inline", "file", "http"] {
+            let raw = crate::parse_raw_str(&format!(
+                "proxy-providers:
+  p:
+    Type: {kind}
+    path: p.yaml
+    url: https://a.test/p
+    payload: [{{name: a, type: direct}}]
+    override: {{additional-prefix: x}}"
+            ))
+            .unwrap();
+            let map = raw.proxy_providers.get("p").unwrap();
+            let expected =
+                read_proxy_provider("p", map.clone(), &mut LoadReport::default()).unwrap();
+            let original = map["payload"].as_array().unwrap().as_ptr();
+            let profile = load_raw(raw, &LoadOptions::default()).unwrap();
+            let got = &profile.proxy_providers[0];
+            assert_eq!(got, &expected);
+            assert!(got.raw.keys().eq(expected.raw.keys()));
+            assert_eq!(got.raw["payload"].as_array().unwrap().as_ptr(), original);
+        }
     }
 
     #[test]
@@ -1305,7 +1366,7 @@ proxy-groups:
                     - {type: ss, server: s.test}\n\
                     proxy-groups:\n  - {name: G, type: select, use: [p]}\nrules:\n  - MATCH,G\n";
         let profile = load_text(text).unwrap();
-        assert!(profile.report.warnings.is_empty(), "{:?}", profile.report);
+        assert!(profile.warnings().is_empty(), "{:?}", profile.report);
     }
 
     #[test]
@@ -1322,9 +1383,7 @@ proxy-groups:
         );
         assert!(
             warned_paths(
-                "proxy-providers:\n  sub:\n    type: inline\n    override:\n      override-expr: ['.udp = true']\n",
-                false
-            )
+                "proxy-providers:\n  sub:\n    type: inline\n    override:\n      override-expr: ['.udp = true']\n")
             .contains(&"proxy-providers.sub".to_string())
         );
     }
@@ -1332,7 +1391,7 @@ proxy-groups:
     #[test]
     fn a_restricted_lan_loads_without_a_warning() {
         let text = "allow-lan: true\nbind-address: 192.168.1.2\nlan-allowed-ips: [192.168.0.0/16]\nlan-disallowed-ips: [192.168.1.1/32]\n";
-        assert!(warned_paths(text, false).is_empty());
+        assert!(warned_paths(text).is_empty());
         assert_eq!(load_text(text).unwrap().general.lan_allowed_ips.len(), 1);
     }
 
@@ -1343,7 +1402,7 @@ proxy-groups:
         let profile = load_text(&format!("{BASE}{text}")).unwrap();
         assert_eq!(profile.inbounds.listeners[0].name, "l");
         assert_eq!(profile.inbounds.tunnels[0].proxy.as_deref(), Some("g"));
-        assert!(profile.report.warnings.is_empty(), "{:?}", profile.report);
+        assert!(profile.warnings().is_empty(), "{:?}", profile.report);
         let raw = crate::raw::parse_raw(text.as_bytes()).unwrap();
         assert_eq!(raw.to_json()["listeners"][0]["name"], "l");
     }

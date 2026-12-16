@@ -461,143 +461,7 @@ async fn h2mux_evicts_a_session_whose_h2_streams_lock_is_poisoned() {
 }
 
 #[tokio::test]
-async fn reset_evicts_synchronously_rejects_stale_inflight_dial_and_keeps_post_reset_session() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    let connections = Arc::new(AtomicUsize::new(0));
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    let entered = Arc::new(Mutex::new(Some(entered_tx)));
-    let release = Arc::new(Mutex::new(Some(release_rx)));
-    let closed_peers = Arc::new(AtomicUsize::new(0));
-    let dial: MuxDialFn = {
-        let connections = connections.clone();
-        let entered = entered.clone();
-        let release = release.clone();
-        let closed_peers = closed_peers.clone();
-        Arc::new(move |_| {
-            let connections = connections.clone();
-            let entered = entered.clone();
-            let release = release.clone();
-            let closed_peers = closed_peers.clone();
-            Box::pin(async move {
-                let idx = connections.fetch_add(1, Ordering::SeqCst);
-                if idx == 1 {
-                    let tx = lock(&entered).take();
-                    if let Some(tx) = tx {
-                        let _ = tx.send(());
-                    }
-                    let rx = lock(&release).take();
-                    if let Some(rx) = rx {
-                        let _ = rx.await;
-                    }
-                }
-                let (near, far) = duplex(64 * 1024);
-                tokio::spawn(async move {
-                    let _ = super::serve_session(
-                        Box::new(far),
-                        false,
-                        &concord_common::Tasks::current(Default::default(), Default::default()),
-                        Arc::new(|_, mut stream| {
-                            Box::pin(async move {
-                                let mut buf = [0u8; 64];
-                                while let Ok(n) = stream.read(&mut buf).await {
-                                    if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            })
-                        }),
-                    )
-                    .await;
-                    closed_peers.fetch_add(1, Ordering::SeqCst);
-                });
-                Ok(Box::new(near) as BoxStream)
-            })
-        })
-    };
-
-    let options = SingMuxOptions {
-        protocol: MuxProtocol::Smux,
-        max_streams: 1,
-        ..SingMuxOptions::default()
-    };
-    let client = SingMuxClient::new(
-        options,
-        dial,
-        concord_common::Tasks::current(Default::default(), Default::default()),
-    );
-    let target = Address::new("1.2.3.4", 80);
-
-    let mut first = client
-        .connect_tcp(&target, &Default::default())
-        .await
-        .unwrap();
-    first.write_all(b"ping").await.unwrap();
-    let mut reply = [0u8; 4];
-    first.read_exact(&mut reply).await.unwrap();
-    assert_eq!(&reply, b"ping");
-    assert_eq!(lock(&client.pool).sessions.len(), 1);
-
-    // Second connect forces a new dial and pauses holding dial_gate.
-    let c2 = client.clone();
-    let t2 = target.clone();
-    let second_task = tokio::spawn(async move { c2.connect_tcp(&t2, &Default::default()).await });
-    tokio::time::timeout(Duration::from_secs(5), entered_rx)
-        .await
-        .expect("second dial entered")
-        .unwrap();
-
-    // Synchronous reset must NOT block on dial_gate and must evict session #0 immediately.
-    client.reset();
-    assert_eq!(lock(&client.pool).sessions.len(), 0);
-    let mut probe = [0u8; 1];
-    let end = tokio::time::timeout(Duration::from_secs(2), first.read(&mut probe))
-        .await
-        .expect("evicted session stream ends immediately");
-    assert!(
-        matches!(end, Ok(0) | Err(_)),
-        "evicted session stream must close immediately: {end:?}"
-    );
-    assert!(lock(&client.pool).sessions.is_empty());
-
-    // Release the pre-reset dial: stale session #1 is closed and retried with post-reset session #2.
-    let _ = release_tx.send(());
-    let mut second = tokio::time::timeout(Duration::from_secs(5), second_task)
-        .await
-        .expect("second connect completed")
-        .unwrap()
-        .unwrap();
-    assert_eq!(connections.load(Ordering::SeqCst), 3);
-    assert_eq!(lock(&client.pool).sessions.len(), 1);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while closed_peers.load(Ordering::SeqCst) < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("both pre-reset session #0 and stale in-flight session #1 must close");
-    assert_eq!(closed_peers.load(Ordering::SeqCst), 2);
-    second.write_all(b"post").await.unwrap();
-    second.read_exact(&mut reply).await.unwrap();
-    assert_eq!(&reply, b"post");
-
-    // Reusing after dropping `second` stays on session #2 (not closed by the prior reset).
-    drop(second);
-    let mut third = client
-        .connect_tcp(&target, &Default::default())
-        .await
-        .unwrap();
-    assert_eq!(connections.load(Ordering::SeqCst), 3);
-    third.write_all(b"keep").await.unwrap();
-    third.read_exact(&mut reply).await.unwrap();
-    assert_eq!(&reply, b"keep");
-    drop((first, third));
-}
-
-#[tokio::test]
-async fn reusable_session_offer_does_not_wait_on_the_dial_gate() {
+async fn reusable_session_offer_does_not_wait_on_a_dial() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -680,8 +544,8 @@ async fn reusable_session_offer_does_not_wait_on_the_dial_gate() {
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 
-    // While a second stream holds `dial_gate` dialing session #1, dropping the active stream on
-    // session #0 allows a reusable open to succeed immediately without waiting on `dial_gate`.
+    // While a second stream is dialing session #1, dropping the active stream on session #0
+    // lets an open reuse it without waiting for that dial.
     let held = client
         .connect_tcp(&target, &Default::default())
         .await
@@ -693,7 +557,7 @@ async fn reusable_session_offer_does_not_wait_on_the_dial_gate() {
     });
     tokio::time::timeout(Duration::from_secs(5), dial2_entered_rx)
         .await
-        .expect("second dial acquired dial_gate and paused")
+        .expect("second dial entered and paused")
         .unwrap();
     drop(held);
     let fast_reuse = tokio::time::timeout(
@@ -701,7 +565,7 @@ async fn reusable_session_offer_does_not_wait_on_the_dial_gate() {
         client.connect_tcp(&target, &Default::default()),
     )
     .await
-    .expect("reusable open bypassed in-flight dial_gate")
+    .expect("reusable open bypassed the dial in flight")
     .unwrap();
     drop(fast_reuse);
     let _ = dial2_release_tx.send(());
@@ -716,7 +580,14 @@ async fn reusable_session_offer_does_not_wait_on_the_dial_gate() {
 struct OneStream(std::sync::Mutex<Option<BoxStream>>);
 
 impl super::MuxSession for OneStream {
-    fn open(&self) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+    fn reserve(&self) -> crate::h2io::StreamGuard {
+        crate::h2io::reserve_stream(&std::sync::Arc::default())
+    }
+
+    fn open_reserved(
+        &self,
+        _: crate::h2io::StreamGuard,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
         let stream = lock(&self.0)
             .take()
             .ok_or_else(|| io::Error::other("opened twice"));
@@ -816,58 +687,6 @@ async fn both_error_messages_keep_at_most_one_sing_buffer_of_text() {
     for err in [stream_error(wire.clone()).await, brutal_error(wire).await] {
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert_eq!(err.to_string().len(), limit);
-    }
-}
-
-struct Admitting(bool);
-
-impl super::MuxSession for Admitting {
-    fn open(&self) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("stub session")) })
-    }
-
-    fn streams(&self) -> usize {
-        0
-    }
-
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    fn close(&self) {}
-
-    fn can_take_new_request(&self) -> bool {
-        self.0
-    }
-}
-
-#[tokio::test]
-async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
-    use std::sync::Arc;
-
-    use super::PoolPick;
-
-    let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
-    let options = SingMuxOptions {
-        brutal: Some(super::Brutal {
-            send_bps: 1,
-            receive_bps: 1,
-        }),
-        ..SingMuxOptions::default()
-    };
-    let client = SingMuxClient::new(
-        options,
-        dial,
-        concord_common::Tasks::current(Default::default(), Default::default()),
-    );
-    let draining: Arc<dyn super::MuxSession> = Arc::new(Admitting(false));
-    lock(&client.pool).sessions.push(draining.clone());
-    assert!(matches!(client.try_pick_reusable(), PoolPick::NeedDial(_)));
-    let open: Arc<dyn super::MuxSession> = Arc::new(Admitting(true));
-    lock(&client.pool).sessions.push(open.clone());
-    match client.try_pick_reusable() {
-        PoolPick::Reuse(picked, _) => assert!(Arc::ptr_eq(&picked, &open)),
-        PoolPick::NeedDial(_) => panic!("dialed past a session that takes streams"),
     }
 }
 
@@ -977,53 +796,6 @@ async fn an_error_message_holds_no_more_than_its_text_while_it_is_read() {
 }
 
 /// Admits no stream the first time it is asked, and every time after.
-struct AdmitsLater(std::sync::atomic::AtomicBool);
-
-impl super::MuxSession for AdmitsLater {
-    fn open(&self) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("stub session")) })
-    }
-
-    fn streams(&self) -> usize {
-        0
-    }
-
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    fn close(&self) {}
-
-    fn can_take_new_request(&self) -> bool {
-        self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[tokio::test]
-async fn brutal_asks_each_session_once_per_pick() {
-    use std::sync::Arc;
-
-    use super::PoolPick;
-
-    let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
-    let options = SingMuxOptions {
-        brutal: Some(super::Brutal {
-            send_bps: 1,
-            receive_bps: 1,
-        }),
-        ..SingMuxOptions::default()
-    };
-    let client = SingMuxClient::new(
-        options,
-        dial,
-        concord_common::Tasks::current(Default::default(), Default::default()),
-    );
-    let session: Arc<dyn super::MuxSession> =
-        Arc::new(AdmitsLater(std::sync::atomic::AtomicBool::new(false)));
-    lock(&client.pool).sessions.push(session);
-    assert!(matches!(client.try_pick_reusable(), PoolPick::NeedDial(_)));
-}
-
 /// Once the stream request is out, an owned write moves its storage into the HTTP/2 DATA
 /// frame instead of being copied through `poll_write`.
 #[tokio::test]

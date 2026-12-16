@@ -225,6 +225,12 @@ func (b harnessBackend) logout(ctx context.Context) error {
 	return b.h.lb.Logout(ctx, ipnauth.Self)
 }
 
+func (b harnessBackend) login(ctx context.Context, _ bool) error {
+	return b.h.lb.StartLoginInteractive(ctx)
+}
+
+func (b harnessBackend) loginError() string { return "" }
+
 func (b harnessBackend) linkChanged() {}
 
 func (b harnessBackend) dnsManager() (*dns.Manager, bool) { return b.h.manager, true }
@@ -255,6 +261,10 @@ func (b *fakeBackend) setExitNodeIP(ctx context.Context, exitNode string) error 
 }
 
 func (b *fakeBackend) logout(context.Context) error { return nil }
+
+func (b *fakeBackend) login(context.Context, bool) error { return nil }
+
+func (b *fakeBackend) loginError() string { return "" }
 
 func (b *fakeBackend) linkChanged() {}
 
@@ -299,5 +309,20 @@ func launchNode(n *node) {
 		go n.digestLoop(n.startExit())
 		n.finishStart(true)
 		n.emit(C.CTS_EVENT_ADDRS, `{"ipv4":"100.64.0.1"}`)
+		for _, family := range []string{"6", "4"} {
+			network := "tcp" + family
+			port := q.Get(network)
+			if port == "" {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(n.ctx, 1500*time.Millisecond)
+			conn, err := n.server.SystemDialer(ctx, network, "relay"+family+".test:"+port)
+			cancel()
+			if err != nil {
+				n.emit(C.CTS_EVENT_FAILED, network+": "+err.Error())
+				return
+			}
+			conn.Close()
+		}
 	}()
 }

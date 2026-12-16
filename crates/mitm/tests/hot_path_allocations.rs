@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::intercept::{
-    ConnTag, DialFailure, InterceptFlow, Route, RouteDecision, RoutePlan, RuleLabel, Upstream,
-    UpstreamDialer, UpstreamRequest,
+    ConnTag, DialFailure, InterceptFlow, Offer, Route, RouteDecision, RoutePlan, RuleLabel,
+    Upstream, UpstreamDialer, UpstreamRequest,
 };
 use concord_common::{Address, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network, Tasks};
 use concord_mitm::{Mitm, MitmEnv, PrepareTarget, RawConfig, UtcClock};
@@ -158,7 +158,6 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
         runtime: None,
         events: Arc::new(concord_common::NullSink),
         tasks: tasks.clone(),
-        android: false,
     });
     mitm.set_running(true);
     let mut section = json!({ "enable": true, "hostname": [host()] });
@@ -168,7 +167,7 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
         .extend(rules.as_object().unwrap().clone());
     let raw: RawConfig = serde_json::from_value(section).unwrap();
     let def = concord_config::mitm::MitmDef::read(&raw);
-    let limits = concord_mitm::resolve_limits(def.limits, false).unwrap();
+    let limits = concord_mitm::resolve_limits(def.limits).unwrap();
     let target = PrepareTarget::from_def(def, limits, mitm.current_trust(), Default::default());
     let prepared = mitm.prepare(target, &tasks).await.unwrap();
     assert_eq!(
@@ -198,7 +197,11 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
     let (mut client, server) = tokio::io::duplex(64 << 10);
     let interceptor = mitm.interceptor();
     tokio::spawn(async move {
-        interceptor.offer(&flow, Box::new(server), Vec::new()).await;
+        let Offer::Serve(session) = interceptor.offer(&flow, Box::new(server), Vec::new()).await
+        else {
+            panic!("expected an HTTP session");
+        };
+        session.await;
     });
 
     let path = format!("/{}", "p".repeat(PATH_LEN - 1));
