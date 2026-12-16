@@ -515,7 +515,7 @@ fn nowhere_morph_options_are_applied_by_the_t0_profile_loader() {
             panic!("not Nowhere")
         };
         assert_eq!(opts.grade, grade);
-        assert!(changed.report.warnings().is_empty());
+        assert!(changed.warnings().is_empty());
         assert!(changed.quarantined.is_empty());
         if grade == NowhereMorphGrade::Full {
             assert_ne!(changed.proxies[0], base.proxies[0]);
@@ -531,7 +531,7 @@ fn nowhere_morph_options_are_applied_by_the_t0_profile_loader() {
             panic!("not Nowhere")
         };
         assert_eq!(opts.cipher, cipher);
-        assert!(changed.report.warnings().is_empty());
+        assert!(changed.warnings().is_empty());
         assert!(changed.quarantined.is_empty());
         if cipher == NowhereCipher::ChaCha {
             assert_ne!(changed.proxies[0], base.proxies[0]);
