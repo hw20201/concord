@@ -26,6 +26,7 @@ fn minimal(kind: &str) -> Value {
             "public-key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             "ip": "10.0.0.2"
         }),
+        "nowhere" => json!({"password": "0123456789abcdef0123456789abcdef"}),
         "ssr" => json!({
             "cipher": "aes-128-cfb", "password": "p", "obfs": "plain", "protocol": "origin"
         }),

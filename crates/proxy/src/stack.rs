@@ -540,13 +540,15 @@ async fn drive(
         .run_until_cancelled(drive_loop(&stopped.stack, &out, &mut rx_source, &stop))
         .await
         .is_some();
-    drop(stopped);
     if disconnected {
         let drain = async {
             tokio::join!(out.closed(), rx_source.drain_channel_to_end());
         };
         let _ = stop.run_until_cancelled(drain).await;
     }
+    // Published only after the drain: a stopped driver is finished once its source
+    // has drained, never while drain_batches may still hold the consumer.
+    drop(stopped);
 }
 
 async fn drive_loop(
