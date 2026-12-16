@@ -396,8 +396,10 @@ async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
     let tcp = tcp_echo().await;
     let udp = udp_echo().await;
     let (decoy, _, _) = tls13_echo().await;
+    let (decoy_v2, _, _) = tls13_echo_with_tickets(0).await; // v2 reads late tickets as data.
     let port = port_to_bind_later();
     let handshake = format!("handshake: {{dest: '{decoy}', proxy: DIRECT}}");
+    let handshake_v2 = format!("handshake: {{dest: '{decoy_v2}', proxy: DIRECT}}");
     let v3 = format!(
         "shadow-tls: {{enable: true, version: 3, users: [{{name: sam, password: one}}], {handshake}}}"
     );
@@ -424,7 +426,7 @@ async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
         ),
         (
             format!(
-                "{{name: in, type: vmess, listen: 127.0.0.1, port: {port}, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}], shadow-tls: {{enable: true, version: 2, password: pw, {handshake}}}}}"
+                "{{name: in, type: vmess, listen: 127.0.0.1, port: {port}, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}], shadow-tls: {{enable: true, version: 2, password: pw, {handshake_v2}}}}}"
             ),
             format!(
                 "{{name: out, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, {decoy_tls}, network: ws, ws-opts: {{path: /ws}}, shadow-tls-opts: {{password: pw, version: 2}}}}"
@@ -507,8 +509,9 @@ async fn serves_a_concord_client(
     .unwrap_or_else(|err| panic!("{listener}: {err:?}"));
     rig.engine.start_listeners().await;
 
-    let mut stream = socks_connect(rig.mixed, tcp).await.unwrap();
-    round_trip(&mut stream).await;
+    let _stream = echoed(&rig, tcp)
+        .await
+        .unwrap_or_else(|err| panic!("{listener}: {err:?}\n{}", flows(&rig)));
     let session = associate(rig.mixed).await;
     assert!(session.echoes(udp).await, "{listener}: no UDP echo");
 
@@ -602,14 +605,25 @@ async fn tls13_echo() -> (
     rustls_pki_types::CertificateDer<'static>,
     concord_test_support::tap::Seen,
 ) {
+    tls13_echo_with_tickets(2).await
+}
+
+async fn tls13_echo_with_tickets(
+    tickets: usize,
+) -> (
+    SocketAddr,
+    rustls_pki_types::CertificateDer<'static>,
+    concord_test_support::tap::Seen,
+) {
     let made = rcgen::generate_simple_self_signed(vec!["inner.test".to_owned()]).unwrap();
     let key = rustls_pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
-    let config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
+    let mut config = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
         &tokio_rustls::rustls::version::TLS13,
     ])
     .with_no_client_auth()
     .with_single_cert(vec![made.cert.der().clone()], key)
     .unwrap();
+    config.send_tls13_tickets = tickets;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
