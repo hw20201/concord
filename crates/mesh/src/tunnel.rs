@@ -860,7 +860,10 @@ pub(crate) mod tests {
         addr: [u8; 4],
         stop: &CancellationToken,
     ) -> (crate::launch::ActiveStack, std::thread::JoinHandle<()>) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        // The driver drains on this runtime, and a drain may hand its worker over
+        // with block_in_place, which only a multi-thread runtime allows.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
