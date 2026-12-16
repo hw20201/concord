@@ -182,6 +182,19 @@ pub(crate) fn info(
     }
 }
 
+pub(crate) fn info_for(
+    def: &ProxyDef,
+    kind: OutboundKind,
+    server: &str,
+    port: u16,
+    udp: bool,
+) -> OutboundInfo {
+    OutboundInfo {
+        ip_version: ip_version(def.common.ip_version),
+        ..info(def.name.as_str(), kind, server, port, udp)
+    }
+}
+
 /// The server connection of a node: dial, TLS, then the transport layers.
 pub(crate) struct Link {
     pub(crate) egress: Egress,
