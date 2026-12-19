@@ -1128,11 +1128,11 @@ The package archive checksum is `8b2e732c8d91a74731663ac8479ab505042fbf547b9a207
   peer's STOP_SENDING becoming `StreamTerminated` and a lost connection its connection error. Withdraw with the h3
   change.
 
-## nowhere 3.6.1
+## nowhere 3.6.2
 
-Source: [NodePassProject/Nowhere](https://github.com/NodePassProject/Nowhere), tag `v3.6.1`,
-commit `00000a0f5706767a4a8dc2f662934ec4af282df6`.
-The Git archive checksum is `6cea633caea4a3ff51dcb7659d1fa8c39ac2313e689498a3ebd79f9a8d539cf8`.
+Source: [NodePassProject/Nowhere](https://github.com/NodePassProject/Nowhere), tag `v3.6.2`,
+commit `00000cd5525853d820c7d1d720a073dae0157967`.
+The Git archive checksum is `ab97a0dc4501d79a52142b2bbe273afb61bf9db145a1d5375425affbba66ce5c`.
 Unlike the crates above, Nowhere is not on crates.io: it is vendored from that tag and wired in as a path dependency
 (`nowhere = { path = "vendor/nowhere" }` in the workspace `Cargo.toml`, used by `concord-proxy`),
 with no `[patch.crates-io]` entry. Only `Cargo.toml`, `LICENSE`, `README.md`, `src/` and the

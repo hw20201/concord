@@ -117,7 +117,12 @@ impl PortalClient {
         send.write_all(&bytes[..prefix + size])
             .await
             .map_err(|e| OpenFlowError::Transport(e.into()))?;
-        Ok(QuicFlow { send, recv, udp })
+        Ok(QuicFlow {
+            send,
+            recv,
+            udp,
+            connection: q.connection.clone(),
+        })
     }
 }
 
@@ -127,13 +132,12 @@ async fn ready_quic_flow(
     q: &Arc<QuicConnection>,
     mut flow: QuicFlow,
 ) -> std::result::Result<QuicFlow, OpenFlowError> {
-    let result = crate::protocol::read_flow_result(&mut flow.recv)
+    let result = crate::protocol::read_setup_result(&mut flow.recv)
         .await
         .map_err(OpenFlowError::Protocol)?;
     let limits = crate::transport::transport_flow_control().map_err(OpenFlowError::Transport)?;
     q.connection
         .set_receive_window(limits.connection_receive_window.into());
-    let result = SetupResult::from(result);
     if result == SetupResult::Ready {
         Ok(flow)
     } else {

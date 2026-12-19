@@ -32,7 +32,7 @@ pub(crate) use request::{
     encode_target_into, read_request, validate_target,
 };
 pub use result::SetupResult;
-pub(crate) use result::{FlowResult, read_flow_result, write_flow_result};
+pub(crate) use result::{read_setup_result, write_setup_result};
 pub(crate) use uot::write_udp_packet;
 
 pub const ALPN: &[u8] = b"nw3";
