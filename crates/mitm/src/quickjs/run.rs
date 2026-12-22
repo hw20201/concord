@@ -631,21 +631,22 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
     started.map_err(fail)?;
 
     loop {
-        loop {
-            match runtime.execute_pending_job() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) if state.done.borrow().is_some() => break,
-                Err(job) => {
-                    let message = job.0.with(|ctx| {
-                        let value = ctx.catch();
+        let jobs = context.with(|ctx| {
+            ctx.drain_jobs().map_err(|job| {
+                job.into_value(&ctx).map_or_else(
+                    |_| "a job failed".to_string(),
+                    |value| {
                         value
                             .as_exception()
                             .map_or_else(|| "a job failed".to_string(), describe_exception)
-                    });
-                    return Err(fail(message));
-                }
-            }
+                    },
+                )
+            })
+        });
+        match jobs {
+            Ok(()) => {}
+            Err(_) if state.done.borrow().is_some() => {}
+            Err(message) => return Err(fail(message)),
         }
         if setup.cancel.load(Ordering::Relaxed) {
             return Err(fail(CANCELLED.to_string()));

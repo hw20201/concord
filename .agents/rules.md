@@ -27,7 +27,7 @@
   holds each block to a `// SAFETY:` comment. A file outside those crates that must call FFI is listed here with its
   reason and in the test's `EXEMPT`. One is today: `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS
   bytecode once and runs it in each run's fresh context, and copies a script's `Uint8Array` and lends a string's
-  bytes, which rquickjs 0.14 offers only as raw or `unsafe` calls; it reads only bytecode the same process compiled.
+  bytes, which rquickjs 0.15 offers only as raw or `unsafe` calls; it reads only bytecode the same process compiled.
   `concord-tls` reads records through safe methods in `vendor/boring`.
 - `#[allow]` always carries a `reason` (clippy's `allow_attributes_without_reason`).
 - An error a caller branches on, or that reaches the host as a code, is a typed enum (`thiserror`) that keeps its
