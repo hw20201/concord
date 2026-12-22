@@ -586,6 +586,11 @@ mod tests {
     use super::OutboundKind::{Compatible, Direct, Masque, OpenVpn, Tailscale, WireGuard};
 
     #[test]
+    fn nowhere_takes_a_dns_upstream_by_name() {
+        assert!(!super::OutboundKind::Nowhere.is_l3());
+    }
+
+    #[test]
     fn direct_and_the_tunnel_outbounds_are_l3() {
         for kind in [Direct, Compatible, WireGuard, Masque, OpenVpn, Tailscale] {
             assert!(kind.is_l3(), "{kind:?}");

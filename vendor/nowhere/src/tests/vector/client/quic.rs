@@ -52,7 +52,7 @@ async fn pending_first_flow_does_not_block_a_second_target_on_the_same_connectio
                         _ = connection.accept_bi() => panic!("unexpected extra flow"),
                         result = released => result.unwrap(),
                     }
-                    write_setup_result(&mut first_send, first_result.into())
+                    write_setup_result(&mut first_send, first_result)
                         .await
                         .unwrap();
                     first_send.finish().unwrap();

@@ -50,6 +50,12 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             "proxies.ts",
             EVERYWHERE,
         ),
+        Cause::NowhereDialOptions => (
+            "proxies:\n  - {name: n, type: nowhere, server: n.test, port: 443, \
+             password: '0123456789abcdef0123456789abcdef', tfo: true}\n",
+            "proxies[0]",
+            EVERYWHERE,
+        ),
         Cause::GroupMembersDropped => (
             "proxies:\n  - {name: ts, type: easytier}\n\
              proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts]}\n",
@@ -445,6 +451,25 @@ fn a_notice_about_a_node_names_the_key_and_the_node() {
 fn about(warning: &Warning) -> (&str, &str) {
     let subject = warning.subject().unwrap();
     (subject.kind.as_str(), subject.name.as_str())
+}
+
+#[test]
+fn a_nowhere_provider_node_warns_about_its_unapplied_dial_options_once() {
+    let text = "proxy-providers:\n  p:\n    type: inline\n    payload:\n      - {name: n, type: nowhere, server: n.test, port: 443, \
+                password: '0123456789abcdef0123456789abcdef', tfo: true, mptcp: true}\n";
+    let warnings = loaded(text, Android).warnings();
+    let mut nodes = warnings
+        .iter()
+        .filter(|w| w.path() == "proxy-providers.p[0]");
+    let found = nodes.next().unwrap();
+    assert_eq!(found.level(), Level::Warning);
+    assert_eq!(found.code(), "proxy_option");
+    assert_eq!(about(found), ("node", "n"));
+    assert_eq!(
+        found.message(),
+        "n: tfo, mptcp are not applied: Nowhere dials with its own sockets"
+    );
+    assert!(nodes.next().is_none());
 }
 
 #[test]

@@ -50,7 +50,7 @@ impl UdpTunnelSender {
 impl UdpTunnelReceiver {
     pub async fn recv_into(&mut self, payload: &mut Vec<u8>) -> Result<Option<ReceivedUdpPacket>> {
         while let Some(packet) = self.recv_body(payload).await? {
-            if self.account && validate_target(packet.payload(payload)).is_err() {
+            if validate_target(packet.payload(payload)).is_err() {
                 continue;
             }
             if self.account {

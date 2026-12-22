@@ -86,6 +86,7 @@ macro_rules! causes {
 
 causes! {
     ProxyQuarantined: "proxy_quarantined", All;
+    NowhereDialOptions: "proxy_option", All;
     GroupMembersDropped: "group_members_dropped", All;
     GroupRefused: "group_refused", All;
     GroupDefaultIgnored: "group_default_ignored", All;

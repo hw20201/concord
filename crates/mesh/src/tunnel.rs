@@ -863,7 +863,7 @@ pub(crate) mod tests {
         // The driver drains on this runtime, and a drain may hand its worker over
         // with block_in_place, which only a multi-thread runtime allows.
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();

@@ -119,16 +119,16 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | None | PR to tun-rs |
 | tun-rs | wintun reads wait on tokio's I/O driver instead of a blocking thread | None | PR to tun-rs after the tokio row is released |
-| x25519-dalek | Keep the 2.x API on curve25519-dalek 5.1 | RustSec RUSTSEC-2026-0620 | Remove when age and gotatun accept X25519 3.x or upstream releases this compatibility update |
+| x25519-dalek | Keep the 2.x API on curve25519-dalek 5.1 | RustSec RUSTSEC-2026-0620 | Remove when gotatun accepts X25519 3.x or upstream releases this compatibility update |
 
 ## x25519-dalek 2.0.1
 
 The package archive checksum is `c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277`.
 
 - `Cargo.toml`: use `curve25519-dalek` 5.1 and its Rust 1.85 minimum while preserving the X25519 2.x API,
-  features and `rand_core` 0.6 contract used by age and gotatun. Only the dependency manifest changes;
+  features and `rand_core` 0.6 contract used by gotatun. Only the dependency manifest changes;
   all arithmetic and test sources remain the published 2.0.1 release. This is a Concord-specific
-  compatibility patch until those consumers can move to X25519 3.x. The workspace lockfile uses the
+  compatibility patch until gotatun can move to X25519 3.x. The workspace lockfile uses the
   official 5.1.0 curve release that fixes RUSTSEC-2026-0620.
 
 ### Need and proof
@@ -236,7 +236,7 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | Handing a TUN device to Concord's queue reactor by adopting its raw fd reset VNET and offload state and dropped queued packets | Linux and Android TUN queue owner, which the TUN throughput gain needs; not measured alone | none | none: a type-level accessor; `crates/tun/src/device/queued.rs` does not compile on Linux or Android without it, and no test opens a real TUN device |
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | The macOS utun batch read ran without asking whether the device was readable, so each driver pass called `recvmsg_x` on an empty queue and then `readv` only to clear the readiness: 8.25 empty reads per TUN `tcp-rr` transaction | Less CPU on macOS TUN: a diagnostic build of this change on `abad2278f` took 22% off the CPU per `tcp-rr` transaction (macOS VM, five paired rounds) | none | API: `crates/tun/src/device/apple.rs::an_unreadable_utun_is_not_read`, `crates/tun/src/device/apple.rs::a_packet_after_a_drained_utun_wakes_the_reader` |
 | tun-rs | wintun reads wait on tokio's I/O driver instead of a blocking thread | An empty wintun ring handed the wait to a `blocking` thread, which allocated and zeroed a 65,546-byte buffer, waited, read one packet and woke a tokio worker to copy it again: 23–27% of Concord's CPU in TUN `tcp-rr` and SS-2022 `tcp-down` on the Windows VM | Less CPU on Windows TUN. Against the base on the Windows 11 ARM64 VM, median change over five rounds [95% interval] (runs wtx_m1, wtx_m2): CPU per `tcp-rr` transaction -30.8% [-45.8, -13.1] DIRECT, -24.9% [-30.2, -11.6] SOCKS5, -27.4% [-38.7, -6.6] SS-2022; CPU per GB of SS-2022 `tcp-down` -29.5% [-41.2, +2.3], which the interval does not settle; `udp-stream` showed no change | none: no spin before the wait, as sing-tun's Go stack (`95b95fdbf4fc` `stack_go_io_windows.go:120-206`) | Reverted on the Windows 11 ARM64 VM: sending the wait back to the blocking thread (m7-blocking-thread, run wtx-wintest-4) turned `crates/tun/tests/wintun.rs::a_waiting_read_is_woken_by_the_runtime_thread` red; arming a wait that is still armed (m8-armed-twice in mio, wtx-wintest-2) turned `crates/tun/tests/wintun.rs::a_cancelled_read_leaves_the_device_readable` red; delivering no event on a signal (m10-no-wake in mio, wtx-wintest-3) turned `crates/tun/tests/wintun.rs::removing_the_adapter_ends_a_waiting_read` and `crates/tun/tests/wintun.rs::disabling_the_device_ends_a_waiting_read` red. Taking away the signal sent before the session ends (m6-disable-silent) left the latter green, because the driver signals the event too as the session ends, so no test tells that line apart |
-| x25519-dalek | Keep the 2.x API on curve25519-dalek 5.1 | RustSec RUSTSEC-2026-0620 | age and gotatun retain their X25519 2.x interface while using the fixed curve dependency | none | none: the change is confined to the dependency manifest; the workspace lockfile records curve25519-dalek 5.1.0 |
+| x25519-dalek | Keep the 2.x API on curve25519-dalek 5.1 | RustSec RUSTSEC-2026-0620 | gotatun retains its X25519 2.x interface while using the fixed curve dependency | none | none: the change is confined to the dependency manifest; the workspace lockfile records curve25519-dalek 5.1.0 |
 
 ## boring 5.4.0
 
@@ -1132,13 +1132,13 @@ The package archive checksum is `8b2e732c8d91a74731663ac8479ab505042fbf547b9a207
 
 Source: [NodePassProject/Nowhere](https://github.com/NodePassProject/Nowhere), tag `v3.6.2`,
 commit `00000cd5525853d820c7d1d720a073dae0157967`.
-The Git archive checksum is `ab97a0dc4501d79a52142b2bbe273afb61bf9db145a1d5375425affbba66ce5c`.
+The Git archive checksum is `ab97a0dc4501d79a52142b2bbe273afb61bf9db145a1d5375425affbba66ce5c`
+(SHA-256 of `git archive --format=tar` on the full commit without a prefix).
 Unlike the crates above, Nowhere is not on crates.io: it is vendored from that tag and wired in as a path dependency
 (`nowhere = { path = "vendor/nowhere" }` in the workspace `Cargo.toml`, used by `concord-proxy`),
 with no `[patch.crates-io]` entry. Only `Cargo.toml`, `LICENSE`, `README.md`, `src/` and the
-`docs/protocol.md`, `docs/configuration.md`, `docs/prelude.md`, `docs/cipher.md`,
-`docs/grade.md`, `docs/telemetry.md` and `docs/udp-socket.md` pages are copied, plus a regenerated `Cargo.lock` for standalone builds of the crate (see below);
-`.github/`, `Dockerfile` and `assets/` are omitted.
+`docs/protocol.md`, `docs/configuration.md` and `docs/telemetry.md` pages are copied, plus a
+regenerated `Cargo.lock` for standalone builds of the crate (see below).
 
 The vendored `Cargo.toml` keeps its `[profile.release]` (`panic = "abort"`, `lto = "fat"`), but
 cargo applies profiles from the workspace root, so those settings are ignored for a non-workspace

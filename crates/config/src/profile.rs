@@ -246,10 +246,13 @@ fn node_notices(def: &ProxyDef, path: &str) -> impl Iterator<Item = Notice> {
         .ignored
         .iter()
         .map(move |note| Notice::ignored(note, path, Some((subject, name))));
+    let dial_warning = crate::proxy::nowhere_dial_warning(def).map(|text| {
+        Notice::new(Kind::Warn(Cause::NowhereDialOptions), path, text).subject(subject, name)
+    });
     let said = proxy_notes(def).into_iter().map(move |text| {
         Notice::new(Kind::Info(subject.option_code()), path, text).subject(subject, name)
     });
-    ignored.chain(said)
+    ignored.chain(dial_warning).chain(said)
 }
 
 fn report_proxy_notes(report: &mut LoadReport, def: &ProxyDef, path: &str) {
