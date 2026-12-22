@@ -1,6 +1,6 @@
 use h2::Reason;
 use h2::client::SendRequest;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::*;
 

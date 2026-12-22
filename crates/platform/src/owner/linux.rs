@@ -107,6 +107,7 @@ fn sock_diag(network: Network, src: SocketAddr) -> Option<ProcNetEntry> {
     procnet::select(entries.filter(procnet::held), src)
 }
 
+#[cfg(any(linux_host, target_os = "android", test))]
 pub fn find_uid(network: Network, src: SocketAddr) -> Option<u32> {
     match sock_diag(network, src) {
         Some(diag) => Some(diag.uid),

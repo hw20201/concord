@@ -258,6 +258,15 @@ pub trait PacketSession: Send + Sync {
         dst: &Address,
     ) -> Poll<io::Result<()>>;
 
+    fn poll_send(
+        &self,
+        cx: &mut Context<'_>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_with(cx, None, pkt, dst)
+    }
+
     /// A new flow reusing this session skips association.
     fn admit_udp(&self, target: UdpTarget) -> io::Result<UdpTarget> {
         Ok(target)

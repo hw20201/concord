@@ -31,12 +31,15 @@ use async_trait::async_trait;
 use concord_common::sync::lock;
 
 use crate::options::{Prefix, TunOptions};
+use crate::runner::SelfExclusion;
 
 pub use binding::InterfaceBinding;
 pub use desktop::{ManagerBackend, plan_desktop};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use linux::android_tables;
 pub use linux::{plan_android, plan_linux, rules_for, rules_for_android};
+#[cfg(any(linux_host, test))]
+pub(crate) use ranges::auto_route_ranges;
 pub use ranges::{excluded_uids, subtract};
 pub use strict::{Cond, FilterSpec, Layer, StrictRoute, Verdict};
 
@@ -77,6 +80,7 @@ pub struct RuleSpec {
     pub sport: Option<(u16, u16)>,
     pub dport: Option<(u16, u16)>,
     pub suppress_prefixlen: Option<u32>,
+    pub fwmark: Option<(u32, u32)>,
 }
 
 impl RuleSpec {
@@ -94,6 +98,7 @@ impl RuleSpec {
             sport: None,
             dport: None,
             suppress_prefixlen: None,
+            fwmark: None,
         }
     }
 }
@@ -114,6 +119,7 @@ pub enum Step {
     /// dynamic store entry on macOS.
     Dns {
         ifname: String,
+        if_index: u32,
         servers: Vec<IpAddr>,
     },
     /// Loose reverse-path filtering on the interface when the system runs it strict.
@@ -341,9 +347,16 @@ impl<B: RouteBackend> RouteSession<B> {
     /// Stops at the first failure other than DNS and leaves the undo to
     /// [`teardown`](Self::teardown).
     pub async fn install(&mut self) -> Result<Vec<String>, RouteError> {
+        self.install_with_owner(None).await
+    }
+
+    pub async fn install_with_owner(
+        &mut self,
+        owner: Option<&dyn SelfExclusion>,
+    ) -> Result<Vec<String>, RouteError> {
         let mut notes = self.plan.warnings.clone();
         let at = self.plan.sweep_at();
-        self.add(0..at, &mut notes).await?;
+        self.add(0..at, owner, &mut notes).await?;
         let (removed, failures) = self.clear_rules().await;
         if let Some(failure) = failures.into_iter().next() {
             return Err(failure);
@@ -351,13 +364,15 @@ impl<B: RouteBackend> RouteSession<B> {
         if removed > 0 {
             notes.push(format!("removed {removed} stale policy rules"));
         }
-        self.add(at..self.plan.steps.len(), &mut notes).await?;
+        self.add(at..self.plan.steps.len(), owner, &mut notes)
+            .await?;
         Ok(notes)
     }
 
     async fn add(
         &mut self,
         steps: Range<usize>,
+        owner: Option<&dyn SelfExclusion>,
         notes: &mut Vec<String>,
     ) -> Result<(), RouteError> {
         for index in steps {
@@ -367,6 +382,9 @@ impl<B: RouteBackend> RouteSession<B> {
             match self.backend.apply(Op::Add, step).await {
                 Ok(()) => {
                     self.held.insert(index);
+                    if let (Step::Dns { servers, .. }, Some(owner)) = (step, owner) {
+                        owner.dns_published(servers);
+                    }
                 }
                 // mihomo runs resolvectl detached and ignores its exit status. It fails
                 // whenever systemd-resolved cannot see the interface, such as one inside
@@ -387,7 +405,12 @@ impl<B: RouteBackend> RouteSession<B> {
 
     /// Deletes, last first, what of `steps` went in; the plan's rules go with
     /// [`clear_rules`](Self::clear_rules) instead.
-    async fn undo(&mut self, steps: Range<usize>, failures: &mut Vec<RouteError>) {
+    async fn undo(
+        &mut self,
+        steps: Range<usize>,
+        owner: Option<&dyn SelfExclusion>,
+        failures: &mut Vec<RouteError>,
+    ) {
         for index in steps.rev() {
             let Some(step) = self.plan.steps.get(index) else {
                 continue;
@@ -400,6 +423,9 @@ impl<B: RouteBackend> RouteSession<B> {
                 };
             if undone {
                 delete(&mut self.backend, step, failures).await;
+                if let (Step::Dns { .. }, Some(owner)) = (step, owner) {
+                    owner.dns_published(&[]);
+                }
             }
         }
     }
@@ -439,15 +465,29 @@ impl<B: RouteBackend> RouteSession<B> {
     }
 
     pub async fn teardown(self) -> Vec<RouteError> {
-        self.teardown_with_backend().await.1
+        self.teardown_with_owner(None).await
+    }
+
+    pub async fn teardown_with_owner(
+        mut self,
+        owner: Option<&dyn SelfExclusion>,
+    ) -> Vec<RouteError> {
+        let mut failures = Vec::new();
+        let at = self.plan.sweep_at();
+        self.undo(at..self.plan.steps.len(), owner, &mut failures)
+            .await;
+        failures.extend(self.clear_rules().await.1);
+        self.undo(0..at, owner, &mut failures).await;
+        failures
     }
 
     pub(crate) async fn teardown_with_backend(mut self) -> (B, Vec<RouteError>) {
         let mut failures = Vec::new();
         let at = self.plan.sweep_at();
-        self.undo(at..self.plan.steps.len(), &mut failures).await;
+        self.undo(at..self.plan.steps.len(), None, &mut failures)
+            .await;
         failures.extend(self.clear_rules().await.1);
-        self.undo(0..at, &mut failures).await;
+        self.undo(0..at, None, &mut failures).await;
         (self.backend, failures)
     }
 }
@@ -464,6 +504,7 @@ async fn delete<B: RouteBackend>(backend: &mut B, step: &Step, failures: &mut Ve
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod fake {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -495,6 +536,37 @@ pub mod fake {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SweepPoint {
+        List,
+        DeleteRule,
+    }
+
+    pub struct SweepHold {
+        point: SweepPoint,
+        taken: AtomicBool,
+        pub reached: tokio::sync::Notify,
+        pub release: tokio::sync::Notify,
+    }
+
+    impl SweepHold {
+        pub fn new(point: SweepPoint) -> Arc<Self> {
+            Arc::new(SweepHold {
+                point,
+                taken: AtomicBool::new(false),
+                reached: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            })
+        }
+
+        async fn pass(&self, point: SweepPoint) {
+            if self.point == point && !self.taken.swap(true, Ordering::SeqCst) {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
     #[derive(Clone, Default)]
     pub struct Recorder {
         pub log: Arc<Mutex<Vec<(Op, String)>>>,
@@ -503,6 +575,7 @@ pub mod fake {
         pub rules: Arc<Mutex<Vec<FakeRule>>>,
         pub unlisted: bool,
         pub gate: Option<Arc<Gate>>,
+        pub sweep_hold: Option<Arc<SweepHold>>,
     }
 
     #[async_trait]
@@ -536,25 +609,38 @@ pub mod fake {
             if self.unlisted {
                 return Err(io::Error::from_raw_os_error(105));
             }
-            sweep(&mut FakeTable(Arc::clone(&self.rules)), priorities).await
+            let mut table = FakeTable {
+                rules: Arc::clone(&self.rules),
+                hold: self.sweep_hold.clone(),
+            };
+            sweep(&mut table, priorities).await
         }
     }
 
-    struct FakeTable(Arc<Mutex<Vec<FakeRule>>>);
+    struct FakeTable {
+        rules: Arc<Mutex<Vec<FakeRule>>>,
+        hold: Option<Arc<SweepHold>>,
+    }
 
     #[async_trait]
     impl RuleTable for FakeTable {
         type Rule = u32;
 
         async fn list(&mut self) -> io::Result<Vec<(u32, u32)>> {
-            Ok(lock(&self.0)
+            if let Some(hold) = &self.hold {
+                hold.pass(SweepPoint::List).await;
+            }
+            Ok(lock(&self.rules)
                 .iter()
                 .map(|rule| (rule.priority, rule.priority))
                 .collect())
         }
 
         async fn delete(&mut self, priority: u32) -> io::Result<bool> {
-            let mut rules = lock(&self.0);
+            if let Some(hold) = &self.hold {
+                hold.pass(SweepPoint::DeleteRule).await;
+            }
+            let mut rules = lock(&self.rules);
             let Some(at) = rules.iter().position(|rule| rule.priority == priority) else {
                 return Ok(false);
             };
@@ -592,6 +678,7 @@ mod tests {
     fn dns() -> Step {
         Step::Dns {
             ifname: "tun0".into(),
+            if_index: 1,
             servers: vec!["198.18.0.2".parse().unwrap()],
         }
     }

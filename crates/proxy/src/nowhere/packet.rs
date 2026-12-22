@@ -169,9 +169,10 @@ fn decode_packet(bytes: &[u8]) -> io::Result<Received> {
 }
 
 impl PacketSession for NowherePackets {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {

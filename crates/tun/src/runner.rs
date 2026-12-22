@@ -309,7 +309,7 @@ impl Generation {
             tracing::warn!("tun stack stopped: {err}");
         }
         if let Some(session) = self.session.take() {
-            for failure in session.teardown(self.exclusion.as_deref()).await {
+            for failure in session.teardown_with_owner(self.exclusion.as_deref()).await {
                 tracing::error!(%failure, "route teardown failed");
             }
         }
@@ -429,7 +429,10 @@ async fn bring_up<D: Device>(
         generation.exclusion = Some(exclusion);
     }
     let session = generation.session.insert(RouteSession::new(backend, plan));
-    let notes = match session.install(generation.exclusion.as_deref()).await {
+    let notes = match session
+        .install_with_owner(generation.exclusion.as_deref())
+        .await
+    {
         Ok(notes) => notes,
         Err(err) => {
             let _ = generation.close().await;

@@ -1,7 +1,9 @@
 #[cfg(target_os = "macos")]
 mod darwin;
-#[cfg(linux_host)]
+#[cfg(any(linux_host, target_os = "android"))]
 mod linux;
+#[cfg(any(linux_host, target_os = "android"))]
+pub use linux::find_uid;
 #[cfg(any(windows, test))]
 #[cfg_attr(
     not(windows),

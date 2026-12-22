@@ -5266,8 +5266,8 @@ impl ClaimRig {
                     if stack_up {
                         bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
                     }
+                    lock(&bridges).push(bridge.clone());
                     bridge.emit_netmap(CLAIMED_NETMAP);
-                    lock(&bridges).push(bridge);
                     Ok(node)
                 })
             })

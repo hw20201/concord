@@ -1,8 +1,8 @@
 # Vendored crates
 
-Each crate here is the crates.io release named below with the listed changes, wired in through `[patch.crates-io]` in
-the workspace `Cargo.toml`. Every source change carries a `Concord:` comment. To upgrade, unpack the new release, replay
-the changes below, and compare against the registry copy:
+Each vendored package here is the upstream release named below with the listed changes, wired in through
+`[patch.crates-io]` in the workspace `Cargo.toml`. Every source change carries a `Concord:` comment. To upgrade,
+unpack the new release, replay the changes below, and compare against the registry copy:
 
 ```sh
 diff -r ~/.cargo/registry/src/index.crates.io-*/shadowsocks-1.25.0 vendor/shadowsocks
@@ -132,6 +132,8 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | None | PR to tun-rs |
 | tun-rs | wintun reads wait on tokio's I/O driver instead of a blocking thread | None | PR to tun-rs after the tokio row is released |
 | tun-rs | A wintun adapter's requested GUID follows the name of each create attempt | None | PR to tun-rs |
+| nowhere | Concord embedding API: public client surface, host-owned TCP/UDP carrier sockets and flow-owned datagrams | None known as of v3.6.2 | Keep as a local embedding adapter until the upstream standalone client exposes an equivalent host-socket interface |
+| x25519-dalek | Keep X25519 2.0.1 on the workspace's patched curve25519-dalek 5.1 backend | None known for the 2.x manifest | Keep only while optional X25519 2.x consumers need the shared backend; remove the patch if no consumer remains |
 
 ### Need and proof
 
@@ -251,6 +253,8 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | The macOS utun batch read ran without asking whether the device was readable, so each driver pass called `recvmsg_x` on an empty queue and then `readv` only to clear the readiness: 8.25 empty reads per TUN `tcp-rr` transaction | Less CPU on macOS TUN: a diagnostic build of this change on `abad2278f` took 22% off the CPU per `tcp-rr` transaction (macOS VM, five paired rounds) | none | API: `crates/tun/src/device/apple.rs::an_unreadable_utun_is_not_read`, `crates/tun/src/device/apple.rs::a_packet_after_a_drained_utun_wakes_the_reader` |
 | tun-rs | wintun reads wait on tokio's I/O driver instead of a blocking thread | An empty wintun ring handed the wait to a `blocking` thread, which allocated and zeroed a 65,546-byte buffer, waited, read one packet and woke a tokio worker to copy it again: 23–27% of Concord's CPU in TUN `tcp-rr` and SS-2022 `tcp-down` on the Windows VM | Less CPU on Windows TUN. Against the base on the Windows 11 ARM64 VM, median change over five rounds [95% interval] (runs wtx_m1, wtx_m2): CPU per `tcp-rr` transaction -30.8% [-45.8, -13.1] DIRECT, -24.9% [-30.2, -11.6] SOCKS5, -27.4% [-38.7, -6.6] SS-2022; CPU per GB of SS-2022 `tcp-down` -29.5% [-41.2, +2.3], which the interval does not settle; `udp-stream` showed no change | none: no spin before the wait, as sing-tun's Go stack (`95b95fdbf4fc` `stack_go_io_windows.go:120-206`) | Reverted on the Windows 11 ARM64 VM: sending the wait back to the blocking thread (m7-blocking-thread, run wtx-wintest-4) turned `crates/tun/tests/wintun.rs::a_waiting_read_is_woken_by_the_runtime_thread` red; arming a wait that is still armed (m8-armed-twice in mio, wtx-wintest-2) turned `crates/tun/tests/wintun.rs::a_cancelled_read_leaves_the_device_readable` red; delivering no event on a signal (m10-no-wake in mio, wtx-wintest-3) turned `crates/tun/tests/wintun.rs::removing_the_adapter_ends_a_waiting_read` and `crates/tun/tests/wintun.rs::disabling_the_device_ends_a_waiting_read` red. Taking away the signal sent before the session ends (m6-disable-silent) left the latter green, because the driver signals the event too as the session ends, so no test tells that line apart |
 | tun-rs | A wintun adapter's requested GUID follows the name of each create attempt | wintun takes a random GUID unless one is requested, so Windows filed every TUN start as a new network. The name of an unnamed adapter is chosen inside the create loop, which tries the next `tun<N>` after a failure, so a GUID set before the loop cannot follow it | One Windows network profile and interface identity across TUN restarts, and an unnamed TUN that still starts when its first name cannot be created | none: the derivation is Concord's, as sing-tun `611d83b7` `tun_windows.go:763-769` | API: `crates/tun/tests/wintun.rs::an_adapter_keeps_the_guid_of_its_name_across_recreation`. Reverted on the Windows 11 ARM64 VM (run wguid-wintest-5): choosing the name and its GUID before the loop turned `crates/tun/tests/wintun.rs::an_unnamed_adapter_that_cannot_be_created_takes_the_next_name` red |
+| nowhere | Concord embedding API: public client surface, host-owned TCP/UDP carrier sockets and flow-owned datagrams | The standalone release dials its carrier without a host socket factory and does not expose the embedded flow state, which would bypass Concord's interface binding, VPN protection and per-packet target/source handling | The Nowhere outbound opens carriers through Concord's factory, and multi-target UDP preserves request and reply addresses | none: API and lifecycle integration; no numerical performance claim | Covered: `crates/proxy/src/nowhere/tests/sockets.rs::tcp_tls_uses_the_factory_stream_instead_of_dialing_the_portal`, `crates/proxy/src/nowhere/tests/sockets.rs::quic_packets_keep_the_factory_udp_socket_source_port`, `crates/proxy/src/nowhere/tests/udp.rs::a_real_uot_session_has_addressless_setup_and_per_packet_targets_and_reply_sources` |
+| x25519-dalek | Keep X25519 2.0.1 on the workspace's patched curve25519-dalek 5.1 backend | Upstream X25519 2.0.1 declares curve25519-dalek 4, while this workspace's patched backend is 5.1; the adapter prevents a separate curve backend if a v2 consumer is enabled | No current runtime behavior: Cargo.lock records the v2 patch as unused | none: compatibility dependency choice, not a numeric setting | none: the current root Cargo.lock lists x25519-dalek 2.0.1 under `[patch.unused]`, so no active test target resolves this version |
 
 ## boring 5.4.0
 
@@ -576,6 +580,14 @@ The package archive checksum is `1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3
   behavior in upstream `mio` 1.2.4). `read_done` asserts `transferred <= buf.capacity()` before calling
   `buf.set_len(transferred)` on completion (`Ok` and `ERROR_MORE_DATA`). Contract:
   `mio::sys::windows::named_pipe::concord_tests::read_overlapped_fills_maybe_uninit_spare_capacity_and_sets_len_on_completion`.
+
+## nowhere 3.6.2
+
+The archive checksum is `0ed7245a7172b16a33aa507c55662748e479a179ed28d3dc23f88923b4a4011e` for the upstream GitHub tag source (`NodePassProject/Nowhere`, `v3.6.2`).
+
+- `Cargo.toml`, `Cargo.lock`: use the v3.6.2 library as a workspace-patched dependency; the lockfile is local workspace metadata.
+- `src/lib.rs`, `src/common/`, `src/protocol/`, `src/transport/`, `src/vector/`: keep the client surface public for Concord, inject host-created carrier sockets instead of dialing outside host policy, preserve per-flow QUIC connection ownership, and expose addressed UDP receive buffers to the host adapter.
+- `src/tests/`: retain regression coverage for protocol targets, client connection reuse, cancellation, deadlines, shutdown and the public flow interface.
 
 ## quinn 0.11.12
 
@@ -1237,3 +1249,9 @@ wired into `crates/tsnet/go/go.mod` via `replace` and audited by `xtask`'s `vend
   route it adds for such a host; `resolversFor` with `splitOnly` passes over that route, the default route and
   `cloudHostFallback`. UDP sockets to resolvers are opened with `Server.ListenPacketFunc` when it is set, as
   magicsock's are: that is where `crates/tsnet/go` protects a socket and binds it to the device's network.
+
+## x25519-dalek 2.0.1
+
+The package archive checksum is `c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277`.
+
+- `Cargo.toml`: keep the X25519 2.x API on the workspace's patched `curve25519-dalek` 5.1 backend rather than resolving its upstream 4.x dependency. The root lock currently marks this patch unused; the row remains until the optional 2.x consumer is removed or returns.
