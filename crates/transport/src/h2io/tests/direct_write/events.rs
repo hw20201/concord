@@ -92,7 +92,9 @@ async fn split_direct_write_finishes_its_frame_when_the_initial_window_shrinks_m
             }
         }
     });
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let mut body = open(&sender).await;
@@ -138,7 +140,9 @@ async fn split_direct_write_survives_a_reset_of_its_stream_mid_flush() {
             }
         }
     });
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let mut body = open(&sender).await;
@@ -187,7 +191,9 @@ async fn split_direct_write_finishes_its_stream_after_a_graceful_goaway_mid_flus
             }
         }
     });
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let mut body = open(&sender).await;
@@ -220,7 +226,9 @@ async fn split_connection_closing_waits_for_the_stream_that_owns_the_writer() {
         while conn.accept().await.is_some() {}
         drop(held);
     });
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let mut body = open(&sender).await;
@@ -244,6 +252,50 @@ async fn split_connection_closing_waits_for_the_stream_that_owns_the_writer() {
 }
 
 #[tokio::test]
+async fn split_connection_closing_fails_a_queued_writer_before_the_flush_ends() {
+    let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server_io).await.unwrap();
+        while let Some(Ok((req, respond))) = conn.accept().await {
+            echo(req, respond);
+        }
+    });
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(conn);
+
+    let mut first = open(&sender).await;
+    first.write_all(b"opened").await.unwrap();
+    let mut queued = open(&sender).await;
+    queued.write_all(b"opened").await.unwrap();
+
+    let write = write_parked_on_flush(&ctrl, first, vec![1u8; 4096]).await;
+    let woken = Arc::new(Woken(Notify::new()));
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut waiting = std::pin::pin!(queued.write(&[2u8; 64]));
+    assert!(
+        waiting.as_mut().poll(&mut cx).is_pending(),
+        "the second write should queue"
+    );
+
+    server.abort();
+    tokio::time::timeout(Duration::from_secs(3), woken.0.notified())
+        .await
+        .expect("closing should wake the queued writer");
+    assert!(matches!(
+        waiting.as_mut().poll(&mut cx),
+        std::task::Poll::Ready(Err(_))
+    ));
+    assert!(!driver.is_finished(), "the frame is still unflushed");
+
+    ctrl.set_flush_paused(false);
+    let _ = joined(write, "the parked write should finish").await;
+    let _ = joined(driver, "the connection should close").await;
+}
+
+#[tokio::test]
 async fn split_direct_write_on_a_broken_writer_fails_instead_of_waiting() {
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
     let server = tokio::spawn(async move {
@@ -252,7 +304,9 @@ async fn split_direct_write_on_a_broken_writer_fails_instead_of_waiting() {
             echo(req, respond);
         }
     });
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let mut first = open(&sender).await;
@@ -301,7 +355,9 @@ async fn split_queued_data_flushed_for_a_dropped_writer_half_still_reaches_the_p
             });
         }
     });
-    let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
+    let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+        .await
+        .unwrap();
     let driver = tokio::spawn(conn);
 
     let (response, mut send) = sender
@@ -455,16 +511,17 @@ async fn download_window_updates(split: bool) -> WindowUpdates {
     });
 
     let (mut body, driver) = if split {
-        let (sender, conn) = handshake_split(&client_builder(), client_io).await.unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let (sender, conn) = handshake_split(&client_builder_within(None), client_io)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(conn);
         (open(&sender).await, driver)
     } else {
-        let (sender, conn) = client_builder().handshake(client_io).await.unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let (sender, conn) = client_builder_within(None)
+            .handshake(client_io)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(conn);
         (open(&sender).await, driver)
     };
     body.shutdown().await.unwrap();
